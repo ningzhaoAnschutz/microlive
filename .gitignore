@@ -114,3 +114,4 @@ simulations/tests/report_run*.md
 FISH_parameters.md
 test**
 model_training/
+__trash/

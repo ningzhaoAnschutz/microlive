@@ -5,10 +5,20 @@ To use, install MicroLive in development mode: pip install -e /path/to/microlive
 """
 from microlive.imports import *
 
-from Bio.SeqRecord import SeqRecord
-from collections import Counter
-from Bio.Data import CodonTable
+import gzip
 import json
+import urllib.request
+from collections import Counter
+
+from Bio.Data import CodonTable
+from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
+from dna_features_viewer import CircularGraphicRecord, GraphicFeature, GraphicRecord
+from matplotlib.animation import FuncAnimation, PillowWriter
+from numba import njit, types
+from numba.typed import List as TypedList
+from scipy.integrate import odeint
+from snapgene_reader import snapgene_file_to_seqrecord
 
 def download_human_genome_cds (human_genome_path):
     if human_genome_path.exists() == False:
