@@ -47,14 +47,8 @@ def get_model_path():
     Returns:
         Path or None: Path to spot_detection_cnn.pth, or None if not found.
     """
-    # Try package data first
     model_path = get_package_data_dir() / "models" / "spot_detection_cnn.pth"
     if model_path.exists():
         return model_path
-    
-    # Fallback to modeling directory (for development)
-    dev_path = Path(__file__).parent.parent.parent / "modeling" / "machine_learning" / "spot_detection_cnn.pth"
-    if dev_path.exists():
-        return dev_path
     
     return None

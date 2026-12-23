@@ -1,0 +1,1704 @@
+"""Regression coverage for the modern GUI's widget ownership and Import flow."""
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pandas as pd
+import pytest
+import tifffile
+import matplotlib.pyplot as plt
+from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtWidgets import QApplication, QGroupBox, QLabel, QMessageBox
+
+from microlive import microscopy as mi
+from microlive.gui.app import GUI, get_aurora_app_icon_path
+from microlive.utils.frame_range import FrameRange
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+@pytest.fixture(scope="module")
+def _shared_gui_window(qapp):
+    window = GUI(icon_path=get_aurora_app_icon_path())
+    window.resize(1350, 920)
+    window.show()
+    qapp.processEvents()
+    window.activateWindow()
+    yield window
+    window.close()
+    window.deleteLater()
+    plt.close("all")
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+
+
+@pytest.fixture
+def design_window(_shared_gui_window, qapp):
+    window = _shared_gui_window
+    if not getattr(window, "_aurora_dark", True):
+        window.applyTheme(True)
+    window.edit_mode_active = False
+    window.image_stack = None
+    window.source_image_stack = None
+    window.registered_image = None
+    window.corrected_image = None
+    window.active_frame_range = None
+    window.segmentation_mask = None
+    window.cellpose_masks_cyto = None
+    window.cellpose_masks_nuc = None
+    window.cellpose_masks_cyto_tyx = None
+    window.cellpose_masks_nuc_tyx = None
+    window.distance_coloc_results = None
+    window.display_zoom_roi = None
+    window.tracking_zoom_roi = None
+    window.tracking_vis_zoom_roi = None
+    window.total_frames = 1
+    window.number_color_channels = 1
+    window.merged_mode = False
+    window.masks_imported = False
+    window.use_tyx_masks = False
+    window.voxel_yx_nm = None
+    window.voxel_z_nm = None
+    window.time_interval_value = None
+    window.random_mode_enabled = False
+    if hasattr(window, "tracking_mode_toggle"):
+        was_blocked = window.tracking_mode_toggle.blockSignals(True)
+        window.tracking_mode_toggle.setChecked(False)
+        window.tracking_mode_toggle.setText("2D")
+        window.tracking_mode_toggle.blockSignals(was_blocked)
+    window.use_maximum_projection = True
+    window.reset_all_state()
+    window.select_all_exports()
+    window.export_items_map["ome_tif"].setChecked(False)
+    was_tabs_blocked = window.tabs.blockSignals(True)
+    window.tabs.setCurrentIndex(0)
+    window.tabs.blockSignals(was_tabs_blocked)
+    if hasattr(window, "segmentation_method_tabs"):
+        was_seg_blocked = window.segmentation_method_tabs.blockSignals(True)
+        window.segmentation_method_tabs.setCurrentIndex(0)
+        window.segmentation_method_tabs.blockSignals(was_seg_blocked)
+    qapp.processEvents()
+    window.activateWindow()
+    yield window
+    plt.close("all")
+    qapp.processEvents()
+
+
+def test_import_survives_deferred_deletes_and_updates_range(
+    design_window, qapp, synthetic_ome_tiff_path
+):
+    """Loading must still work after Qt finalizes widgets removed by the redesign."""
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+
+    design_window.load_tif_image(str(synthetic_ome_tiff_path))
+    qapp.processEvents()
+
+    assert design_window.image_stack.shape == (4, 2, 24, 32, 2)
+    assert design_window.source_image_stack.shape == design_window.image_stack.shape
+    assert len(design_window.ax_display.images) == 1
+    assert design_window.import_range_bar.isEnabled()
+    assert design_window.frame_crop_start_spin.isEnabled()
+    assert design_window.frame_crop_end_spin.isEnabled()
+    assert design_window.frame_crop_end_spin.maximum() == 3
+    assert design_window.frame_range_available_label.text() == "Frames: 0–3"
+
+    design_window.frame_crop_end_spin.setValue(2)
+    assert design_window.apply_frame_range_button.isEnabled()
+    design_window.apply_frame_range_button.click()
+    assert design_window.image_stack.shape[0] == 3
+    assert design_window.use_full_movie_button.isEnabled()
+    design_window.use_full_movie_button.click()
+    assert design_window.image_stack.shape[0] == 4
+
+
+def test_ome_import_honors_explicit_space_and_time_units(
+    design_window, synthetic_unit_ome_tiff_path
+):
+    """OME values in nm/ms must be normalized to the GUI's nm/s units."""
+    design_window.load_tif_image(str(synthetic_unit_ome_tiff_path))
+
+    assert design_window.voxel_yx_nm == pytest.approx(130.0)
+    assert design_window.voxel_z_nm == pytest.approx(500.0)
+    assert design_window.time_interval_value == pytest.approx(0.5)
+
+
+def test_import_footer_sections_are_vertically_aligned(design_window, qapp):
+    """Range and Quick export controls should share the same footer alignment."""
+    design_window.show()
+    qapp.processEvents()
+
+    range_bar = design_window.import_range_bar
+    export_card = design_window.import_export_card
+    assert abs(range_bar.geometry().center().y() - export_card.geometry().center().y()) <= 1
+
+
+def test_export_checkboxes_remain_live_after_deferred_delete(design_window, qapp):
+    """The redesigned table must not retain references to Qt-deleted checkboxes."""
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+
+    assert len(design_window.export_items_map) == 23
+    assert sum(box.isChecked() for box in design_window.export_items_map.values()) == 22
+    design_window.deselect_all_exports()
+    assert not any(box.isChecked() for box in design_window.export_items_map.values())
+    design_window.select_all_exports()
+    assert all(box.isChecked() for box in design_window.export_items_map.values())
+
+
+def test_export_selected_items_handles_wrapped_checkboxes(design_window, tmp_path):
+    """The redesigned table's centered checkbox holders must still trigger exports."""
+    design_window.deselect_all_exports()
+    design_window.export_items_map["display"].setChecked(True)
+    design_window.active_frame_range = FrameRange(4, 1, 2)
+
+    with (
+        patch("microlive.gui.app.QFileDialog.getExistingDirectory", return_value=str(tmp_path)),
+        patch("microlive.gui.app.QMessageBox.information"),
+        patch.object(design_window, "_export_displayed_image") as export_image,
+    ):
+        design_window.export_selected_items()
+
+    export_image.assert_called_once()
+    output_path = export_image.call_args.args[0]
+    assert output_path.name.endswith(".png")
+    assert "frames_001-002" in output_path.name
+
+
+def test_tracking_threshold_buttons_have_separate_readable_geometry(design_window, qapp):
+    """Fixed and Auto threshold actions must have room for their labels."""
+    design_window.tabs.setCurrentIndex(4)
+    design_window.show()
+    qapp.processEvents()
+    fixed = design_window.fixed_threshold_btn
+    auto = design_window.auto_threshold_btn
+
+    for button in (fixed, auto):
+        assert button.width() >= 72
+        assert button.height() >= button.fontMetrics().height() + 8
+        assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()) + 16
+
+    assert not fixed.geometry().intersects(auto.geometry())
+
+
+def test_fixed_threshold_defaults_on_and_tracks_user_toggle(design_window, qapp):
+    """Fixed mode must be safe by default and follow both toggle directions."""
+    design_window.image_stack = None
+    design_window.tabs.setCurrentIndex(
+        design_window.tabs.indexOf(design_window.tracking_tab)
+    )
+    qapp.processEvents()
+
+    assert design_window.fixed_threshold_btn.isChecked()
+    assert design_window.use_fixed_threshold is True
+
+    design_window.fixed_threshold_btn.setChecked(False)
+    assert design_window.use_fixed_threshold is False
+
+    design_window.fixed_threshold_btn.setChecked(True)
+    assert design_window.use_fixed_threshold is True
+
+
+def test_tracking_reset_preserves_user_fixed_choice_until_new_dataset(
+    design_window,
+):
+    """Mask resets preserve user intent; dataset resets restore the default."""
+    design_window.fixed_threshold_btn.setChecked(False)
+
+    design_window.reset_tracking_tab()
+    assert not design_window.fixed_threshold_btn.isChecked()
+    assert design_window.use_fixed_threshold is False
+
+    design_window.reset_tracking_tab(restore_fixed_threshold_default=True)
+    assert design_window.fixed_threshold_btn.isChecked()
+    assert design_window.use_fixed_threshold is True
+
+
+def test_tracking_reset_does_not_emit_threshold_change(design_window):
+    """Clearing a dataset must not run detection through the threshold slider."""
+    slider = design_window.threshold_slider
+    signals_were_blocked = slider.blockSignals(True)
+    slider.setValue(25)
+    slider.blockSignals(signals_were_blocked)
+    emitted_values = []
+    slider.valueChanged.connect(emitted_values.append)
+    try:
+        design_window.image_stack = np.zeros((1, 1, 4, 4, 1), dtype=np.uint16)
+        design_window.source_image_stack = design_window.image_stack
+        design_window.current_frame = 10
+        design_window.reset_tracking_tab()
+    finally:
+        slider.valueChanged.disconnect(emitted_values.append)
+
+    assert emitted_values == []
+    assert slider.value() == 0
+    assert design_window.user_selected_threshold is None
+
+
+def test_fixed_threshold_toggle_reaches_tracking_engine(design_window):
+    """Tracking runs must receive the user's current Fixed selection."""
+    image = np.zeros((2, 1, 4, 4, 1), dtype=np.uint16)
+    mask = np.ones((4, 4), dtype=np.int32)
+    parameters = {
+        'channels_spots': [0],
+        'channels_cytosol': [0],
+        'channels_nucleus': [None],
+        'min_length_trajectory': 1,
+        'threshold_for_spot_detection': 10,
+        'yx_spot_size_in_px': 5,
+        'z_spot_size_in_px': 2,
+        'cluster_radius_nm': 500,
+        'maximum_spots_cluster': None,
+        'separate_clusters_and_spots': False,
+        'maximum_range_search_pixels': 7,
+        'memory': 0,
+        'list_voxels': [500, 160],
+        'use_fixed_size_for_intensity_calculation': True,
+        'link_using_3d_coordinates': True,
+    }
+
+    with patch('microlive.gui.app.mi.ParticleTracking') as tracking:
+        tracking.return_value.run.return_value = ([pd.DataFrame()], image)
+        for checked in (True, False):
+            design_window.fixed_threshold_btn.setChecked(checked)
+            design_window.track_particles(
+                image, mask, None, None, parameters, use_maximum_projection=True
+            )
+            assert tracking.call_args.kwargs['use_fixed_threshold'] is checked
+
+
+def test_fast_gaussian_fit_defaults_off_and_reset_restores_full_fit(design_window):
+    """The GUI must use nonlinear Gaussian fitting unless the user opts into moments."""
+    assert design_window.fast_gaussian_fit is False
+    assert not design_window.fast_gaussian_fit_checkbox.isChecked()
+
+    design_window.fast_gaussian_fit_checkbox.setChecked(True)
+    assert design_window.fast_gaussian_fit is True
+
+    design_window.reset_tracking_tab()
+    assert design_window.fast_gaussian_fit is False
+    assert not design_window.fast_gaussian_fit_checkbox.isChecked()
+
+
+def test_threshold_histogram_initial_render_keeps_axis_labels_visible(design_window):
+    """The first histogram render must show the x-axis before slider interaction."""
+    design_window.image_stack = np.array(
+        [[[[[10], [20], [30], [40]], [[15], [25], [35], [45]]]]], dtype=np.uint16
+    )
+    design_window.source_image_stack = design_window.image_stack
+    design_window.current_frame = 0
+    design_window.current_channel = 0
+    design_window.segmentation_mask = None
+    design_window.cellpose_masks_cyto = None
+    design_window.cellpose_masks_nuc = None
+    design_window._active_mask_source = "none"
+    design_window.user_selected_threshold = None
+
+    design_window.update_threshold_histogram()
+
+    assert design_window.ax_threshold_hist.get_visible()
+    assert design_window.ax_threshold_hist.xaxis.get_visible()
+    assert design_window.ax_threshold_hist.get_xlabel() == "Intensity"
+    assert len(design_window.ax_threshold_hist.get_xticks()) > 0
+
+
+def test_tracking_mode_toggle_controls_projection_and_removes_legacy_controls(
+    design_window,
+):
+    """The compact switch must drive the shared 2D/3D state directly."""
+    assert design_window.use_maximum_projection is True
+    assert design_window.tracking_mode_toggle.isChecked() is False
+    assert design_window.tracking_mode_toggle.text() == "2D"
+    assert not hasattr(design_window, "btn_mode_2d")
+    assert not hasattr(design_window, "btn_mode_3d")
+    assert not hasattr(design_window, "use_2d_projection_checkbox")
+
+    design_window.df_tracking = pd.DataFrame(
+        {"spot_type": [0], "frame": [0], "particle": [1]}
+    )
+    design_window.multi_channel_tracking_data = {0: design_window.df_tracking.copy()}
+    design_window.tracked_channels = [0]
+    design_window.msd_data = {"is_3d": False}
+    design_window.image_stack = np.zeros((2, 3, 8, 8, 1), dtype=np.uint16)
+    with (
+        patch.object(design_window, "update_threshold_histogram"),
+        patch.object(design_window, "plot_tracking"),
+        patch.object(design_window, "reset_colocalization_tab"),
+    ):
+        design_window.tracking_mode_toggle.setChecked(True)
+        assert design_window.use_maximum_projection is False
+        assert design_window.tracking_mode_toggle.text() == "3D"
+        assert design_window.df_tracking.empty
+        assert design_window.multi_channel_tracking_data == {}
+        assert design_window.msd_data is None
+        design_window.tracking_mode_toggle.setChecked(False)
+
+    assert design_window.use_maximum_projection is True
+    assert design_window.tracking_mode_toggle.text() == "2D"
+
+
+def test_msd_fit_slider_tracks_valid_lags_and_recalculates_live(design_window):
+    """MSD fit lag points must follow tracking support and refresh on user changes."""
+    slider = design_window.msd_fit_points_slider
+
+    assert not hasattr(design_window, "msd_fit_points_spinbox")
+    assert slider.minimum() == 2
+
+    # A loaded movie without tracked trajectories cannot provide a valid MSD
+    # lag range, so the control remains safely disabled at its minimum.
+    design_window.total_frames = 12
+    design_window.image_stack = np.zeros((12, 1, 4, 4, 1), dtype=np.uint16)
+    design_window._sync_msd_fit_points_slider(12, reset_value=True)
+    assert slider.maximum() == 2
+    assert slider.value() == 2
+    assert not slider.isEnabled()
+
+    rows = [
+        {
+            "spot_type": 0,
+            "frame": frame,
+            "particle": particle,
+            "x": float(frame + particle),
+            "y": float(particle),
+        }
+        for particle in range(5)
+        for frame in range(12)
+    ]
+    design_window.df_tracking = pd.DataFrame(
+        rows
+    )
+    design_window.msd_tracking_channel_combo.clear()
+    design_window.msd_tracking_channel_combo.addItem("Ch 0", 0)
+    design_window._sync_msd_fit_points_slider(12, reset_value=True)
+    assert slider.maximum() == 11
+    assert slider.value() == 5
+    assert slider.isEnabled()
+
+    design_window.msd_data = {"D_um2_s": 1.0}
+    design_window.tracking_D_um2_s = 1.0
+    design_window.tracking_msd_channel = 0
+    with patch.object(design_window, "calculate_msd_from_gui") as calculate_msd:
+        slider.setValue(7)
+    calculate_msd.assert_called_once_with()
+    assert design_window.msd_data is None
+    assert design_window.tracking_D_um2_s is None
+
+    # A crop to five frames clamps the selected fit length, while a movie
+    # shorter than the required minimum disables the control safely.
+    design_window._sync_msd_fit_points_slider(5)
+    assert slider.maximum() == 4
+    assert slider.value() == 4
+    design_window._sync_msd_fit_points_slider(2)
+    assert slider.maximum() == 2
+    assert slider.value() == 2
+    assert not slider.isEnabled()
+    assert not design_window.calculate_msd_button.isEnabled()
+
+    # Three complete tracked frames provide two lag points and are sufficient.
+    design_window._sync_msd_fit_points_slider(3)
+    assert design_window.calculate_msd_button.isEnabled()
+
+
+def test_msd_results_invalidate_when_tracking_changes(design_window):
+    """MSD survives tab navigation but clears when its tracking input changes."""
+    design_window.total_frames = 10
+    design_window.image_stack = np.zeros((10, 1, 4, 4, 1), dtype=np.uint16)
+    design_window.msd_data = {"D_um2_s": 1.0}
+    design_window.msd_per_trajectory = pd.DataFrame({"time_lag_s": [1.0]})
+    design_window.msd_per_cell = {0: {"D_values": [1.0]}}
+    design_window.tracking_D_um2_s = 1.0
+    design_window.tracking_D_px2_s = 2.0
+    design_window.tracking_msd_mode = "2D"
+    design_window.tracking_msd_channel = 0
+    design_window.tracked_channels = [0]
+    design_window.multi_channel_tracking_data = {
+        0: pd.DataFrame({"spot_type": [0], "frame": [0], "particle": [1]})
+    }
+
+    design_window.clear_channel_tracking(channel=0)
+
+    assert design_window.msd_data is None
+    assert design_window.msd_per_trajectory is None
+    assert design_window.msd_per_cell is None
+    assert design_window.tracking_D_um2_s is None
+    assert design_window.tracking_D_px2_s is None
+    assert design_window.tracking_msd_mode is None
+    assert design_window.tracking_msd_channel is None
+
+
+def test_msd_metadata_records_fit_range_and_displayed_summary(design_window, tmp_path):
+    """Metadata must distinguish the ensemble fit from the result shown in the GUI."""
+    design_window.fast_gaussian_fit = False
+    design_window.snr_method = "disk_doughnut"
+    design_window.tracking_parameters_per_channel = {
+        0: {
+            "fast_gaussian_fit": False,
+            "snr_method": "disk_doughnut",
+        }
+    }
+    design_window.tracking_D_um2_s = 1.25
+    design_window.tracking_D_px2_s = 2.5
+    design_window.tracking_msd_mode = "2D"
+    design_window.tracking_msd_channel = 0
+    design_window.tracking_msd_fit_points_requested = 4
+    design_window.tracking_msd_fit_points_used = 3
+    design_window.tracking_msd_fit_lag_start_s = 2.0
+    design_window.tracking_msd_fit_lag_end_s = 6.0
+    design_window.tracking_msd_display_D_um2_s = 1.5
+    design_window.tracking_msd_display_D_px2_s = 3.0
+    design_window.tracking_msd_display_D_std_um2_s = 0.2
+    design_window.tracking_msd_display_D_std_px2_s = 0.4
+    design_window.tracking_msd_summary_method = "Per-trajectory test summary"
+
+    metadata_path = tmp_path / "metadata.txt"
+    design_window._export_metadata(metadata_path)
+    metadata_text = metadata_path.read_text()
+
+    assert "Fit Lag Points Requested" in metadata_text and "4" in metadata_text
+    assert "Fit Lag Points Used" in metadata_text and "3" in metadata_text
+    assert "Fitted Lag-Time Range (s)" in metadata_text and "2 - 6" in metadata_text
+    assert "Ensemble Diffusion Coefficient (µm²/s)" in metadata_text
+    assert "Displayed Summary Method" in metadata_text
+    assert "Per-trajectory test summary" in metadata_text
+    assert "Displayed Diffusion Coefficient (µm²/s)" in metadata_text
+    assert "Fast Gaussian Fit....................... False" in metadata_text
+    assert "Channel 0 Fast Gaussian Fit............. No" in metadata_text
+    assert "Channel 0 SNR Method.................... disk_doughnut" in metadata_text
+
+
+def test_msd_calculation_records_actual_fit_provenance(design_window):
+    """A real MSD calculation must retain the requested and actual fitted lag range."""
+    rows = [
+        {
+            "spot_type": 0,
+            "frame": frame,
+            "particle": particle,
+            "x": float(frame + particle),
+            "y": float(particle),
+        }
+        for particle in range(5)
+        for frame in range(4)
+    ]
+    design_window.total_frames = 4
+    design_window.image_stack = np.zeros((4, 1, 4, 4, 1), dtype=np.uint16)
+    design_window.df_tracking = pd.DataFrame(rows)
+    design_window.tracked_channels = [0]
+    design_window.voxel_yx_nm = 100.0
+    design_window.time_interval_value = 2.0
+    design_window.msd_tracking_channel_combo.clear()
+    design_window.msd_tracking_channel_combo.addItem("Ch 0", 0)
+    design_window._sync_msd_fit_points_slider(4, reset_value=True)
+    design_window.msd_fit_points_slider.setValue(2)
+
+    assert design_window.msd_data is not None
+    assert design_window.msd_data["fit_points_requested"] == 2
+    assert design_window.msd_data["fit_points_used"] == 2
+    assert design_window.msd_data["fit_lag_start_s"] == pytest.approx(2.0)
+    assert design_window.msd_data["fit_lag_end_s"] == pytest.approx(4.0)
+    assert design_window.tracking_msd_fit_points_requested == 2
+    assert design_window.tracking_msd_fit_points_used == 2
+    assert design_window.tracking_msd_summary_method == "Ensemble MSD linear fit"
+
+
+def test_tracking_parameter_panel_uses_compact_untitled_groups(design_window):
+    """Redundant panel captions must not consume vertical layout space."""
+    for object_name in (
+        "trackingSourceGroup",
+        "trackingThresholdGroup",
+        "trackingActionGroup",
+        "trackingParametersGroup",
+    ):
+        group = design_window.findChild(QGroupBox, object_name)
+        assert group is not None
+        assert group.title() == ""
+
+    assert not any(
+        label.text() == "Tracking Parameters"
+        for label in design_window.findChildren(QLabel)
+    )
+    assert not any(
+        label.text() == "Run tracking in each channel to add:"
+        for label in design_window.findChildren(QLabel)
+    )
+
+
+def test_tracking_zoom_status_row_is_removed(design_window):
+    """The Tracking panel should not reserve space for redundant zoom text."""
+    assert not hasattr(design_window, "tracking_zoom_label")
+    assert not any(
+        label.text() == "Click-drag to zoom, Double-click to reset"
+        for label in design_window.tracking_tab.findChildren(QLabel)
+    )
+
+
+def test_all_tabs_remain_available(design_window, qapp):
+    expected_tabs = [
+        "Import",
+        "Registration",
+        "Segmentation",
+        "Photobleaching",
+        "Tracking",
+        "MSD",
+        "Distribution",
+        "Time Course",
+        "Correlation",
+        "Colocalization",
+        "Visualization",
+        "Export",
+    ]
+    assert [design_window.tabs.tabText(i) for i in range(design_window.tabs.count())] == expected_tabs
+    for index in range(design_window.tabs.count()):
+        design_window.tabs.setCurrentIndex(index)
+        qapp.processEvents()
+        assert design_window.tabs.currentIndex() == index
+
+
+def test_export_metadata_includes_distance_coloc_and_imported_masks_without_truncation(
+    design_window, tmp_path, capsys
+):
+    """Metadata export must include distance colocalization stats, imported TYX masks,
+    fixed threshold, and image source provenance without AttributeError truncation."""
+    design_window.masks_imported = True
+    design_window.use_tyx_masks = True
+    cyto_tyx = np.zeros((4, 8, 8), dtype=np.uint16)
+    cyto_tyx[:, 1:3, 1:3] = 1
+    cyto_tyx[:, 4:6, 4:6] = 2
+    design_window.cellpose_masks_cyto_tyx = cyto_tyx
+    design_window.cellpose_masks_cyto = cyto_tyx[0]
+    design_window.cellpose_masks_nuc_tyx = None
+    design_window.cellpose_masks_nuc = None
+    design_window.use_fixed_threshold = True
+    design_window.tracking_parameters_per_channel = {}
+    if design_window.image_source_combo.findText("Photobleaching Corrected") < 0:
+        design_window.image_source_combo.addItem("Photobleaching Corrected")
+    design_window.image_source_combo.setCurrentText("Photobleaching Corrected")
+    design_window.distance_coloc_results = {
+        "channel_0": 0,
+        "channel_1": 1,
+        "threshold_distance_px": 3.0,
+        "threshold_distance_nm": 300.0,
+        "use_3d": False,
+        "cell_selection": 1,
+    }
+    design_window.df_tracking = pd.DataFrame(
+        [
+            {"spot_type": 0, "cell_id": 1, "is_colocalized_distance": True},
+            {"spot_type": 0, "cell_id": 1, "is_colocalized_distance": True},
+            {"spot_type": 0, "cell_id": 1, "is_colocalized_distance": False},
+            {"spot_type": 1, "cell_id": 1, "is_colocalized_distance": False},
+            {"spot_type": 1, "cell_id": 1, "is_colocalized_distance": True},
+            {"spot_type": 0, "cell_id": 2, "is_colocalized_distance": True},
+            {"spot_type": 0, "cell_id": 2, "is_colocalized_distance": True},
+            {"spot_type": 0, "cell_id": 1, "is_colocalized_distance": None},
+        ]
+    )
+
+    metadata_path = tmp_path / "metadata_full.txt"
+    design_window._export_metadata(metadata_path)
+    captured = capsys.readouterr()
+    assert "Error writing metadata" not in captured.out
+    assert "Error writing metadata" not in captured.err
+
+    metadata_text = metadata_path.read_text()
+    assert metadata_text.rstrip().endswith("END OF METADATA\n" + "=" * 70)
+    assert "Imported Masks" in metadata_text
+    assert "Cytosol Mask............................ Yes (2 cells, 4 frames)" in metadata_text
+    assert "Use Fixed Threshold..................... True" in metadata_text
+    assert "Using Photobleaching Corrected Image.... Yes" in metadata_text
+    assert "Colocalized Spots....................... 2" in metadata_text
+    assert "Ch0 Only................................ 1" in metadata_text
+    assert "Ch1 Only................................ 1" in metadata_text
+    assert "Total Unique Spots...................... 4" in metadata_text
+    assert "Colocalization %........................ 50.00%" in metadata_text
+
+
+def test_analysis_subtab_labels_fit_bold_font_without_clipping(design_window, qapp):
+    """Analysis sub-tab bars must use bold font metrics matching ::tab so labels
+    like 'Verify Distance' are never clipped in either dark or light themes."""
+    from PyQt5.QtGui import QFont, QFontMetrics
+
+    subtab_groups = (
+        (2, design_window.segmentation_method_tabs),
+        (9, design_window.coloc_subtabs),
+    )
+
+    for dark in (True, False):
+        design_window.applyTheme(dark)
+        for tab_index, tabs in subtab_groups:
+            design_window.tabs.setCurrentIndex(tab_index)
+            qapp.processEvents()
+            tab_bar = tabs.tabBar()
+            assert tab_bar.font().bold(), (
+                f"Expected bold font on tab bar for tab index {tab_index} (dark={dark})"
+            )
+            bold_font = QFont(tab_bar.font())
+            bold_font.setBold(True)
+            fm = QFontMetrics(bold_font)
+            for i in range(tab_bar.count()):
+                label = tab_bar.tabText(i)
+                bold_advance = fm.horizontalAdvance(label)
+                # 31px = 12px left + 12px right padding + 2px borders + 5px margin-right
+                content_box = tab_bar.tabRect(i).width() - 31
+                assert content_box >= bold_advance, (
+                    f"Sub-tab {label!r} (dark={dark}) clipped: "
+                    f"content_box={content_box}px < bold_advance={bold_advance}px"
+                )
+
+
+def _make_parity_test_movie():
+    """Build a deterministic 3-frame bleached 3D movie with nuclear-edge, high-Z, and border spots."""
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(20261224)
+    t_len, z_len, h, w = 3, 7, 96, 96
+    mask_cyto = np.zeros((h, w), dtype=np.int32)
+    mask_cyto[12:84, 12:84] = 1
+    mask_nuc = np.zeros((h, w), dtype=np.int32)
+    mask_nuc[36:60, 36:60] = 1
+    # Ensure a spot sits right at the nuclear boundary (x=36) and on high Z planes {4, 5}
+    spots_zyx = [
+        (4, 48, 36),  # nuclear envelope boundary (must NOT be dropped in dual cyto+nuc mode)
+        (5, 28, 28),  # cytosolic high-Z (z=5 >= n_z=2!)
+        (4, 68, 68),  # cytosolic high-Z (z=4 >= n_z=2!)
+        (5, 48, 48),  # nuclear interior
+    ]
+    baselines = [2200.0, 1800.0, 1500.0]
+    vol = np.zeros((t_len, z_len, h, w, 1), dtype=np.uint16)
+    zz, yy, xx = np.mgrid[0:z_len, 0:h, 0:w]
+    cell_profile = gaussian_filter((mask_cyto > 0).astype(np.float32) * 200.0, sigma=4.0)
+    for t_idx, base in enumerate(baselines):
+        frame = (base + cell_profile)[None] + rng.normal(0.0, 12.0, size=(z_len, h, w)).astype(np.float32)
+        for sz, sy, sx in spots_zyx:
+            frame += 1400.0 * np.exp(
+                -((zz - sz) ** 2 / (2.0 * 1.0 ** 2) + (yy - sy) ** 2 / (2.0 * 1.5 ** 2) + (xx - sx) ** 2 / (2.0 * 1.5 ** 2))
+            )
+        vol[t_idx, ..., 0] = np.clip(frame, 0, 65535).astype(np.uint16)
+    return vol, mask_cyto, mask_nuc
+
+
+@pytest.fixture(scope="module")
+def _parity_movie_cache():
+    return _make_parity_test_movie()
+
+
+@pytest.fixture
+def parity_test_movie(_parity_movie_cache):
+    vol, mask_cyto, mask_nuc = _parity_movie_cache
+    return vol.copy(), mask_cyto.copy(), mask_nuc.copy()
+
+
+@pytest.mark.parametrize("is_2d", [True, False])
+@pytest.mark.parametrize("use_fixed", [True, False])
+def test_preview_and_full_detection_match_across_2d_3d_fixed_and_dynamic_modes(
+    design_window, parity_test_movie, is_2d, use_fixed
+):
+    vol, mask_cyto, mask_nuc = parity_test_movie
+    design_window.image_stack = vol
+    design_window.source_image_stack = vol
+    design_window.corrected_image = None
+    design_window.registered_image = None
+    design_window.total_frames = vol.shape[0]
+    design_window.current_channel = 0
+    design_window.voxel_z_nm = 300.0
+    design_window.voxel_yx_nm = 130.0
+    design_window.yx_spot_size_in_px = 5
+    design_window.z_spot_size_in_px = 2
+    design_window.channels_cytosol = [0]
+    design_window.channels_nucleus = [0]
+    design_window.cellpose_masks_cyto = mask_cyto
+    design_window.cellpose_masks_nuc = mask_nuc
+    design_window.use_tyx_masks = False
+    design_window._active_mask_source = "cellpose"
+    design_window.use_maximum_projection = is_2d
+    design_window._set_fixed_threshold_mode(use_fixed)
+    design_window.maximum_spots_cluster = None
+    design_window.random_mode_enabled = False
+    # Choose a mid-movie threshold so Fixed=ON vs Fixed=OFF differ across bleached frames
+    thr = 2150.0 if is_2d else 2350.0
+    design_window.user_selected_threshold = thr
+    design_window.threshold_spot_detection = thr
+
+    from joblib import parallel_backend
+
+    with (
+        parallel_backend("threading"),
+        patch.object(design_window, "plot_tracking"),
+        patch.object(design_window, "populate_colocalization_channels"),
+    ):
+        design_window.detect_spots_all_frames()
+    df_det = design_window.df_tracking.copy()
+    assert not df_det.empty
+
+    # Verify the nuclear-envelope spot at (y=48, x=36) was NOT dropped by a 4px dead zone
+    dists_nuc = np.hypot(df_det["y"].to_numpy() - 48.0, df_det["x"].to_numpy() - 36.0)
+    assert np.min(dists_nuc) <= 2.5
+
+    # Compare Single-Frame Preview against full Detection on every frame t = 0, 1, 2
+    design_window._clear_all_tracking_data()
+    design_window.user_selected_threshold = thr
+    design_window.threshold_spot_detection = thr
+    for t_idx in range(vol.shape[0]):
+        design_window.current_frame = t_idx
+        with patch.object(design_window, "plot_tracking"):
+            design_window.detect_spots_in_current_frame()
+        prev_df = (
+            design_window.detected_spots_frame.copy()
+            if design_window.detected_spots_frame is not None
+            else pd.DataFrame(columns=["z", "y", "x"])
+        )
+        det_t = df_det[df_det["frame"] == t_idx]
+        prev_coords = prev_df[["z", "y", "x"]].to_numpy(dtype=float) if len(prev_df) else np.empty((0, 3))
+        det_coords = det_t[["z", "y", "x"]].to_numpy(dtype=float) if len(det_t) else np.empty((0, 3))
+        if len(prev_coords):
+            prev_coords = prev_coords[np.lexsort((prev_coords[:, 2], prev_coords[:, 1], prev_coords[:, 0]))]
+        if len(det_coords):
+            det_coords = det_coords[np.lexsort((det_coords[:, 2], det_coords[:, 1], det_coords[:, 0]))]
+        assert len(prev_coords) == len(det_coords), f"Frame {t_idx} mismatch: prev={len(prev_coords)} vs det={len(det_coords)}"
+        if len(prev_coords):
+            np.testing.assert_allclose(prev_coords, det_coords, atol=1e-6)
+
+
+def test_time_slider_and_fixed_toggle_refresh_untracked_preview(
+    design_window, parity_test_movie
+):
+    vol, mask_cyto, _ = parity_test_movie
+    design_window.image_stack = vol
+    design_window.source_image_stack = vol
+    design_window.corrected_image = None
+    design_window.registered_image = None
+    design_window.total_frames = vol.shape[0]
+    design_window.current_frame = 0
+    design_window.current_channel = 0
+    design_window.voxel_z_nm = 300.0
+    design_window.voxel_yx_nm = 130.0
+    design_window.yx_spot_size_in_px = 5
+    design_window.z_spot_size_in_px = 2
+    design_window.channels_cytosol = [0]
+    design_window.channels_nucleus = [None]
+    design_window.segmentation_mask = mask_cyto
+    design_window._active_mask_source = "watershed"
+    design_window.use_maximum_projection = True
+    design_window.multi_channel_tracking_data = {}
+    design_window.tabs.setCurrentIndex(design_window.tabs.indexOf(design_window.tracking_tab))
+    design_window.time_slider_tracking.setMaximum(vol.shape[0] - 1)
+    design_window._set_fixed_threshold_mode(True)
+    # Threshold sits below Frame 0 background (2400) so Fixed=ON detects 0..4, vs Dynamic detects clearly on Frame 2 (1700)
+    design_window.user_selected_threshold = 2150.0
+    design_window.threshold_spot_detection = 2150.0
+
+    with (
+        patch.object(design_window, "plot_tracking"),
+        patch.object(design_window, "update_threshold_histogram"),
+    ):
+        design_window.time_slider_tracking.setValue(2)
+        assert design_window.detected_spots_frame is not None
+        assert int(design_window.detected_spots_frame["frame"].iloc[0]) == 2
+        count_fixed = len(design_window.detected_spots_frame)
+
+        design_window.fixed_threshold_btn.setChecked(False)
+        assert design_window.use_fixed_threshold is False
+        assert design_window.detected_spots_frame is not None
+        assert int(design_window.detected_spots_frame["frame"].iloc[0]) == 2
+        assert len(design_window.detected_spots_frame) != count_fixed or count_fixed > 0
+
+
+def test_segmentation_tab_defaults_maxproj_on_and_auto_computes_watershed(design_window):
+    """Synthetic multi-frame stack verifies T+Z default ON, auto watershed, toggle, and mask protection."""
+    rng = np.random.default_rng(20261225)
+    t_dim, z_dim, h, w, c_dim = 4, 3, 128, 128, 1
+    yy, xx = np.ogrid[:h, :w]
+    cell = ((yy - 64.0) ** 2 + (xx - 64.0) ** 2) <= 32.0 ** 2
+    vol = np.zeros((t_dim, z_dim, h, w, c_dim), dtype=np.uint16)
+    for t in range(t_dim):
+        lam = np.where(cell, 180.0 - 20.0 * t, 2.0)
+        for z in range(z_dim):
+            vol[t, z, :, :, 0] = rng.poisson(lam).astype(np.uint16)
+
+    design_window.reset_segmentation_tab()
+    assert design_window.use_max_proj_for_segmentation is True
+    assert design_window.use_max_proj_checkbox.isChecked() is True
+    assert design_window.segmentation_time_slider.isEnabled() is False
+    assert design_window.segmentation_z_slider.isEnabled() is False
+
+    design_window.image_stack = vol
+    design_window.source_image_stack = vol
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.total_frames = t_dim
+    design_window.number_color_channels = c_dim
+    design_window.reset_segmentation_z_slider()
+    assert design_window.segmentation_z_slider.isEnabled() is False
+
+    # Switch to Segmentation tab (index 2) without touching the threshold slider
+    seg_idx = design_window.tabs.indexOf(design_window.segmentation_tab)
+    design_window.segmentation_method_tabs.setCurrentIndex(0)
+    with patch.object(design_window, "plot_segmentation"):
+        design_window.tabs.setCurrentIndex(seg_idx)
+    assert design_window.segmentation_mask is not None
+    assert int(np.sum(design_window.segmentation_mask > 0)) > 0
+    assert design_window.segmentation_mode == "watershed"
+    assert design_window.segmentation_maxproj is not None
+
+    # Unchecking max projection re-enables time/Z controls and re-segments single frame
+    with patch.object(design_window, "plot_segmentation"):
+        design_window.use_max_proj_checkbox.setChecked(False)
+    assert design_window.use_max_proj_for_segmentation is False
+    assert design_window.segmentation_time_slider.isEnabled() is True
+    assert design_window.segmentation_z_slider.isEnabled() is True
+    assert design_window.segmentation_mask is not None
+    assert int(np.sum(design_window.segmentation_mask > 0)) > 0
+
+    # Active Cellpose/imported mask must NOT be overwritten when switching back to Watershed sub-tab
+    sentinel = cell.astype(np.int32)
+    design_window.segmentation_mask = None
+    design_window.cellpose_masks_cyto = sentinel
+    with (
+        patch.object(design_window, "plot_cellpose_results"),
+        patch.object(design_window, "plot_segmentation"),
+    ):
+        design_window.segmentation_method_tabs.setCurrentIndex(1)
+        design_window.segmentation_method_tabs.setCurrentIndex(0)
+    assert design_window.segmentation_mask is None
+    assert design_window.cellpose_masks_cyto is sentinel
+
+
+def _setup_knife_edit_session(design_window, mask):
+    vol = np.zeros((2, 1, mask.shape[0], mask.shape[1], 1), dtype=np.uint16)
+    design_window.image_stack = vol
+    design_window.source_image_stack = vol
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.total_frames = 2
+    design_window.number_color_channels = 1
+    design_window.segmentation_current_channel = 0
+    design_window.segmentation_current_frame = 0
+    design_window.segmentation_mask = mask.astype(np.int32).copy()
+    design_window.segmentation_mode = "watershed"
+    design_window.cellpose_masks_cyto = None
+    design_window.cellpose_masks_nuc = None
+    design_window.edit_mode_active = True
+    design_window.edit_current_mask_key = "watershed"
+    design_window.edit_source_is_tyx = False
+    design_window.edit_original_mask = mask.astype(np.int32).copy()
+    design_window.edit_original_2d = mask.astype(np.int32).copy()
+    design_window.edit_working_mask = mask.astype(np.int32).copy()
+    design_window.edit_undo_stack = []
+    design_window._knife_just_cut = False
+    design_window._set_edit_tool("knife")
+    design_window.plot_edit_mode()
+    design_window.canvas_segmentation.draw()
+
+
+def test_knife_double_click_near_border_extends_and_separates_cell(design_window):
+    """Real Qt double-click order (with 1 px inward tremor) must still seal both ends to border."""
+    from types import SimpleNamespace
+
+    mask = np.zeros((512, 512), dtype=np.int32)
+    mask[120:400, 0:512] = 1
+    initial_area = int(mask.sum())
+    _setup_knife_edit_session(design_window, mask)
+    ax = design_window.ax_segmentation
+
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=ax, xdata=18.0, ydata=220.0, button=1, dblclick=False)
+    )
+    # Double-click fires single-click then dblclick with slight 1 px inward tremor
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=ax, xdata=494.0, ydata=230.0, button=1, dblclick=False)
+    )
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=ax, xdata=493.0, ydata=230.0, button=1, dblclick=True)
+    )
+
+    out = design_window.segmentation_mask
+    assert out is not None
+    assert 0 < int(out.sum()) < initial_area
+    # Smaller top piece (y=120..215) removed; larger bottom piece (y=235..399) preserved
+    assert int(out[120:215, :].sum()) == 0
+    assert int(out[235:399, :].sum()) > 70000
+    assert "Saved" in design_window.statusBar().currentMessage() or "Edited mask saved" in design_window.statusBar().currentMessage()
+
+
+def test_knife_parallel_near_border_and_mask_aware_margin_cut_cleanly(design_window):
+    """Shallow/parallel start snaps to top border and 38 px mask-bridged end seals to top border."""
+    from types import SimpleNamespace
+
+    mask = np.zeros((512, 512), dtype=np.int32)
+    mask[0:360, 100:420] = 1
+    _setup_knife_edit_session(design_window, mask)
+    ax = design_window.ax_segmentation
+
+    # Start 14 px from top border, next point slightly higher (parallel/shallow angle),
+    # dip down around a lobe, and finish 38 px inside mask bridged to the top border.
+    for x, y, dbl in [
+        (180.0, 14.0, False),
+        (230.0, 10.0, False),
+        (250.0, 75.0, False),
+        (320.0, 38.0, False),
+        (320.0, 38.0, True),
+    ]:
+        design_window._on_edit_mouse_press(
+            SimpleNamespace(inaxes=ax, xdata=x, ydata=y, button=1, dblclick=dbl)
+        )
+
+    out = design_window.segmentation_mask
+    assert out is not None
+    # Lobe bounded by top border y=0 and cut (180,0)-(180,14)-(230,10)-(250,75)-(320,38)-(320,0) removed
+    assert int(out[2, 200:310].sum()) == 0
+    # Left main body touching top border must NOT be slashed sideways to x=0
+    assert int(out[10, 105:170].sum()) > 0
+    assert int(out[200:350, 110:410].sum()) > 40000
+
+
+def test_knife_accepts_click_slightly_outside_axes_spine(design_window):
+    """Knife clicks just outside ax_segmentation.bbox clamp onto the exact image border."""
+    from types import SimpleNamespace
+
+    mask = np.zeros((512, 512), dtype=np.int32)
+    mask[120:400, 0:512] = 1
+    initial_area = int(mask.sum())
+    _setup_knife_edit_session(design_window, mask)
+    ax = design_window.ax_segmentation
+    bbox = ax.bbox
+    _, y_disp = ax.transData.transform((0.0, 220.0))
+
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=None, xdata=None, ydata=None, x=bbox.x0 - 8.0, y=y_disp, button=1, dblclick=False)
+    )
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=None, xdata=None, ydata=None, x=bbox.x1 + 8.0, y=y_disp, button=1, dblclick=False)
+    )
+    design_window._on_edit_mouse_press(
+        SimpleNamespace(inaxes=None, xdata=None, ydata=None, x=bbox.x1 + 8.0, y=y_disp, button=1, dblclick=True)
+    )
+
+    out = design_window.segmentation_mask
+    assert out is not None
+    assert 0 < int(out.sum()) < initial_area
+    assert int(out[120:215, :].sum()) == 0
+    assert int(out[235:399, :].sum()) > 70000
+
+
+def _read_avi_frames(path: Path):
+    import cv2
+
+    cap = cv2.VideoCapture(str(path))
+    assert cap.isOpened(), f"Failed to open exported AVI: {path}"
+    frames = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames.append(frame)
+    cap.release()
+    return frames
+
+
+def test_video_export_locks_contrast_restores_state_and_single_scalebar(
+    design_window, tmp_path, monkeypatch
+):
+    """Display & Tracking AVI exports lock contrast across bursts, keep 1 ScaleBar, and restore state."""
+    from matplotlib_scalebar.scalebar import ScaleBar
+    from PyQt5.QtWidgets import QFileDialog, QMessageBox
+
+    stack = np.full((4, 1, 128, 128, 1), 10, dtype=np.uint16)
+    stack[:, 0, 20:108, 20:108, 0] = 500
+    # Transient spot burst (10x10 = 100 px = 0.61% > 0.05% top tail) on middle frames only
+    stack[1:3, 0, 58:68, 58:68, 0] = 5000
+
+    design_window.image_stack = stack
+    design_window.source_image_stack = stack
+    design_window.total_frames = 4
+    design_window.number_color_channels = 1
+    design_window.current_channel = 0
+    design_window.merged_mode = False
+    design_window.voxel_yx_nm = 130.0
+    design_window.time_interval_value = 1.0
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.display_zoom_roi = None
+    design_window.tracking_zoom_roi = None
+    design_window.display_time_text_checkbox.setChecked(False)
+    design_window.tracking_time_text_checkbox.setChecked(False)
+    design_window.channelDisplayParams[0] = {
+        "min_percentile": 0.1,
+        "max_percentile": 99.95,
+        "sigma": 0.0,
+        "low_sigma": 0.0,
+    }
+    design_window.tracking_min_percentile = 0.1
+    if hasattr(design_window, "min_percentile_spinbox_tracking"):
+        design_window.min_percentile_spinbox_tracking.setValue(0.1)
+    if hasattr(design_window, "max_percentile_spinbox_tracking"):
+        design_window.max_percentile_spinbox_tracking.setValue(99.95)
+
+    # Interactive mode still rescales per-frame (frame 0 bright cytosol vs burst frame 2 dim cytosol)
+    design_window.current_frame = 0
+    design_window.plot_image()
+    f0_img = np.asarray(design_window.ax_display.images[0].get_array())
+    design_window.current_frame = 2
+    design_window.plot_image()
+    f4_img = np.asarray(design_window.ax_display.images[0].get_array())
+    assert float(f0_img[30, 30]) > 0.9
+    assert float(f4_img[30, 30]) < 0.2
+
+    design_window.current_frame = 0
+    design_window.plot_tracking()
+    t0_img = np.asarray(design_window.ax_tracking.images[0].get_array())
+    design_window.current_frame = 2
+    design_window.plot_tracking()
+    t4_img = np.asarray(design_window.ax_tracking.images[0].get_array())
+    assert float(t0_img[30, 30]) > 0.9
+    assert float(t4_img[30, 30]) < 0.2
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
+
+    disp_avi = tmp_path / "display.avi"
+    track_avi = tmp_path / "tracking.avi"
+
+    design_window.current_frame = 1
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(disp_avi), "AVI Video (*.avi)"))
+    design_window.export_displayed_video()
+
+    assert design_window.current_frame == 1
+    assert len(design_window.ax_display.images) == 1
+    assert sum(isinstance(a, ScaleBar) for a in design_window.ax_display.artists) == 1
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(track_avi), "AVI Video (*.avi)"))
+    design_window.export_tracking_video()
+
+    assert design_window.current_frame == 1
+    assert len(design_window.ax_tracking.images) == 1
+    assert sum(isinstance(a, ScaleBar) for a in design_window.ax_tracking.artists) == 1
+
+    for avi_path in (disp_avi, track_avi):
+        frames = _read_avi_frames(avi_path)
+        assert len(frames) == 4
+        # Sample quiet cytosol patch far from center burst and corners/scalebar
+        h, w = frames[0].shape[:2]
+        cytosol_means = np.array([
+            float(f[int(h * 0.28):int(h * 0.36), int(w * 0.28):int(w * 0.36)].mean())
+            for f in frames
+        ])
+        assert float(cytosol_means.max() - cytosol_means.min()) < 4.0, (
+            f"{avi_path.name} cytosol brightness flickered: {cytosol_means}"
+        )
+
+
+def test_display_video_export_source_prompt(design_window, tmp_path, monkeypatch):
+    """Tab 1 prompts Corrected vs Original only when processed image exists, defaulting to Corrected."""
+    from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+
+    raw_stack = np.full((2, 1, 64, 64, 1), 10, dtype=np.uint16)
+    raw_stack[:, 0, 10:54, 10:54, 0] = 200
+    corr_stack = raw_stack.copy()
+    corr_stack[:, 0, 22:42, 22:42, 0] = 10000  # Bright marker unique to Corrected
+
+    design_window.image_stack = raw_stack
+    design_window.source_image_stack = raw_stack
+    design_window.total_frames = 2
+    design_window.number_color_channels = 1
+    design_window.current_channel = 0
+    design_window.merged_mode = False
+    design_window.voxel_yx_nm = None
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.display_time_text_checkbox.setChecked(False)
+    design_window.channelDisplayParams[0] = {
+        "min_percentile": 0.1,
+        "max_percentile": 99.95,
+        "sigma": 0.0,
+        "low_sigma": 0.0,
+    }
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
+
+    # 1) No processed image -> no prompt
+    prompt_calls = []
+    monkeypatch.setattr(
+        QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: (prompt_calls.append((args, kwargs)) or ("Original (raw image)", True)),
+    )
+    raw_only_avi = tmp_path / "raw_only.avi"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(raw_only_avi), "AVI Video (*.avi)"))
+    design_window.export_displayed_video()
+    assert len(prompt_calls) == 0
+    assert raw_only_avi.exists()
+
+    # 2) Processed image exists -> prompt defaults to "Corrected"
+    design_window.corrected_image = corr_stack
+    chosen = {"value": ("Corrected", True)}
+
+    def fake_get_item(parent, title, label, items, current=0, editable=False):
+        prompt_calls.append((items, current))
+        return chosen["value"]
+
+    monkeypatch.setattr(QInputDialog, "getItem", fake_get_item)
+
+    # Cancel -> no file written
+    cancel_avi = tmp_path / "cancel.avi"
+    chosen["value"] = ("", False)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(cancel_avi), "AVI Video (*.avi)"))
+    design_window.export_displayed_video()
+    assert not cancel_avi.exists()
+    assert prompt_calls[-1] == (["Corrected", "Original (raw image)"], 0)
+
+    # Select "Corrected" vs "Original (raw image)" and verify center vs outer-image brightness differs
+    corr_avi = tmp_path / "corrected.avi"
+    orig_avi = tmp_path / "original.avi"
+
+    chosen["value"] = ("Corrected", True)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(corr_avi), "AVI Video (*.avi)"))
+    design_window.export_displayed_video()
+
+    chosen["value"] = ("Original (raw image)", True)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(orig_avi), "AVI Video (*.avi)"))
+    design_window.export_displayed_video()
+
+    # Sample strictly inside the displayed image box (centered square in the figure canvas)
+    corr_f = _read_avi_frames(corr_avi)[0]
+    orig_f = _read_avi_frames(orig_avi)[0]
+    h, w = corr_f.shape[:2]
+    side = min(h, w)
+    cy, cx = h // 2, w // 2
+    corr_center = float(corr_f[cy - side // 16:cy + side // 16, cx - side // 16:cx + side // 16].mean())
+    corr_ring = float(corr_f[cy - side // 4:cy - side // 5, cx - side // 16:cx + side // 16].mean())
+    orig_center = float(orig_f[cy - side // 16:cy + side // 16, cx - side // 16:cx + side // 16].mean())
+    orig_ring = float(orig_f[cy - side // 4:cy - side // 5, cx - side // 16:cx + side // 16].mean())
+    assert corr_center - corr_ring > 50.0
+    assert abs(orig_center - orig_ring) < 5.0
+
+
+def test_tracking_vis_video_export_monotonic_frames_without_jump(
+    design_window, tmp_path, monkeypatch
+):
+    """Tab 11 video export must render frames 0..T-1 without jumping back to a particle's first frame."""
+    from PyQt5.QtWidgets import QFileDialog, QListWidgetItem, QMessageBox
+    from PyQt5.QtCore import Qt
+
+    stack = np.full((5, 1, 64, 64, 1), 100, dtype=np.uint16)
+    stack[:, 0, 10:54, 10:54, 0] = 500
+    design_window.image_stack = stack
+    design_window.total_frames = 5
+    design_window.number_color_channels = 1
+    design_window.current_channel = 0
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.has_tracked = True
+    design_window.tracking_vis_merged = False
+    design_window.tracking_vis_zoom_roi = None
+    design_window.df_tracking = pd.DataFrame({
+        "particle": [1, 1, 1],
+        "unique_particle": [1, 1, 1],
+        "frame": [1, 2, 3],
+        "y": [30.0, 31.0, 32.0],
+        "x": [30.0, 32.0, 34.0],
+        "spot_type": [0, 0, 0],
+    })
+    design_window.tracked_particles_list.clear()
+    item = QListWidgetItem("P1")
+    item.setData(Qt.UserRole, 1)
+    design_window.tracked_particles_list.addItem(item)
+    design_window.tracked_particles_list.setCurrentRow(0)
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
+
+    orig_display = design_window.display_tracking_visualization
+    seen_frames = []
+
+    def spy_display(*args, **kwargs):
+        if getattr(design_window, "_is_exporting_video", False):
+            seen_frames.append(int(design_window.current_frame))
+        return orig_display(*args, **kwargs)
+
+    monkeypatch.setattr(design_window, "display_tracking_visualization", spy_display)
+
+    out_avi = tmp_path / "tracking_vis.avi"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_avi), "AVI Video (*.avi)"))
+    design_window.current_frame = 2
+    design_window.export_tracking_visualization_video()
+
+    assert seen_frames == list(range(5))
+    assert design_window.current_frame == 2
+    assert len(_read_avi_frames(out_avi)) == 5
+
+
+def test_video_export_preserves_true_colors_across_avi_mp4_and_gif(
+    design_window, tmp_path, monkeypatch
+):
+    """Exported AVI, MP4, and GIF frames must preserve RGB order without Red<->Blue swap."""
+    import cv2
+    import imageio.v2 as imageio
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QFileDialog, QListWidgetItem, QMessageBox
+
+    stack = np.zeros((2, 1, 128, 128, 3), dtype=np.uint16)
+    stack[:, 0, 20:108, 20:108, 0] = 1000  # Ch0: Green
+    stack[:, 0, 20:108, 20:108, 1] = 1000  # Ch1: Magenta
+    stack[:, 0, 20:108, 20:108, 2] = 1000  # Ch2: Yellow
+
+    design_window.image_stack = stack
+    design_window.source_image_stack = stack
+    design_window.total_frames = 2
+    design_window.number_color_channels = 3
+    design_window.current_frame = 0
+    design_window.merged_mode = False
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.voxel_yx_nm = None
+    design_window.display_zoom_roi = None
+    design_window.tracking_zoom_roi = None
+    design_window.tracking_vis_zoom_roi = None
+    design_window.display_time_text_checkbox.setChecked(False)
+    design_window.tracking_time_text_checkbox.setChecked(False)
+    for ch in range(3):
+        design_window.channelDisplayParams[ch] = {
+            "min_percentile": 0.0,
+            "max_percentile": 100.0,
+            "sigma": 0.0,
+            "low_sigma": 0.0,
+        }
+    design_window.tracking_min_percentile = 0.0
+    if hasattr(design_window, "min_percentile_spinbox_tracking"):
+        design_window.min_percentile_spinbox_tracking.setValue(0.0)
+    if hasattr(design_window, "max_percentile_spinbox_tracking"):
+        design_window.max_percentile_spinbox_tracking.setValue(100.0)
+    if hasattr(design_window, "min_percentile_spinbox_tracking_vis"):
+        design_window.min_percentile_spinbox_tracking_vis.setValue(0.0)
+    if hasattr(design_window, "max_percentile_spinbox_tracking_vis"):
+        design_window.max_percentile_spinbox_tracking_vis.setValue(100.0)
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
+
+    def _median_center_rgb(path: Path, ext: str):
+        if ext == ".gif":
+            arr = imageio.imread(str(path))[..., :3]
+        else:
+            cap = cv2.VideoCapture(str(path))
+            ok, bgr = cap.read()
+            cap.release()
+            assert ok, f"Failed to decode frame from {path}"
+            arr = bgr[..., ::-1]  # BGR -> viewer RGB
+        h, w = arr.shape[:2]
+        patch = arr[int(h * 0.35):int(h * 0.65), int(w * 0.35):int(w * 0.65)]
+        return tuple(float(v) for v in np.median(patch.reshape(-1, 3), axis=0))
+
+    # 1) Tab 1 Display export: cover all 3 channel palettes and all 3 containers (5 encodes)
+    pred_g = lambda r, g, b: r < 25 and g > 200 and b < 25
+    pred_m = lambda r, g, b: r > 200 and g < 25 and b > 200
+    pred_y = lambda r, g, b: r > 200 and g > 200 and b < 25
+    for ch, ext, pred in (
+        (0, ".avi", pred_g),
+        (1, ".avi", pred_m),
+        (2, ".avi", pred_y),
+        (2, ".mp4", pred_y),
+        (2, ".gif", pred_y),
+    ):
+        design_window.current_channel = ch
+        out = tmp_path / f"disp_ch{ch}{ext}"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, _o=out, **kw: (str(_o), ""))
+        design_window.export_displayed_video()
+        rgb = _median_center_rgb(out, ext)
+        assert pred(*rgb), f"Display Ch{ch} {ext} wrong RGB: {rgb}"
+
+    # 2) Tab 5 Tracking export: cyan mask boundary contour must stay Cyan (R<25, G>120, B>120)
+    mask = np.zeros((128, 128), dtype=np.int32)
+    mask[30:98, 30:98] = 1
+    design_window.segmentation_mask = mask
+    design_window._active_mask_source = "segmentation"
+    design_window.tracking_show_masks_checkbox.setChecked(True)
+    design_window.current_channel = 0
+    for ext in (".avi", ".mp4", ".gif"):
+        out = tmp_path / f"track_cyan{ext}"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, _o=out, **kw: (str(_o), ""))
+        design_window.export_tracking_video()
+        if ext == ".gif":
+            arr = imageio.imread(str(out))[..., :3].astype(float)
+        else:
+            arr = _read_avi_frames(out)[0][..., ::-1].astype(float)
+        # Cyan boundary pixels have low Red and high Green+Blue
+        cyan_px = arr[(arr[..., 0] < 40) & (arr[..., 1] > 120) & (arr[..., 2] > 120)]
+        yellow_px = arr[(arr[..., 0] > 120) & (arr[..., 1] > 120) & (arr[..., 2] < 40)]
+        assert len(cyan_px) > 100, f"Tracking {ext} missing cyan boundary (yellow={len(yellow_px)})"
+        assert len(yellow_px) < len(cyan_px) // 4, f"Tracking {ext} swapped cyan to yellow ({len(yellow_px)} vs {len(cyan_px)})"
+
+    # 3) Tab 11 Tracking Visualization export: Ch2 Yellow stays Yellow across .avi/.mp4/.gif
+    design_window.has_tracked = True
+    design_window.tracking_vis_merged = False
+    design_window.tracking_vis_channels = [False, False, True]
+    design_window.current_channel = 2
+    design_window.df_tracking = pd.DataFrame({
+        "particle": [1, 1],
+        "unique_particle": [1, 1],
+        "frame": [0, 1],
+        "y": [64.0, 64.0],
+        "x": [64.0, 64.0],
+        "spot_type": [2, 2],
+    })
+    design_window.tracked_particles_list.clear()
+    item = QListWidgetItem("P1")
+    item.setData(Qt.UserRole, 1)
+    design_window.tracked_particles_list.addItem(item)
+    design_window.tracked_particles_list.setCurrentRow(0)
+    for ext in (".avi", ".mp4", ".gif"):
+        out = tmp_path / f"vis_ch2{ext}"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, _o=out, **kw: (str(_o), ""))
+        design_window.export_tracking_visualization_video()
+        if ext == ".gif":
+            arr = imageio.imread(str(out))[..., :3].astype(float)
+        else:
+            arr = _read_avi_frames(out)[0][..., ::-1].astype(float)
+        yellow_px = arr[(arr[..., 0] > 180) & (arr[..., 1] > 180) & (arr[..., 2] < 40)]
+        cyan_px = arr[(arr[..., 0] < 40) & (arr[..., 1] > 180) & (arr[..., 2] > 180)]
+        assert len(yellow_px) > 1000, f"TrackingVis Ch2 {ext} missing yellow (cyan={len(cyan_px)})"
+        assert len(cyan_px) < len(yellow_px) // 10, f"TrackingVis Ch2 {ext} swapped yellow to cyan"
+
+
+def _setup_parity_window(design_window, stack):
+    """Install a synthetic 5D stack directly onto design_window for display/tracking parity tests."""
+    T, Z, _Y, _X, C = stack.shape
+    design_window.image_stack = stack
+    design_window.source_image_stack = stack
+    design_window.total_frames = T
+    design_window.number_color_channels = C
+    design_window.current_frame = 0
+    design_window.current_channel = 0
+    design_window.merged_mode = False
+    design_window.registered_image = None
+    design_window.corrected_image = None
+    design_window.display_zoom_roi = None
+    design_window.tracking_zoom_roi = None
+    design_window.segmentation_mask = None
+    design_window.cellpose_masks_cyto = None
+    design_window.cellpose_masks_nuc = None
+    design_window._active_mask_source = "segmentation"
+    design_window.display_remove_background_checkbox.setChecked(False)
+    design_window.tracking_remove_background_checkbox.setChecked(False)
+    design_window.display_time_text_checkbox.setChecked(False)
+    design_window.tracking_time_text_checkbox.setChecked(False)
+    design_window.tracking_show_masks_checkbox.setChecked(False)
+    design_window.channelDisplayParams.clear()
+    design_window.display_min_percentile = 0.1
+    design_window.display_max_percentile = 99.95
+    design_window.display_sigma = 0.7
+    design_window.low_display_sigma = 0.15
+    design_window.tracking_min_percentile = 0.1
+    design_window.tracking_max_percentile = 99.95
+    if hasattr(design_window, "z_slider_display"):
+        design_window.z_slider_display.setMinimum(0)
+        design_window.z_slider_display.setMaximum(Z if Z > 1 else 0)
+        design_window.z_slider_display.setValue(Z if Z > 1 else 0)
+    if hasattr(design_window, "z_slider_tracking"):
+        design_window.z_slider_tracking.setMinimum(0)
+        design_window.z_slider_tracking.setMaximum(Z if Z > 1 else 0)
+        design_window.z_slider_tracking.setValue(Z if Z > 1 else 0)
+    if hasattr(design_window, "channelControlsTabs"):
+        design_window.channelControlsTabs.clear()
+        for ch in range(C):
+            widget = design_window.create_channel_visualization_controls(
+                ch, design_window._get_channel_display_params(ch)
+            )
+            design_window.channelControlsTabs.addTab(widget, f"Ch {ch}")
+        design_window.channelControlsTabs.setCurrentIndex(0)
+    if hasattr(design_window, "min_percentile_spinbox_tracking"):
+        design_window.update_tracking_sliders()
+
+
+def test_display_and_tracking_render_identical_pixels_for_same_source(design_window):
+    """Tab 1 Display and Tab 5 Tracking render identical float32 pixels with default smoothing."""
+    rng = np.random.default_rng(42)
+    stack = rng.integers(10, 60, size=(2, 3, 96, 96, 2), dtype=np.uint16)
+    # Add bright cytosol patch (large enough to stay near 1.0 after sigma=0.7) and a spot
+    stack[:, :, 20:50, 20:50, 0] = 2000
+    stack[:, 1, 70, 70, 0] = 2200
+    stack[:, :, 40:70, 40:70, 1] = 1500
+    _setup_parity_window(design_window, stack)
+
+    for ch in (0, 1):
+        design_window.update_channel(ch)
+        disp_arr = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+        trk_arr = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+        assert np.allclose(disp_arr, trk_arr, atol=1e-6), f"Ch{ch} mismatch: max diff {np.max(np.abs(disp_arr - trk_arr))}"
+        # Ensure no 3D dummy-channel dimming (bright plateau should reach ~1.0, not ~0.75)
+        assert float(disp_arr.max()) > 0.98, f"Ch{ch} display peak dimmed to {disp_arr.max()}"
+
+
+def test_display_and_tracking_bidirectional_channel_param_sync(design_window):
+    """Per-channel percentile and sigma edits sync bidirectionally between Display and Tracking."""
+    rng = np.random.default_rng(7)
+    stack = rng.integers(20, 200, size=(2, 2, 80, 80, 2), dtype=np.uint16)
+    stack[:, :, 15:40, 15:40, 0] = 1200
+    stack[:, :, 35:60, 35:60, 1] = 1800
+    _setup_parity_window(design_window, stack)
+
+    # 1) Display -> Tracking (including sigma/low_sigma)
+    design_window.onChannelParamsChanged(0, {
+        "min_percentile": 5.0,
+        "max_percentile": 99.0,
+        "sigma": 0.0,
+        "low_sigma": 0.0,
+    })
+    assert design_window.min_percentile_spinbox_tracking.value() == pytest.approx(5.0)
+    assert design_window.max_percentile_spinbox_tracking.value() == pytest.approx(99.0)
+    disp_arr = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+    trk_arr = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    assert np.allclose(disp_arr, trk_arr, atol=1e-6)
+
+    # 2) Switch to Ch 1, edit Tracking spinboxes, switch to Ch 0 and back to Ch 1
+    design_window.update_channel(1)
+    assert design_window.min_percentile_spinbox_tracking.value() == pytest.approx(0.1)
+    assert design_window.max_percentile_spinbox_tracking.value() == pytest.approx(99.95)
+    design_window.min_percentile_spinbox_tracking.setValue(8.0)
+    design_window.max_percentile_spinbox_tracking.setValue(97.5)
+    assert design_window.channelDisplayParams[1]["min_percentile"] == pytest.approx(8.0)
+    assert design_window.channelDisplayParams[1]["max_percentile"] == pytest.approx(97.5)
+
+    design_window.update_channel(0)
+    assert design_window.min_percentile_spinbox_tracking.value() == pytest.approx(5.0)
+    assert design_window.max_percentile_spinbox_tracking.value() == pytest.approx(99.0)
+
+    design_window.update_channel(1)
+    assert design_window.min_percentile_spinbox_tracking.value() == pytest.approx(8.0)
+    assert design_window.max_percentile_spinbox_tracking.value() == pytest.approx(97.5)
+    design_window.plot_image()
+    disp_ch1 = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+    trk_ch1 = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    assert np.allclose(disp_ch1, trk_ch1, atol=1e-6)
+
+
+def test_remove_background_matches_between_display_and_tracking(design_window):
+    """Remove Background masks outside pixels after normalization in both Display and Tracking."""
+    rng = np.random.default_rng(13)
+    stack = rng.integers(50, 120, size=(1, 2, 96, 96, 1), dtype=np.uint16)
+    stack[:, :, 24:72, 24:72, 0] = rng.integers(300, 600, size=(1, 2, 48, 48), dtype=np.uint16)
+    stack[:, :, 40:56, 40:56, 0] = 2000
+    _setup_parity_window(design_window, stack)
+
+    mask = np.zeros((96, 96), dtype=np.int32)
+    mask[24:72, 24:72] = 1
+    design_window.segmentation_mask = mask
+    design_window._active_mask_source = "segmentation"
+
+    # Capture unmasked interior first
+    design_window.plot_image()
+    unmasked_disp = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+
+    design_window.display_remove_background_checkbox.setChecked(True)
+    design_window.tracking_remove_background_checkbox.setChecked(True)
+    design_window.plot_image()
+    design_window.plot_tracking()
+
+    disp_arr = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+    trk_arr = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    assert np.allclose(disp_arr, trk_arr, atol=1e-6)
+    assert float(trk_arr[mask == 0].max()) == 0.0
+    assert np.allclose(trk_arr[mask > 0], unmasked_disp[mask > 0], atol=1e-6)
+
+
+def test_tracking_zoom_roi_recomputes_local_contrast_in_float32(design_window):
+    """Tracking zoom ROI stretches dim local regions in float32 and restores parity on reset."""
+    stack = np.full((1, 1, 100, 100, 1), 100, dtype=np.uint16)
+    # Bright region outside the zoom ROI
+    stack[0, 0, 5:20, 5:20, 0] = 10000
+    # Dim gradient inside the zoom ROI [40:90, 40:90]
+    stack[0, 0, 60:80, 60:80, 0] = 300
+    _setup_parity_window(design_window, stack)
+    design_window.onChannelParamsChanged(0, {
+        "min_percentile": 0.0,
+        "max_percentile": 100.0,
+        "sigma": 0.0,
+        "low_sigma": 0.0,
+    })
+
+    full_trk = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    assert float(full_trk[70, 70]) < 0.05
+
+    design_window.tracking_zoom_roi = (40, 90, 40, 90)
+    design_window.plot_tracking()
+    zoom_trk = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    assert float(zoom_trk[70, 70]) == pytest.approx(1.0, abs=1e-5)
+    assert float(zoom_trk[45, 45]) == pytest.approx(0.0, abs=1e-5)
+
+    design_window.tracking_zoom_roi = None
+    design_window.plot_tracking()
+    reset_trk = np.asarray(design_window.ax_tracking.images[0].get_array(), dtype=np.float32)
+    disp_arr = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+    assert np.allclose(reset_trk, disp_arr, atol=1e-6)
+
+
+def test_tracking_overlay_bar_geometry_and_deferred_delete_safety(design_window, qapp):
+    """Tracking overlay bar uses Aurora's compact toolbar with live backing checkboxes."""
+    design_window.resize(1350, 920)
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    design_window.tabs.setCurrentIndex(design_window.tabs.indexOf(design_window.tracking_tab))
+    qapp.processEvents()
+
+    bar = design_window.tracking_overlay_bar
+    assert bar.objectName() == "compactCanvasToolbar"
+    assert bar.isVisible()
+
+    # All 9 backing QCheckBox attributes must remain live and properly defaulted.
+    checkbox_attrs = (
+        ("tracking_show_spots_checkbox", True),
+        ("show_trajectories_checkbox", False),
+        ("tracking_show_masks_checkbox", True),
+        ("tracking_show_all_channels_checkbox", False),
+        ("tracking_remove_background_checkbox", False),
+        ("show_cluster_size_checkbox", False),
+        ("show_intensity_checkbox", False),
+        ("show_particle_id_checkbox", False),
+        ("tracking_time_text_checkbox", False),
+    )
+    for attr, expected in checkbox_attrs:
+        cb = getattr(design_window, attr)
+        assert cb.isChecked() is expected, f"{attr} default mismatch"
+
+    buttons = [
+        design_window.tracking_spots_button,
+        design_window.tracking_trajectories_button,
+        design_window.tracking_masks_button,
+        design_window.tracking_all_channels_button,
+        design_window.tracking_remove_bg_button,
+        design_window.tracking_labels_button,
+    ]
+    assert "▾" not in design_window.tracking_labels_button.text()
+    assert design_window.tracking_labels_button.text() == "Labels"
+    assert not design_window.tracking_labels_button.isChecked()
+
+    for i, btn in enumerate(buttons):
+        assert btn.isVisible()
+        rect = btn.geometry()
+        fm = btn.fontMetrics()
+        assert rect.width() >= fm.horizontalAdvance(btn.text()) + 8, (
+            f"Button {btn.text()!r} too narrow: {rect.width()}px"
+        )
+        assert bar.rect().contains(rect), f"Button {btn.text()!r} escapes overlay bar"
+        for other in buttons[i + 1 :]:
+            assert not rect.intersects(other.geometry()), (
+                f"Buttons {btn.text()!r} and {other.text()!r} overlap"
+            )
+
+
+def test_tracking_spots_toggle_blinks_detections_non_destructively(design_window, qapp):
+    """Spots toggle and S shortcut hide/show spots & per-spot labels without losing data."""
+    from PyQt5.QtWidgets import QLineEdit, QTextEdit
+
+    rng = np.random.default_rng(20261223)
+    stack = rng.integers(100, 140, size=(3, 1, 96, 96, 1), dtype=np.uint16)
+    stack[:, 0, 40:44, 40:44, 0] = 2000
+    _setup_parity_window(design_window, stack)
+    design_window.tabs.setCurrentIndex(design_window.tabs.indexOf(design_window.tracking_tab))
+    design_window.current_frame = 1
+    design_window.current_channel = 0
+    design_window.yx_spot_size_in_px = 5
+    design_window.tracking_zoom_roi = None
+
+    df_trk = pd.DataFrame([
+        {"frame": 0, "x": 42.0, "y": 42.0, "particle": 7, "unique_particle": "0_1_7", "spot_type": 0, "cluster_size": 1},
+        {"frame": 1, "x": 44.0, "y": 43.0, "particle": 7, "unique_particle": "0_1_7", "spot_type": 0, "cluster_size": 1},
+        {"frame": 2, "x": 46.0, "y": 44.0, "particle": 7, "unique_particle": "0_1_7", "spot_type": 0, "cluster_size": 1},
+    ])
+    design_window.df_tracking = df_trk.copy()
+    design_window.multi_channel_tracking_data = {0: df_trk.copy()}
+    design_window.tracked_channels = [0]
+    design_window.detected_spots_frame = df_trk[df_trk["frame"] == 1].copy()
+
+    design_window.show_particle_id_checkbox.setChecked(True)
+    design_window.show_trajectories_checkbox.setChecked(True)
+    design_window.tracking_show_masks_checkbox.setChecked(False)
+    design_window.tracking_time_text_checkbox.setChecked(False)
+    qapp.processEvents()
+
+    assert design_window.tracking_labels_button.text() == "Labels (1)"
+    assert design_window.tracking_labels_button.isChecked() is True
+    assert design_window.tracking_trajectories_button.isChecked() is True
+    assert design_window.tracking_spots_button.isChecked() is True
+
+    # Spots ON in full view: markers, legend, Particle ID text, and trajectory line are drawn.
+    ax = design_window.ax_tracking
+    assert len(ax.collections) > 0
+    assert ax.get_legend() is not None
+    assert any(t.get_text() == "7" for t in ax.texts)
+    assert len(ax.lines) > 0
+
+    # Click Spots pill OFF: hide markers, legend, and per-spot text; keep data, checkbox state, and trajectories.
+    design_window.tracking_spots_button.click()
+    qapp.processEvents()
+    ax = design_window.ax_tracking
+    assert design_window.tracking_show_spots_checkbox.isChecked() is False
+    assert design_window.tracking_spots_button.isChecked() is False
+    assert len(ax.collections) == 0
+    assert ax.get_legend() is None
+    assert not any(t.get_text() == "7" for t in ax.texts)
+    assert len(ax.lines) > 0
+    assert design_window.show_particle_id_checkbox.isChecked() is True
+    assert len(design_window.df_tracking) == 3
+    assert len(design_window.detected_spots_frame) == 1
+
+    # Also verify zoomed ROI view keeps trajectories visible while spots are hidden.
+    design_window.tracking_zoom_roi = (20, 70, 20, 70)
+    design_window.plot_tracking()
+    assert len(design_window.ax_tracking.collections) == 0
+    assert len(design_window.ax_tracking.lines) > 0
+
+    # Shortcut handler is a no-op when a QLineEdit or QTextEdit has focus.
+    line_edit = QLineEdit(design_window.tracking_tab)
+    line_edit.show()
+    line_edit.setFocus()
+    qapp.processEvents()
+    design_window._toggle_tracking_spots_shortcut()
+    assert design_window.tracking_show_spots_checkbox.isChecked() is False
+
+    text_edit = QTextEdit(design_window.tracking_tab)
+    text_edit.show()
+    text_edit.setFocus()
+    qapp.processEvents()
+    design_window._toggle_tracking_spots_shortcut()
+    assert design_window.tracking_show_spots_checkbox.isChecked() is False
+
+    line_edit.clearFocus()
+    text_edit.clearFocus()
+    line_edit.deleteLater()
+    text_edit.deleteLater()
+    qapp.processEvents()
+
+    # Restore full view and toggle Spots back ON via shortcut helper.
+    design_window.tracking_zoom_roi = None
+    design_window._toggle_tracking_spots_shortcut()
+    qapp.processEvents()
+    ax = design_window.ax_tracking
+    assert design_window.tracking_show_spots_checkbox.isChecked() is True
+    assert design_window.tracking_spots_button.isChecked() is True
+    assert len(ax.collections) > 0
+    assert ax.get_legend() is not None
+    assert any(t.get_text() == "7" for t in ax.texts)
+
+    # Toggle Spots OFF, then reset_tracking_tab() restores ON without overwriting placeholder text.
+    design_window.tracking_spots_button.click()
+    assert design_window.tracking_show_spots_checkbox.isChecked() is False
+    design_window.reset_tracking_tab()
+    assert design_window.tracking_show_spots_checkbox.isChecked() is True
+    assert design_window.tracking_spots_button.isChecked() is True
+    assert any(t.get_text() == "No tracking data available." for t in design_window.ax_tracking.texts)
+
+
+
+
+
+
+
+
+

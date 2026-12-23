@@ -1377,16 +1377,6 @@ class MicroLiveGUI(QMainWindow):
         except (TypeError, ValueError):
             return "N/A"
 
-    @staticmethod
-    def _physical_size_to_nm(value, unit="µm"):
-        """Convert OME/JSON physical-size metadata to nanometers."""
-        return mi.ReadTif.physical_size_to_nm(value, unit)
-
-    @staticmethod
-    def _time_to_seconds(value, unit="s"):
-        """Convert OME/JSON time metadata to seconds."""
-        return mi.ReadTif.time_to_seconds(value, unit)
-
     def _get_tracking_masks(self):
         """Return tracking masks coerced to the active (possibly cropped) movie.
 
@@ -6521,13 +6511,6 @@ class MicroLiveGUI(QMainWindow):
             self.segmentation_maxproj = np.max(image_to_use, axis=(0, 1))
             self._segmentation_maxproj_src_key = src_key
         return self.segmentation_maxproj
-
-    def compute_max_proj_segmentation(self):
-        """Compute maximum T+Z projection for segmentation display."""
-        if self.image_stack is None:
-            return
-        self._ensure_segmentation_maxproj()
-        self.plot_segmentation()
 
     def on_segmentation_z_changed(self, value):
         """Handle Z-slider value changes in segmentation tab.

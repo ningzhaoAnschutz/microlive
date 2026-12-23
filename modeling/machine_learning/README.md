@@ -16,8 +16,6 @@ machine_learning/
 │
 ├── README.md                          # This file
 │
-├── spot_detection_cnn.pth             # ⭐ DEPLOYED MODEL (used by MicroLive GUI)
-│
 ├── Generate_Training_Crops.ipynb      # Step 1: Extract crops from raw data
 ├── Human_Labeling_Tool.ipynb          # Step 2: Label crops interactively
 ├── ML_Tranining_Validation.ipynb      # Step 3: Train and evaluate models
@@ -65,13 +63,13 @@ machine_learning/
 │     • Create consensus labels (all annotators agree)        │
 │     • Train CNN on labeled crops                            │
 │     • Evaluate: accuracy, precision, recall, F1             │
-│     • Output: spot_detection_cnn.pth                        │
+│     • Output: ../../microlive/data/models/spot_detection_cnn.pth │
 └──────────────────────────┬──────────────────────────────────┘
                            │
                            ▼
 ┌─────────────────────────────────────────────────────────────┐
 │  MicroLive GUI                                              │
-│     • Loads spot_detection_cnn.pth at startup               │
+│     • Loads microlive/data/models/spot_detection_cnn.pth    │
 │     • Uses CNN for colocalization analysis                  │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -127,15 +125,14 @@ Sigmoid → Probability [0, 1]
 
 ## How the GUI Uses the Model
 
-When MicroLive starts, it loads the CNN in `src/imports.py`:
+When MicroLive starts, it loads the deployed CNN lazily in `microlive/imports.py` via `get_model_path()` from `microlive/utils/resources.py` (which resolves to `microlive/data/models/spot_detection_cnn.pth`):
 
 ```python
-import ML_SpotDetection as ML
+import microlive.ml_spot_detection as ML
+from microlive.utils.resources import get_model_path
 
-# Path to deployed model
-ML_folder = src_dir.parents[0] / 'modeling' / 'machine_learning'
 model_ML = ML.ParticleDetectionCNN()
-model_path = ML_folder / 'spot_detection_cnn.pth'
+model_path = get_model_path()  # microlive/data/models/spot_detection_cnn.pth
 ML.load_model(model_ML, model_path)
 ```
 

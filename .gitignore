@@ -11,6 +11,7 @@ __pycache__/
 *.egg
 .eggs/
 *.pth
+!microlive/data/models/spot_detection_cnn.pth
 
 # === Build / Distribution ===
 dist/
@@ -112,6 +113,8 @@ poster/
 .cache/
 simulations/tests/report_run*.md
 FISH_parameters.md
-test**
+.pytest_cache/
+tests/test_8_ssa_results/
+notebooks/test_*.py
 model_training/
 __trash/

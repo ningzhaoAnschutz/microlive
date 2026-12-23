@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import tifffile
 import yaml
+from joblib import parallel_backend
 
 # Add parent directories to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -285,7 +286,8 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
 
 def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
                            masks: Tuple[np.ndarray, np.ndarray],
-                           config: dict) -> Dict:
+                           config: dict,
+                           df_tracked: Optional[pd.DataFrame] = None) -> Dict:
     """Test position accuracy by running tracking and comparing to ground truth.
     
     Args:
@@ -293,6 +295,7 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         df_gt: Ground truth DataFrame
         masks: Tuple of (cytosol_mask, nucleus_mask)
         config: Simulation configuration
+        df_tracked: Optional pre-computed tracking DataFrame to avoid duplicate runs.
         
     Returns:
         Dictionary with position accuracy results
@@ -324,41 +327,45 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     psf_sigma = config.get('spot_properties', {}).get('size_mean', 1.5)
     yx_spot_size = max(3, int(psf_sigma * 3))
     
-    # Use default threshold for tracking (ParticleTracking has different semantics)
-    # The threshold_for_spot_detection in ParticleTracking is based on local contrast
-    tracking_threshold = 2000  # Match GUI auto-threshold
+    # Use native AutoThreshold (matches GUI auto-threshold behavior)
+    tracking_threshold = None
     
     try:
-        tracker = mi.ParticleTracking(
-            image=image_subset,
-            channels_spots=[0],
-            list_voxels=[voxel_z, voxel_yx],
-            channels_cytosol=[0],
-            channels_nucleus=[1],
-            masks=cytosol_2d,
-            masks_nuclei=nucleus_2d,
-            yx_spot_size_in_px=yx_spot_size,
-            z_spot_size_in_px=2,
-            threshold_for_spot_detection=tracking_threshold,
-            min_length_trajectory=15,  # Realistic: require long trajectories
-            memory=0,  # Realistic: no gap filling
-            use_maximum_projection=True,
-            verbose=False
-        )
-        
-        result = tracker.run()
-        
-        # Handle different return types
-        if isinstance(result, tuple):
-            df_tracked = result[0]
+        if df_tracked is not None and isinstance(df_tracked, pd.DataFrame) and len(df_tracked) > 0:
+            print("  Using pre-computed tracking results...")
+            df_tracked = df_tracked[df_tracked['frame'] < n_frames] if 'frame' in df_tracked.columns else df_tracked
         else:
-            df_tracked = result
-        
-        if isinstance(df_tracked, list):
-            if len(df_tracked) > 0 and hasattr(df_tracked[0], 'columns'):
-                df_tracked = df_tracked[0]
+            tracker = mi.ParticleTracking(
+                image=image_subset,
+                channels_spots=[0],
+                list_voxels=[voxel_z, voxel_yx],
+                channels_cytosol=[0],
+                channels_nucleus=[1],
+                masks=cytosol_2d,
+                masks_nuclei=nucleus_2d,
+                yx_spot_size_in_px=yx_spot_size,
+                z_spot_size_in_px=2,
+                threshold_for_spot_detection=tracking_threshold,
+                min_length_trajectory=15,  # Realistic: require long trajectories
+                memory=0,  # Realistic: no gap filling
+                use_maximum_projection=True,
+                verbose=False
+            )
+            
+            with parallel_backend("threading"):
+                result = tracker.run()
+            
+            # Handle different return types
+            if isinstance(result, tuple):
+                df_tracked = result[0]
             else:
-                df_tracked = pd.DataFrame()
+                df_tracked = result
+            
+            if isinstance(df_tracked, list):
+                if len(df_tracked) > 0 and hasattr(df_tracked[0], 'columns'):
+                    df_tracked = df_tracked[0]
+                else:
+                    df_tracked = pd.DataFrame()
         
         n_tracked = len(df_tracked) if isinstance(df_tracked, pd.DataFrame) else 0
         print(f"  Tracked spots: {n_tracked}")
@@ -437,7 +444,8 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
 
 def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
                                 masks: Tuple[np.ndarray, np.ndarray],
-                                config: dict) -> Dict:
+                                config: dict,
+                                df_tracked: Optional[pd.DataFrame] = None) -> Dict:
     """Test that MicroLive correctly assigns spots to nucleus vs cytosol.
     
     Args:
@@ -445,6 +453,7 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         df_gt: Ground truth DataFrame
         masks: Tuple of (cytosol_mask, nucleus_mask)
         config: Simulation configuration
+        df_tracked: Optional pre-computed tracking DataFrame to avoid duplicate detection.
         
     Returns:
         Dictionary with compartment assignment results
@@ -463,10 +472,56 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         cytosol_2d = cytosol_mask
         nucleus_2d = nucleus_mask
     
+    match_radius = 5.0
+    required_cols = {'is_nuc', 'frame', 'y', 'x'}
+    if (
+        df_tracked is not None
+        and isinstance(df_tracked, pd.DataFrame)
+        and len(df_tracked) > 0
+        and required_cols.issubset(df_tracked.columns)
+    ):
+        print("  Using pre-computed tracking results...")
+        gt_ch0 = df_gt[df_gt['spot_type'] == 0]
+        total_matched = 0
+        correct_compartment = 0
+        for frame, tr_f in df_tracked.groupby('frame'):
+            gt_f = gt_ch0[gt_ch0['frame'] == frame]
+            if gt_f.empty:
+                continue
+            gt_y = gt_f['y'].to_numpy()
+            gt_x = gt_f['x'].to_numpy()
+            gt_nuc = gt_f['is_nuc'].to_numpy()
+            for _, tr_row in tr_f.iterrows():
+                distances = np.hypot(gt_y - tr_row['y'], gt_x - tr_row['x'])
+                min_idx = int(np.argmin(distances))
+                if distances[min_idx] <= match_radius:
+                    total_matched += 1
+                    if bool(tr_row['is_nuc']) == bool(gt_nuc[min_idx]):
+                        correct_compartment += 1
+        n_detected = len(df_tracked)
+        n_gt = len(gt_ch0)
+        accuracy = correct_compartment / total_matched if total_matched > 0 else 0.0
+        recall = total_matched / n_detected if n_detected > 0 else 0.0
+        print(f"  Evaluated tracked spots: {n_detected}")
+        print(f"  Matched to GT: {total_matched}")
+        print(f"  Correct compartment: {correct_compartment}/{total_matched} ({accuracy:.1%})")
+        passed = total_matched >= 10 and accuracy >= 0.75
+        overall = "✅ PASS" if passed else "❌ FAIL"
+        print(f"  Overall: {overall}")
+        return {
+            'n_detected': n_detected,
+            'n_ground_truth': n_gt,
+            'n_matched': total_matched,
+            'recall': recall,
+            'correct_compartment': correct_compartment,
+            'accuracy': accuracy,
+            'passed': passed,
+        }
+
     voxel_z = config.get('image', {}).get('voxel_size_z_nm', 300)
     voxel_yx = config.get('image', {}).get('voxel_size_yx_nm', 130)
     
-    # Test on a single frame
+    # Fallback: test on a single frame when no pre-computed tracking is supplied
     test_frame = 0
     frame_data = image_tzyxc[test_frame]
     
@@ -494,7 +549,6 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         print(f"  Ground truth spots: {n_gt}")
         
         # Match detected spots to GT and verify compartment assignment
-        match_radius = 5.0
         correct_compartment = 0
         total_matched = 0
         
@@ -619,14 +673,15 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
                 masks_nuclei=nucleus_2d,
                 yx_spot_size_in_px=5,
                 z_spot_size_in_px=2,
-                threshold_for_spot_detection=2000,  # Match GUI auto-threshold
+                threshold_for_spot_detection=None,  # Use native AutoThreshold
                 min_length_trajectory=15,  # Realistic: require long trajectories
                 memory=0,  # Realistic: no gap filling
                 use_maximum_projection=True,
                 verbose=False
             )
             
-            result = tracker.run()
+            with parallel_backend("threading"):
+                result = tracker.run()
             
             # Handle different return types
             if isinstance(result, tuple):
@@ -1138,10 +1193,6 @@ def test_gui_syntax() -> Dict:
         gui_path = Path(__file__).parent.parent.parent / "microlive" / "gui" / "app.py"
         
         if not gui_path.exists():
-            # Try alternative path
-            gui_path = Path(__file__).parent.parent.parent / "microlive" / "gui" / "micro.py"
-        
-        if not gui_path.exists():
             print(f"  ⚠️ GUI module not found at expected path")
             return {'passed': False, 'error': 'GUI module not found'}
         
@@ -1601,24 +1652,18 @@ Examples:
         image_tzyxc, config, mask_yx=cytosol_2d
     )
     results['Spot Detection'] = test_spot_detection(image_tzyxc, df_gt, config)
-    results['Position Accuracy'] = test_position_accuracy(
-        image_tzyxc, df_gt, (cytosol_mask, nucleus_mask), config
-    )
-    results['Compartment Assignment'] = test_compartment_assignment(
-        image_tzyxc, df_gt, (cytosol_mask, nucleus_mask), config
-    )
 
     test_cfg = config.get('test', {})
     shared_tracking_cfg = test_cfg.get('shared_tracking', {})
     shared_tracking_threshold = shared_tracking_cfg.get(
-        'threshold_for_spot_detection', 2000
+        'threshold_for_spot_detection', None
     )
     shared_tracking_min_length = shared_tracking_cfg.get(
         'min_length_trajectory', 15
     )
     shared_tracking_memory = shared_tracking_cfg.get('memory', 0)
     
-    # Run shared tracking for MSD test (avoids running tracking twice)
+    # Run shared tracking once for Position Accuracy, MSD, and Colocalization
     # Apply photobleaching correction first (matching GUI workflow)
     print("\n" + "=" * 60)
     print("Applying Photobleaching Correction for MSD analysis...")
@@ -1646,7 +1691,7 @@ Examples:
         image_corrected = image_tzyxc
     
     print("\n" + "=" * 60)
-    print("Running shared ParticleTracking for MSD analysis...")
+    print("Running shared ParticleTracking for validation...")
     print("=" * 60)
     
     voxel_z = config.get('image', {}).get('voxel_size_z_nm', 300)
@@ -1670,7 +1715,8 @@ Examples:
             verbose=False
         )
         
-        result = tracker.run()
+        with parallel_backend("threading"):
+            result = tracker.run()
         df_tracked_shared = extract_tracking_dataframe(result)
         n_tracked = len(df_tracked_shared) if df_tracked_shared is not None else 0
         n_particles = count_unique_particles(df_tracked_shared)
@@ -1678,6 +1724,15 @@ Examples:
     except Exception as e:
         print(f"  ⚠️ Tracking failed: {e}")
         df_tracked_shared = None
+
+    results['Position Accuracy'] = test_position_accuracy(
+        image_tzyxc, df_gt, (cytosol_mask, nucleus_mask), config,
+        df_tracked=df_tracked_shared,
+    )
+    results['Compartment Assignment'] = test_compartment_assignment(
+        image_tzyxc, df_gt, (cytosol_mask, nucleus_mask), config,
+        df_tracked=df_tracked_shared,
+    )
 
     # Colocalization ML needs enough unique tracked particles to produce stable crops.
     # If shared MSD tracking is too strict, run a fallback with relaxed thresholds.
@@ -1724,7 +1779,8 @@ Examples:
                 use_maximum_projection=True,
                 verbose=False
             )
-            result_coloc = tracker_coloc.run()
+            with parallel_backend("threading"):
+                result_coloc = tracker_coloc.run()
             df_tracked_coloc_candidate = extract_tracking_dataframe(result_coloc)
             n_tracked_coloc = len(df_tracked_coloc_candidate)
             n_particles_coloc = count_unique_particles(df_tracked_coloc_candidate)

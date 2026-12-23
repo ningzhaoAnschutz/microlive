@@ -9,7 +9,6 @@ Available pipelines:
     - pipeline_folding_efficiency: Protein folding efficiency quantification
     - pipeline_FISH: Multi-cell spot detection and
       quantification for fixed-cell datasets (TIFF, LIF, CZI, or folder)
-    - pipeline_spot_detection_no_tracking: Spot detection without linking
 """
 
 # Note: Imports are intentionally lazy to avoid circular imports

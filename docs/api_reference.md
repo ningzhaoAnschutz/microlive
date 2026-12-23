@@ -149,7 +149,6 @@ __init__(icon_path)
 | `plot_segmentation()` | Render segmentation overlay |
 | `update_watershed_threshold_factor(value)` | Adjust watershed threshold |
 | `update_segmentation_source(state)` | Switch max-proj / z-slice source |
-| `compute_max_proj_segmentation()` | Run segmentation on max projection |
 | `on_segmentation_z_changed(value)` | Seek to z-plane (segmentation) |
 | `reset_segmentation_z_slider()` | Reset z-slider to 0 |
 | `create_segmentation_channel_buttons()` | Segmentation channel selector |
@@ -382,14 +381,14 @@ __init__(image_TZYXC, mask_YX=None, show_plot=True, mode='inside_cell',
 
 ### `AutoThreshold`
 
-Elbow-method automatic threshold selection for spot detection.
+Foreground-masked clipped Peak-MAD automatic threshold selection for spot detection.
 
 ```python
 __init__(image, voxel_size_yx=130, voxel_size_z=300,
          yx_spot_size_in_px=5, z_spot_size_in_px=2, use_3d=None)
 ```
 
-**Methods:** `calculate()`, `get_elbow_data()`
+**Methods:** `calculate()`
 
 ---
 
@@ -891,7 +890,6 @@ __init__()
 
 | Method | Description |
 | --- | --- |
-| `find_src_directory(current_directory)` | Walk up to repo `src/` root |
 | `find_folders_by_keywords(base_path, keywords)` | Glob folders by keyword list |
 | `clear_folder_except_substring(directory, substring)` | Delete files not matching substring |
 | `convert_str_to_path(file_path)` | Coerce string to `Path` |
@@ -1062,10 +1060,6 @@ CNN-based spot classification for colocalization verification.
 | `random_rotate_image(image)` | Random 90° rotation augmentation |
 | `load_model(model, path)` | Load model weights from file |
 | `save_model(model, path)` | Save model weights to file |
-| `normalize_crop_return_list(array_crops_YXC, ...)` | Normalize crops to [0, 255] |
-| `standardize_spot_return_list(array_crops_YXC, ...)` | Z-score standardize crops |
-| `standarize_crop(crop)` | Z-score single crop |
-| `normalize_crop(crop)` | Min-max normalize single crop |
 | `predict_crops(model, list_crops, threshold)` | Run inference on crop batch |
 | `validate(model, loader, criterion, device)` | Validation loop |
 | `run_network(image_dir, num_epochs, ...)` | Train the CNN |
@@ -1127,7 +1121,6 @@ FRAP analysis pipeline. See source for full function list.
 | `find_frap_roi(image_TZXYC_masked, ...)` | Detect bleached ROI |
 | `detect_roi_by_difference(...)` | Detect ROI by pre/post difference |
 | `detect_roi_by_tracking(...)` | Detect ROI by particle tracking |
-| `process_selected_df(df_roi, ...)` | Compute FRAP curves from ROI df |
 | `fit_model_to_frap(time, intensity, ...)` | Single-exponential FRAP fit |
 | `fit_model_to_frap_immobile_fraction(...)` | FRAP fit with immobile fraction |
 | `plot_frap_quantification(...)` | FRAP intensity curves |

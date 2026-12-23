@@ -10,9 +10,9 @@ import os
 import traceback
 
 from microlive.imports import *
+from microlive.microscopy import PatchMPSFloat64
 
 from skimage.feature import canny
-from skimage.draw import circle_perimeter
 from scipy.ndimage import gaussian_filter
 from skimage.filters import threshold_otsu
 from skimage.morphology import binary_opening, binary_closing
@@ -33,47 +33,6 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # GPU Detection and MPS Compatibility (aligned with microscopy.py)
 # =============================================================================
-
-class PatchMPSFloat64:
-    """
-    Context manager to safely monkeypatch torch.zeros on MPS devices 
-    to force float32 instead of float64 (which is not supported).
-    
-    Copied from microlive.microscopy for self-contained FRAP pipeline.
-    """
-    def __init__(self):
-        self.original_zeros = torch.zeros
-        self.is_mps = torch.backends.mps.is_available() and torch.backends.mps.is_built()
-
-    def __enter__(self):
-        if not self.is_mps:
-            return
-        
-        def patched_zeros(*args, **kwargs):
-            # Check if device is MPS (either string or torch.device)
-            device = kwargs.get('device', None)
-            is_target_device = False
-            if device is not None:
-                if isinstance(device, str) and 'mps' in device:
-                    is_target_device = True
-                elif isinstance(device, torch.device) and device.type == 'mps':
-                    is_target_device = True
-            
-            # Check if dtype is float64/double
-            dtype = kwargs.get('dtype', None)
-            is_target_dtype = (dtype == torch.float64 or dtype == torch.double)
-
-            if is_target_device and is_target_dtype:
-                kwargs['dtype'] = torch.float32
-            
-            return self.original_zeros(*args, **kwargs)
-        
-        torch.zeros = patched_zeros
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.is_mps:
-            torch.zeros = self.original_zeros
-
 
 def _detect_gpu():
     """
@@ -996,20 +955,6 @@ def find_frap_roi(
         return None, None, None, None
 
 
-
-
-
-
-
-
-def process_selected_df(df_roi, frap_time, image_TZXYC, FRAP_channel_to_quantify, min_diameter):
-    df_selected_trajectory = df_roi[df_roi['particle'] == df_roi['particle'].iloc[0]]  # Assuming selection of first found particle
-    coordinates_roi = df_selected_trajectory[['x', 'y']].values
-    mean_roi_frap = get_roi_pixel_values(image_TZXYC, coordinates_roi, min_diameter, FRAP_channel_to_quantify)
-    mean_roi_frap_normalized = mean_roi_frap / np.mean(mean_roi_frap[:frap_time])
-    return mean_roi_frap, mean_roi_frap_normalized, coordinates_roi, df_selected_trajectory
-
-
 def remove_cell_without_roi_detection(df_tracking_all, threhsold=0.08):
     list_selected_df = []
     # removing elements where the code is unable to detect the roi
@@ -1277,8 +1222,6 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
     def frap_model_single_exp(t,I_0, a, b ):
     #     # i_fit = I_0 - a * exp(-b t) 
         return I_0 - (a * np.exp(-b * t))
-    #def frap_model_single_exp(t, I_0, I_inf, tau):
-    #    return I_0 + (I_inf - I_0) * (1 - np.exp(-tau * t))
     def frap_model_double_exp(t, I_0, a, b, g, d):
         # i_fit = I_0 - a * exp(-b t) - g * exp(-d t)
         return I_0 - (a * np.exp(-b * t)) - (g * np.exp(-d * t))

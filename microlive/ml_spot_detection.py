@@ -5,9 +5,6 @@ from torch.utils.data import DataLoader, Dataset
 from PIL import Image
 import os
 import numpy as np
-
-from torchvision import transforms
-from torchvision.transforms import functional as TF
 import random
 
 RESHAPE_IMAGE_SIZE = 64
@@ -37,62 +34,6 @@ def load_model(model, path):
     model.eval()
     #print(f"Model loaded to {device}.")
 
-
-
-def normalize_crop_return_list(array_crops_YXC,crop_size,selected_color_channel=0, normalize_to_255 = False):
-    list_crops = []
-    number_crops = array_crops_YXC.shape[0] // crop_size
-    for crop_id in range(number_crops):
-        crop = array_crops_YXC[crop_id * crop_size:(crop_id + 1) * crop_size, :, selected_color_channel]
-        crop = crop - np.percentile(crop, 0.01)
-        crop = crop / np.percentile(crop, 99.95)
-        if normalize_to_255:
-            crop = np.clip(crop, 0, 1)
-            crop = (crop * 255).astype(np.uint8)
-        else:
-            crop = np.clip(crop, 0, 1)
-        list_crops.append(crop)
-    return list_crops
-
-def standardize_spot_return_list(array_crops_YXC, crop_size, selected_color_channel=0):
-    list_crops = []
-    number_crops = array_crops_YXC.shape[0] // crop_size
-    for crop_id in range(number_crops):
-        crop = array_crops_YXC[crop_id * crop_size:(crop_id + 1) * crop_size, :, selected_color_channel]
-        crop = (crop - np.mean(crop)) / np.std(crop)
-        list_crops.append(crop)
-    return list_crops
-
-def standarize_crop(crop):
-    return (crop - np.mean(crop)) / np.std(crop)
-
-def normalize_crop(crop):
-    crop= ((crop - np.min(crop)) / (np.max(crop) - np.min(crop))) #* 255
-    return crop
-
-# def predict_crops(model, list_crops,threshold=0.5):
-#     model.eval()
-#     if torch.cuda.is_available():
-#         device = torch.device('cuda')
-#     elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-#         device = torch.device('mps')
-#     else:
-#         device = torch.device('cpu')
-#     model.to(device)
-#     flag_vector = []
-#     ml_prediction_value = []
-#     for crop in list_crops:
-#         # normalize the original image from 255 to 0-1
-#         crop = np.array(Image.fromarray(crop).resize((RESHAPE_IMAGE_SIZE, RESHAPE_IMAGE_SIZE))).astype(np.float32)  / 255.0
-#         crop_tensor = torch.tensor(crop).unsqueeze(0).unsqueeze(0).to(device)  # Move input to the same device as the model
-#         with torch.no_grad():  # Disable gradient computation
-#             output = model(crop_tensor)
-#             # ml threshold 
-#             ml_prediction_value = torch.sigmoid(output).float().item() 
-#             prediction = (torch.sigmoid(output) > threshold).float().item()  # Convert output to label (0 or 1)
-#         flag_vector.append(int(prediction))
-#         ml_prediction_value.append(ml_prediction_value)
-#     return np.array(flag_vector), np.array(ml_prediction_value)
 
 def predict_crops(model, list_crops, threshold=0.5):
     model.eval()

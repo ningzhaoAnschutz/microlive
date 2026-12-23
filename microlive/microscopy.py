@@ -9,13 +9,10 @@ Authors: Luis U. Aguilera
 
 
 import getpass
-import glob
-import itertools
 import json
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-import math
 from joblib import Parallel, delayed, cpu_count
 import os
 
@@ -45,10 +42,9 @@ import inspect
 import traceback
 
 ### Skimage imports
-from skimage import exposure, filters, morphology, measure, feature
+from skimage import exposure, filters, feature
 from skimage.filters import gaussian, threshold_otsu
-from skimage.io import imread
-from skimage.morphology import erosion, binary_erosion, disk, remove_small_objects, remove_small_holes
+from skimage.morphology import erosion
 from skimage.measure import find_contours
 from skimage.segmentation import watershed
 from skimage.feature import blob_log
@@ -79,18 +75,10 @@ logging.getLogger('cellpose.models').setLevel(logging.WARNING)
 ### Matplotlib imports
 import matplotlib as mpl
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle, Rectangle,Polygon
 from matplotlib_scalebar.scalebar import ScaleBar
-from matplotlib import cm
-
-import matplotlib.gridspec as gridspec
-from matplotlib.animation import FuncAnimation
 
 from matplotlib.figure import Figure
 from matplotlib.colors import LinearSegmentedColormap
-
-import ipywidgets as widgets
-from IPython.display import display
 ### Lif file imports
 from readlif.reader import LifFile
 from bioio import BioImage
@@ -746,8 +734,6 @@ class AutoThreshold:
         mask: Optional 2D (or 3D) foreground mask isolating cell pixels.
 
     Attributes:
-        thresholds: Array of tested threshold values.
-        spot_counts: Log-scale spot counts at each threshold.
         optimal_threshold: Automatically determined threshold in detector units.
         method_used: Algorithm label ('mad_2d', 'mad_3d', or 'fallback').
         background_raw: Estimated cellular foreground raw median intensity.
@@ -777,8 +763,6 @@ class AutoThreshold:
             self.is_3d = (self.image.ndim >= 3 and self.image.shape[0] > 1)
 
         # Initialize outputs
-        self.thresholds = None
-        self.spot_counts = None
         self.optimal_threshold = None
         self.method_used = None
         self.filtered_image = None
@@ -1022,16 +1006,6 @@ class AutoThreshold:
             )
             method_label = 'mad_3d'
 
-        if scores.size > 0:
-            self.thresholds = np.linspace(0.0, float(np.max(scores)), 100)
-            self.spot_counts = np.array(
-                [np.log1p(np.count_nonzero(scores > t)) for t in self.thresholds],
-                dtype=float,
-            )
-        else:
-            self.thresholds = np.zeros(1, dtype=float)
-            self.spot_counts = np.zeros(1, dtype=float)
-
         if q_star is None or not np.isfinite(q_star) or q_star <= 0:
             pos_raw = img_2d[fg_2d & (img_2d > 0)]
             raw_fallback = float(np.percentile(pos_raw, 99.5)) if pos_raw.size > 0 else 1.0
@@ -1044,19 +1018,6 @@ class AutoThreshold:
         self.method_used = method_label
         self.delta_raw = float(q_star / self.psf_gain)
         return float(self.background_raw + self.delta_raw)
-    
-    def get_elbow_data(self):
-        """Get the elbow curve data for visualization.
-        
-        Returns:
-            dict: Contains 'thresholds', 'spot_counts', 'optimal_threshold', 'method'.
-        """
-        return {
-            'thresholds': self.thresholds,
-            'spot_counts': self.spot_counts,
-            'optimal_threshold': self.optimal_threshold,
-            'method': self.method_used
-        }
 
 
 class ReadLif:
@@ -9164,15 +9125,6 @@ class Utilities():
         return list_contours
 
 
-    @staticmethod
-    def find_src_directory(current_directory: Path) -> Path:
-        for parent in current_directory.parents:
-            potential_src = parent / 'src'
-            if potential_src.is_dir():
-                return potential_src
-        return None
-
- 
     def erode_mask(self,img,px_to_remove = 1):
         img[0:px_to_remove, :] = 0;img[:, 0:px_to_remove] = 0;img[img.shape[0]-px_to_remove:img.shape[0]-1, :] = 0; img[:, img.shape[1]-px_to_remove: img.shape[1]-1 ] = 0#This line of code ensures that the corners are zeros.
         return erosion(img)

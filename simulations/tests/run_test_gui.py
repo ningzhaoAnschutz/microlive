@@ -95,11 +95,12 @@ def test_segmentation(gui_dir: Path, metadata: Dict, config: Dict) -> Dict:
     Validates that the GUI correctly segmented the expected number of cells.
     Checks that Cellpose detected 4 cells as configured in the simulation.
     """
+    expected_cells = config.get('cell_geometry', {}).get('num_cells', 4)
+    cell_word = 'Cell' if expected_cells == 1 else 'Cells'
     print("\n" + "=" * 60)
-    print("TEST: Segmentation (4 Cells)")
+    print(f"TEST: Segmentation ({expected_cells} {cell_word})")
     print("=" * 60)
     
-    expected_cells = config.get('cell_geometry', {}).get('num_cells', 4)
     gui_cells = metadata.get('n_cells', 0)
     
     print(f"  Expected cells: {expected_cells}")
@@ -776,7 +777,8 @@ def generate_report(results: Dict, output_path: Path, config: Dict) -> str:
     test_descriptions = {
         'Segmentation': (
             "Validates that the GUI correctly segmented the expected number of cells. "
-            "Checks that Cellpose detected 4 cells as configured in the simulation."
+            f"Checks that Cellpose detected {config.get('cell_geometry', {}).get('num_cells', 'expected')} "
+            "cell(s) as configured in the simulation."
         ),
         'Spot Count per Cell': (
             "Compares the number of tracked spots per cell between GUI and ground truth. "
@@ -933,13 +935,16 @@ def main():
     parser.add_argument('--config', type=str,
                        default='../config_simple.yaml',
                        help='Path to simulation config')
+    parser.add_argument('--report', '-r', type=str,
+                       default='gui_report.md',
+                       help='Output report filename (default: gui_report.md)')
     args = parser.parse_args()
     
     script_dir = Path(__file__).parent
     gui_dir = script_dir / args.gui_dir
     gt_dir = script_dir / args.gt_dir
     config_path = script_dir / args.config
-    report_path = script_dir / "gui_report.md"
+    report_path = script_dir / args.report
     
     print("=" * 60)
     print("MICROLIVE GUI VALIDATION TEST SUITE")
