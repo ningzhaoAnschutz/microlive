@@ -32,12 +32,7 @@ def get_icon_path():
     icon_path = get_package_data_dir() / "icons" / "icon_micro.png"
     if icon_path.exists():
         return icon_path
-    
-    # Fallback to docs/icons (for development)
-    dev_path = Path(__file__).parent.parent.parent / "docs" / "icons" / "icon_micro.png"
-    if dev_path.exists():
-        return dev_path
-    
+
     return None
 
 

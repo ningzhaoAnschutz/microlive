@@ -1322,14 +1322,16 @@ def render_fov_overview(
     plt.close(fig)
 
 
-def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
-    """Box/whisker + swarm plot of spots per cell, one box per image, per channel.
-
-    White-face boxplot with red median line, black whiskers/caps, and a
-    swarm overlay of individual cell counts. Prints mean +/- SEM per image
-    to stdout for quick inspection. Styled after publication-quality figures
-    (Arial font, thick spines, whis=[5, 95]).
-    """
+def _render_per_image_channel_boxplot(
+    df_all_cells,
+    channels_spots,
+    save_path,
+    value_extractor,
+    value_col,
+    title_suffix,
+    ylabel,
+):
+    """Render publication-styled box/whisker + swarm plots per image and channel."""
     if df_all_cells.empty:
         return
 
@@ -1343,18 +1345,15 @@ def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
     axes = axes[0]
 
     for i, ch in enumerate(channels_spots):
-        col = f'total_spots_ch_{ch}'
-        if col not in df_all_cells.columns:
+        df_plot = value_extractor(df_all_cells, ch)
+        if df_plot is None:
             continue
 
         ax = axes[i]
         ax.set_facecolor('white')
 
-        df_plot = df_all_cells[['image_name', col]].rename(
-            columns={col: 'spots', 'image_name': 'Image'})
-
         sns.boxplot(
-            x='Image', y='spots', data=df_plot,
+            x='Image', y=value_col, data=df_plot,
             order=image_names, ax=ax,
             showfliers=False, width=0.35, whis=[5, 95],
             boxprops={'facecolor': 'white', 'edgecolor': 'black'},
@@ -1364,15 +1363,15 @@ def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
             linewidth=1.5,
         )
         sns.swarmplot(
-            x='Image', y='spots', data=df_plot,
+            x='Image', y=value_col, data=df_plot,
             order=image_names, ax=ax,
             color='black', size=4,
         )
 
-        ax.set_title(f'Channel {ch} - spots per cell',
+        ax.set_title(f'Channel {ch} - {title_suffix}',
                      fontsize=14, fontname='Arial', color='black')
         ax.set_xlabel('Image', fontsize=14, fontname='Arial', color='black')
-        ax.set_ylabel('Spots per cell', fontsize=14, fontname='Arial', color='black')
+        ax.set_ylabel(ylabel, fontsize=14, fontname='Arial', color='black')
         ax.tick_params(axis='x', rotation=45, labelsize=12, colors='black',
                        width=2, length=6)
         ax.tick_params(axis='y', labelsize=12, colors='black', width=2, length=6)
@@ -1386,9 +1385,9 @@ def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
             spine.set_color('black')
 
         # Print mean +/- SEM per image to stdout
-        print(f'\n  Channel {ch} spots per cell:')
+        print(f'\n  Channel {ch} {title_suffix}:')
         for name in image_names:
-            vals = df_plot.loc[df_plot['Image'] == name, 'spots'].dropna().values
+            vals = df_plot.loc[df_plot['Image'] == name, value_col].dropna().values
             if len(vals) == 0:
                 continue
             mean = vals.mean()
@@ -1398,6 +1397,29 @@ def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
     plt.tight_layout()
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
+
+
+def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
+    """Box/whisker + swarm plot of spots per cell, one box per image, per channel.
+
+    White-face boxplot with red median line, black whiskers/caps, and a
+    swarm overlay of individual cell counts. Prints mean +/- SEM per image
+    to stdout for quick inspection. Styled after publication-quality figures
+    (Arial font, thick spines, whis=[5, 95]).
+    """
+    def _extract(df, ch):
+        col = f'total_spots_ch_{ch}'
+        if col not in df.columns:
+            return None
+        return df[['image_name', col]].rename(
+            columns={col: 'spots', 'image_name': 'Image'}
+        )
+
+    _render_per_image_channel_boxplot(
+        df_all_cells, channels_spots, save_path,
+        value_extractor=_extract, value_col='spots',
+        title_suffix='spots per cell', ylabel='Spots per cell',
+    )
 
 
 def render_batch_summary_plot(df_all_cells, channels_spots, save_path):
@@ -1407,75 +1429,20 @@ def render_batch_summary_plot(df_all_cells, channels_spots, save_path):
     including cluster-size contributions). Delegates to the same publication-
     quality styling as render_spots_per_cell_boxplot.
     """
-    if df_all_cells.empty:
-        return
-
-    sns.set_style('ticks')
-    image_names = sorted(df_all_cells['image_name'].unique())
-    n_images = len(image_names)
-    fig_w = max(4.0, min(3.0 * n_images, 14.0))
-    fig, axes = plt.subplots(1, len(channels_spots),
-                             figsize=(fig_w * len(channels_spots), 6),
-                             facecolor='white', squeeze=False)
-    axes = axes[0]
-
-    for i, ch in enumerate(channels_spots):
+    def _extract(df, ch):
         col_nuc = f'mrna_in_nuc_ch_{ch}'
         col_cyto = f'mrna_in_cyto_ch_{ch}'
-        if col_nuc not in df_all_cells.columns:
-            continue
+        if col_nuc not in df.columns:
+            return None
+        df_plot = df[['image_name']].copy()
+        df_plot['mRNA'] = df[col_nuc] + df[col_cyto]
+        return df_plot.rename(columns={'image_name': 'Image'})
 
-        ax = axes[i]
-        ax.set_facecolor('white')
-
-        df_plot = df_all_cells[['image_name']].copy()
-        df_plot['mRNA'] = df_all_cells[col_nuc] + df_all_cells[col_cyto]
-        df_plot = df_plot.rename(columns={'image_name': 'Image'})
-
-        sns.boxplot(
-            x='Image', y='mRNA', data=df_plot,
-            order=image_names, ax=ax,
-            showfliers=False, width=0.35, whis=[5, 95],
-            boxprops={'facecolor': 'white', 'edgecolor': 'black'},
-            medianprops={'color': 'red', 'linewidth': 2},
-            whiskerprops={'color': 'black', 'linewidth': 1.5},
-            capprops={'color': 'black', 'linewidth': 1.5},
-            linewidth=1.5,
-        )
-        sns.swarmplot(
-            x='Image', y='mRNA', data=df_plot,
-            order=image_names, ax=ax,
-            color='black', size=4,
-        )
-
-        ax.set_title(f'Channel {ch} - mRNA per cell',
-                     fontsize=14, fontname='Arial', color='black')
-        ax.set_xlabel('Image', fontsize=14, fontname='Arial', color='black')
-        ax.set_ylabel('mRNA per cell', fontsize=14, fontname='Arial', color='black')
-        ax.tick_params(axis='x', rotation=45, labelsize=12, colors='black',
-                       width=2, length=6)
-        ax.tick_params(axis='y', labelsize=12, colors='black', width=2, length=6)
-        for lbl in ax.get_xticklabels():
-            lbl.set_fontname('Arial')
-            lbl.set_ha('right')
-        for lbl in ax.get_yticklabels():
-            lbl.set_fontname('Arial')
-        for spine in ax.spines.values():
-            spine.set_linewidth(2.0)
-            spine.set_color('black')
-
-        print(f'\n  Channel {ch} mRNA per cell:')
-        for name in image_names:
-            vals = df_plot.loc[df_plot['Image'] == name, 'mRNA'].dropna().values
-            if len(vals) == 0:
-                continue
-            mean = vals.mean()
-            sem = vals.std() / (len(vals) ** 0.5) if len(vals) > 1 else 0
-            print(f'    {name}: {mean:.1f} +/- {sem:.2f}  (n={len(vals)})')
-
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close(fig)
+    _render_per_image_channel_boxplot(
+        df_all_cells, channels_spots, save_path,
+        value_extractor=_extract, value_col='mRNA',
+        title_suffix='mRNA per cell', ylabel='mRNA per cell',
+    )
 
 
 # =============================================================================

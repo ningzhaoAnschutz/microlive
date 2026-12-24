@@ -74,7 +74,7 @@ from scipy.ndimage import (
 )
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
-from scipy.stats import linregress, mannwhitneyu, ttest_ind
+from scipy.stats import linregress, mannwhitneyu
 from skimage import exposure
 from skimage.filters import threshold_otsu
 from skimage.io import imread

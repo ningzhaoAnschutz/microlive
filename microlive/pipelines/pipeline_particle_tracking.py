@@ -70,7 +70,6 @@ def pipeline_particle_tracking(
     pretrained_model_cyto_segmentation=None,
     use_watershed=False,
     list_images_to_process=None,
-    save_3d_visualization=False,
     max_percentage_empty_data_in_trajectory=0.1,
     particle_detection_threshold=None,
     save_croparray=False,
@@ -129,7 +128,6 @@ def pipeline_particle_tracking(
         use_watershed: Use watershed instead of Cellpose. Defaults to False.
         list_images_to_process: List of image names to process in batch mode.
             Defaults to None (all images).
-        save_3d_visualization: Save 3D Napari visualization. Defaults to False.
         max_percentage_empty_data_in_trajectory: Maximum fraction of NaN values
             allowed in trajectories. Defaults to 0.1.
         particle_detection_threshold: Manual threshold for spot detection.
@@ -258,7 +256,6 @@ def pipeline_particle_tracking(
                 optimization_segmentation_method=optimization_segmentation_method,
                 pretrained_model_cyto_segmentation=pretrained_model_cyto_segmentation,
                 use_watershed=use_watershed,
-                save_3d_visualization=save_3d_visualization,
                 apply_photobleaching_correction=apply_photobleaching_correction,
                 photobleaching_mode=photobleaching_mode,
                 use_maximum_projection=use_maximum_projection,
@@ -326,7 +323,6 @@ def pipeline_particle_tracking(
             optimization_segmentation_method=optimization_segmentation_method,
             pretrained_model_cyto_segmentation=pretrained_model_cyto_segmentation,
             use_watershed=use_watershed,
-            save_3d_visualization=save_3d_visualization,
             apply_photobleaching_correction=apply_photobleaching_correction,
             photobleaching_mode=photobleaching_mode,
             use_maximum_projection=use_maximum_projection,
@@ -381,7 +377,6 @@ def process_single_image(
     particle_detection_threshold=None,
     save_croparray=False,
     image_time_interval=None,
-    save_3d_visualization=False,
     apply_photobleaching_correction=False,
     photobleaching_mode='inside_cell',
     max_percentage_empty_data_in_trajectory=0.1,
@@ -431,7 +426,6 @@ def process_single_image(
         particle_detection_threshold: Manual detection threshold.
         save_croparray: Save crop array visualization.
         image_time_interval: Time interval between frames (seconds).
-        save_3d_visualization: Save 3D visualization.
         apply_photobleaching_correction: Apply photobleaching correction.
         photobleaching_mode: Photobleaching correction mode.
         max_percentage_empty_data_in_trajectory: Maximum NaN fraction allowed.
@@ -903,25 +897,6 @@ def process_single_image(
                 save_plots=True,
                 plot_name=plot_name_cross_correlation
             ).run()
-
-    # Plot 3D visualization if requested
-    if save_3d_visualization:
-        mask_expanded = masks[np.newaxis, np.newaxis, :, :, np.newaxis]
-        masked_image_TZYXC = filtered_image * mask_expanded
-        masked_image_TZYXC = gaussian_filter(masked_image_TZYXC, sigma=1)
-        masked_image_TZYXC = mi.RemoveExtrema(
-            masked_image_TZYXC,
-            min_percentile=0.001,
-            max_percentile=99.995
-        ).remove_outliers()
-        plot_name_3d_visualizer = str(results_folder.joinpath('image_3d.gif'))
-        mi.Plots().Napari_Visualizer(
-            masked_image_TZYXC,
-            df_tracking,
-            z_correction=7,
-            channels_spots=0,
-            plot_name=plot_name_3d_visualizer
-        )
 
     # Log completion
     print(f'Image {list_names[selected_image]} has been processed.')

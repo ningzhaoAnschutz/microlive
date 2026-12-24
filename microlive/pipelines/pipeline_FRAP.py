@@ -6,18 +6,11 @@ Fluorescence Recovery After Photobleaching (FRAP) analysis.
 The pipeline uses a pretrained Cellpose model for nuclei segmentation that
 is automatically downloaded from GitHub on first use.
 """
-import os
-import traceback
-
 from microlive.imports import *
 from microlive.microscopy import PatchMPSFloat64
+from microlive.utils.device import is_gpu_available
 
 from skimage.feature import canny
-from scipy.ndimage import gaussian_filter
-from skimage.filters import threshold_otsu
-from skimage.morphology import binary_opening, binary_closing
-from skimage.measure import label, regionprops
-from skimage.transform import hough_circle, hough_circle_peaks
 
 # Import model downloader with graceful fallback
 try:
@@ -26,24 +19,12 @@ try:
 except ImportError:
     _HAS_MODEL_DOWNLOADER = False
 
-import logging
 logger = logging.getLogger(__name__)
 
 
 # =============================================================================
 # GPU Detection and MPS Compatibility (aligned with microscopy.py)
 # =============================================================================
-
-def _detect_gpu():
-    """
-    Detect available GPU (CUDA or MPS) for Cellpose.
-    
-    Returns:
-        bool: True if GPU is available (CUDA or MPS), False otherwise.
-    """
-    os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
-    return torch.cuda.is_available() or torch.backends.mps.is_available()
-
 
 def _get_frap_nuclei_model():
     """
@@ -237,7 +218,8 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
     num_pixels_to_dilate = 1
     
     # GPU detection (aligned with microscopy.py)
-    use_gpu = _detect_gpu()
+    os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+    use_gpu = is_gpu_available()
     logger.debug(f"FRAP Pipeline: GPU available = {use_gpu}")
     
     # Ensure image is float32 for MPS compatibility
@@ -1207,96 +1189,122 @@ def plot_t_half_values(df_fit, r2_threshold=0.5, suptitle=None,save_plot=True, p
 
 
 
-def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True, save_plot=True, plot_name='temp.png'):
-    # intial guesses for the single and double exponential models
-    # p0_single = [intensity.max(), # max intensity
-    #             (intensity[-1] - np.min(intensity) ) / (np.max(intensity) - np.min(intensity)), # difference between max and min intensity
-    #             1.0 / (time.max() - time.min())] # rate constant
-    # time and intensity before the bleach
-    time_before = time[:frap_time]
-    intensity_before = intensity[:frap_time]
-    # time and intensity after the bleach
-    time = time[frap_time:] 
-    intensity = intensity[frap_time:] 
-    # Define the single and double exponential models
-    def frap_model_single_exp(t,I_0, a, b ):
-    #     # i_fit = I_0 - a * exp(-b t) 
-        return I_0 - (a * np.exp(-b * t))
-    def frap_model_double_exp(t, I_0, a, b, g, d):
-        # i_fit = I_0 - a * exp(-b t) - g * exp(-d t)
-        return I_0 - (a * np.exp(-b * t)) - (g * np.exp(-d * t))
-    # Initial guesses for parameters
-    p0_single = [1, 0.5, 0.005]
-    p0_double = [1, 0.5, 0.005, 1, 0.5]#, 50, 100, intensity.min()]
-    # Fit the models
-    flag_single = False
-    flag_double = False
-    try:
-        params_single, _ = curve_fit(frap_model_single_exp, time, intensity, p0=p0_single)
-        flag_single = True
-        t_half_single = np.log(2)/params_single[2]
-    except Exception:
-        params_single = [np.nan, np.nan, np.nan]
-        t_half_single = np.nan
-    try:
-        params_double, _ = curve_fit(frap_model_double_exp, time, intensity, p0=p0_double)
-        flag_double = True
-        t_half_double_1st_process = np.log(2)/params_double[2]
-        t_half_double_2nd_process = np.log(2)/params_double[4]
-    except Exception:
-        params_double = [np.nan, np.nan, np.nan, np.nan, np.nan]
-        t_half_double_1st_process = np.nan
-        t_half_double_2nd_process = np.nan
-    # Calculate R-squared for each model
+def _compute_r_squared_and_plot_frap(
+    time_before,
+    intensity_before,
+    time,
+    intensity,
+    model_single,
+    model_double,
+    params_single,
+    params_double,
+    flag_single,
+    flag_double,
+    t_half_single,
+    t_half_double_1st_process,
+    t_half_double_2nd_process,
+    suptitle=None,
+    show_time_before_bleaching=True,
+    save_plot=True,
+    plot_name='temp.png',
+    data_before_fit=False,
+):
+    """Compute R² for single/double exponential FRAP fits and render a 2-panel figure."""
     def compute_r_squared(data, fit):
         residuals = data - fit
         ss_res = np.sum(residuals**2)
         ss_tot = np.sum((data - np.mean(data))**2)
         return 1 - (ss_res / ss_tot)
-    if flag_single:
-        r_squared_single = compute_r_squared(intensity, frap_model_single_exp(time, *params_single))
-    else:
-        r_squared_single = np.nan
-    if flag_double:
-        r_squared_double = compute_r_squared(intensity, frap_model_double_exp(time, *params_double))
-    else:
-        r_squared_double = np.nan
-    # Create plots
+
+    r_squared_single = (
+        compute_r_squared(intensity, model_single(time, *params_single))
+        if flag_single else np.nan
+    )
+    r_squared_double = (
+        compute_r_squared(intensity, model_double(time, *params_double))
+        if flag_double else np.nan
+    )
+
     fig, axes = plt.subplots(nrows=1, ncols=2, figsize=(12, 4))
-    # Single exponential fit plot
-    if show_time_before_bleaching:
-        axes[0].plot(time_before, intensity_before, 'ro')
-    axes[0].plot(time, intensity, 'ro', label='Data')
-    if flag_single:
-        axes[0].plot(time, frap_model_single_exp(time, *params_single), 'k-', label='Fit: Single Exp')
-    axes[0].set_title('Single Exponential Fit')
-    axes[0].set_xlabel('Time')
-    axes[0].set_ylabel('Intensity')
-    axes[0].legend()
-    if flag_single:
-        axes[0].text(0.1, 0.9, f"$t = {t_half_single:.2f}$", transform=axes[0].transAxes)
-        axes[0].text(0.1, 0.8, f"$R^2 = {r_squared_single:.2f}$", transform=axes[0].transAxes)
-    # Double exponential fit plot
-    if show_time_before_bleaching:
-        axes[1].plot(time_before, intensity_before, 'ro')
-    axes[1].plot(time, intensity, 'ro', label='Data')
-    if flag_double:
-        axes[1].plot(time, frap_model_double_exp(time, *params_double), 'k-', label='Fit: Double Exp')
-    axes[1].set_title('Double Exponential Fit')
-    axes[1].set_xlabel('Time')
-    axes[1].set_ylabel('Intensity')
-    axes[1].legend()
-    if flag_double:
-        axes[1].text(0.1, 0.9, f"$t_{{1st}} = {t_half_double_1st_process:.2f}$", transform=axes[1].transAxes)
-        axes[1].text(0.1, 0.8, f"$t_{{2nd}} = {t_half_double_2nd_process:.2f}$", transform=axes[1].transAxes)
-        axes[1].text(0.1, 0.7, f"$R^2 = {r_squared_double:.2f}$", transform=axes[1].transAxes)
+    panels = [
+        (axes[0], 'Single Exponential Fit', 'Fit: Single Exp', model_single, params_single, flag_single,
+         [(0.1, 0.9, f"$t = {t_half_single:.2f}$"), (0.1, 0.8, f"$R^2 = {r_squared_single:.2f}$")]),
+        (axes[1], 'Double Exponential Fit', 'Fit: Double Exp', model_double, params_double, flag_double,
+         [(0.1, 0.9, f"$t_{{1st}} = {t_half_double_1st_process:.2f}$"),
+          (0.1, 0.8, f"$t_{{2nd}} = {t_half_double_2nd_process:.2f}$"),
+          (0.1, 0.7, f"$R^2 = {r_squared_double:.2f}$")]),
+    ]
+    for ax, title, fit_label, model_fn, params, flag, annotations in panels:
+        if data_before_fit:
+            ax.plot(time, intensity, 'ro', label='Data')
+            if show_time_before_bleaching:
+                ax.plot(time_before, intensity_before, 'ro')
+        else:
+            if show_time_before_bleaching:
+                ax.plot(time_before, intensity_before, 'ro')
+            ax.plot(time, intensity, 'ro', label='Data')
+        if flag:
+            ax.plot(time, model_fn(time, *params), 'k-', label=fit_label)
+        ax.set_title(title)
+        ax.set_xlabel('Time')
+        ax.set_ylabel('Intensity')
+        ax.legend()
+        if flag:
+            for tx, ty, label_text in annotations:
+                ax.text(tx, ty, label_text, transform=ax.transAxes)
+
     if suptitle is not None:
         fig.suptitle(suptitle, fontsize=16)
     plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
     plt.show()
-    return t_half_single, t_half_double_1st_process,t_half_double_2nd_process, r_squared_single, r_squared_double
+    return r_squared_single, r_squared_double
+
+
+def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True, save_plot=True, plot_name='temp.png'):
+    # time and intensity before the bleach
+    time_before = time[:frap_time]
+    intensity_before = intensity[:frap_time]
+    # time and intensity after the bleach
+    time = time[frap_time:]
+    intensity = intensity[frap_time:]
+    # Define the single and double exponential models
+    def frap_model_single_exp(t, I_0, a, b):
+        return I_0 - (a * np.exp(-b * t))
+    def frap_model_double_exp(t, I_0, a, b, g, d):
+        return I_0 - (a * np.exp(-b * t)) - (g * np.exp(-d * t))
+    # Initial guesses for parameters
+    p0_single = [1, 0.5, 0.005]
+    p0_double = [1, 0.5, 0.005, 1, 0.5]
+    # Fit the models
+    flag_single = False
+    flag_double = False
+    try:
+        params_single, _ = curve_fit(frap_model_single_exp, time, intensity, p0=p0_single)
+        flag_single = True
+        t_half_single = np.log(2) / params_single[2]
+    except Exception:
+        params_single = [np.nan, np.nan, np.nan]
+        t_half_single = np.nan
+    try:
+        params_double, _ = curve_fit(frap_model_double_exp, time, intensity, p0=p0_double)
+        flag_double = True
+        t_half_double_1st_process = np.log(2) / params_double[2]
+        t_half_double_2nd_process = np.log(2) / params_double[4]
+    except Exception:
+        params_double = [np.nan, np.nan, np.nan, np.nan, np.nan]
+        t_half_double_1st_process = np.nan
+        t_half_double_2nd_process = np.nan
+    r_squared_single, r_squared_double = _compute_r_squared_and_plot_frap(
+        time_before, intensity_before, time, intensity,
+        frap_model_single_exp, frap_model_double_exp,
+        params_single, params_double, flag_single, flag_double,
+        t_half_single, t_half_double_1st_process, t_half_double_2nd_process,
+        suptitle=suptitle, show_time_before_bleaching=show_time_before_bleaching,
+        save_plot=save_plot, plot_name=plot_name, data_before_fit=False,
+    )
+    return t_half_single, t_half_double_1st_process, t_half_double_2nd_process, r_squared_single, r_squared_double
 
 
 def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True,save_plot=True, plot_name='temp.png'):
@@ -1304,16 +1312,16 @@ def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None
     time_before = time[:frap_time]
     intensity_before = intensity[:frap_time]
     # time and intensity after the bleach
-    time = time[frap_time:] 
-    intensity = intensity[frap_time:] 
+    time = time[frap_time:]
+    intensity = intensity[frap_time:]
     # Define the single and double exponential models
     def frap_model_single_exp(t, f_imm, tau, I_0):
         return (1 - f_imm) * (1 - np.exp(-t / tau)) + I_0 * f_imm
     def frap_model_double_exp(t, f_imm, tau1, tau2, I_0):
         return (1 - f_imm) * (1 - np.exp(-t / tau1)) + f_imm * (1 - np.exp(-t / tau2)) + I_0
     # Initial guesses for parameters
-    p0_single = [1-intensity.max(), 50, intensity.min()]
-    p0_double = [1-intensity.max(), 50, 5, intensity.min()]
+    p0_single = [1 - intensity.max(), 50, intensity.min()]
+    p0_double = [1 - intensity.max(), 50, 5, intensity.min()]
     # Fit the models
     flag_single = False
     flag_double = False
@@ -1338,54 +1346,12 @@ def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None
         params_double = [np.nan, np.nan, np.nan, np.nan]
         t_half_double_1st_process = np.nan
         t_half_double_2nd_process = np.nan
-    # Calculate R-squared for each model
-    def compute_r_squared(data, fit):
-        residuals = data - fit
-        ss_res = np.sum(residuals**2)
-        ss_tot = np.sum((data - np.mean(data))**2)
-        return 1 - (ss_res / ss_tot)
-    if flag_single:
-        r_squared_single = compute_r_squared(intensity, frap_model_single_exp(time, *params_single))
-    else:
-        r_squared_single = np.nan
-    if flag_double:
-        r_squared_double = compute_r_squared(intensity, frap_model_double_exp(time, *params_double))
-    else:
-        r_squared_double = np.nan
-    # Create plots
-    fig, axes = plt.subplots(nrows=1, ncols=2, figsize=(12, 4))
-    # Single exponential fit plot
-    axes[0].plot(time, intensity, 'ro', label='Data')
-    if show_time_before_bleaching:
-        axes[0].plot(time_before, intensity_before, 'ro')
-    if flag_single:
-        axes[0].plot(time, frap_model_single_exp(time, *params_single), 'k-', label='Fit: Single Exp')
-    axes[0].set_title('Single Exponential Fit')
-    axes[0].set_xlabel('Time')
-    axes[0].set_ylabel('Intensity')
-    axes[0].legend()
-    if flag_single:
-        axes[0].text(0.1, 0.9, f"$t = {t_half_single:.2f}$", transform=axes[0].transAxes)
-        axes[0].text(0.1, 0.8, f"$R^2 = {r_squared_single:.2f}$", transform=axes[0].transAxes)
-    # Double exponential fit plot
-    axes[1].plot(time, intensity, 'ro', label='Data')
-    if show_time_before_bleaching:
-        axes[1].plot(time_before, intensity_before, 'ro')
-    if flag_double:
-        axes[1].plot(time, frap_model_double_exp(time, *params_double), 'k-', label='Fit: Double Exp')
-    axes[1].set_title('Double Exponential Fit')
-    axes[1].set_xlabel('Time')
-    axes[1].set_ylabel('Intensity')
-    axes[1].legend()
-    if flag_double:
-        axes[1].text(0.1, 0.9, f"$t_{{1st}} = {t_half_double_1st_process:.2f}$", transform=axes[1].transAxes)
-        axes[1].text(0.1, 0.8, f"$t_{{2nd}} = {t_half_double_2nd_process:.2f}$", transform=axes[1].transAxes)
-        axes[1].text(0.1, 0.7, f"$R^2 = {r_squared_double:.2f}$", transform=axes[1].transAxes)
-    plt.tight_layout()
-    if suptitle is not None:
-        fig.suptitle(suptitle, fontsize=16)
-    plt.tight_layout()
-    if save_plot:
-        plt.savefig(plot_name, dpi=300)
-    plt.show()
-    return t_half_single, t_half_double_1st_process,t_half_double_2nd_process, r_squared_single, r_squared_double
+    r_squared_single, r_squared_double = _compute_r_squared_and_plot_frap(
+        time_before, intensity_before, time, intensity,
+        frap_model_single_exp, frap_model_double_exp,
+        params_single, params_double, flag_single, flag_double,
+        t_half_single, t_half_double_1st_process, t_half_double_2nd_process,
+        suptitle=suptitle, show_time_before_bleaching=show_time_before_bleaching,
+        save_plot=save_plot, plot_name=plot_name, data_before_fit=True,
+    )
+    return t_half_single, t_half_double_1st_process, t_half_double_2nd_process, r_squared_single, r_squared_double

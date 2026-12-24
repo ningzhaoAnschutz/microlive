@@ -401,7 +401,7 @@ __init__(path, show_metadata=True, save_tif=False, save_png=False,
          format='TZYXC', lazy=False)
 ```
 
-**Methods:** `read()`, `read_scene(image_index)`, `get_laser_info(image_index)`
+**Methods:** `read()`, `read_scene(image_index)`, `get_scene_pixel_sizes_um(image_index=None)`, `get_laser_info(image_index)`
 
 ---
 
@@ -410,13 +410,16 @@ __init__(path, show_metadata=True, save_tif=False, save_png=False,
 Read Zeiss `.czi` files and extract images with physical metadata. Automatically detects and removes Apotome structured-illumination grid artifacts by averaging H-phases when raw (unprocessed) Apotome data is present.
 
 ```python
-__init__(path, show_metadata=True, format='TZYXC')
+__init__(path, show_metadata=True, save_tif=False, save_png=False,
+         format='TZYXC', lazy=False)
 ```
 
 | Method | Description |
 | --- | --- |
 | `read()` | Read all scenes and return 11-element tuple matching `ReadLif` format |
 | `read_scene(scene_index)` | Read a single scene as a 5-D array (TZYXC) |
+| `get_scene_pixel_sizes_um(image_index=None)` | Return active scene `(XY, Z)` pixel sizes in microns |
+| `get_laser_info(image_index)` | Extract laser and spectral metadata from CZI XML |
 
 **Apotome Handling:** When `IsOnlineProcessing=false` and an H dimension is present, the reader automatically averages all phase-shifted images to produce a clean widefield-equivalent result. Properly processed CZI files pass through unchanged.
 
@@ -786,18 +789,16 @@ __init__()
 | `shift_trajectories(array_ch0, array_ch1, ...)` | Align trajectory arrays |
 | `df_fields_to_arrays_aligned(dataframe, ...)` | Extract two DataFrame fields as aligned arrays |
 | `df_trajectories_to_array(dataframe, ...)` | Convert trajectory DataFrame to array |
-| `remove_outliers(array, min_percentile, max_percentile)` | Percentile clip 1-D array |
 | `parse_bool_or_int(value)` | Parse string to bool or int |
 
-#### Image & Spot Processing
+#### Image, Spot & Auto-Threshold Processing
 
 | Method | Description |
 | --- | --- |
-| `log_filter(image_TZYXC, spot_radius_px)` | Laplacian-of-Gaussian filter |
 | `gaussian_laplace_filter_image(image_TZYXC, ...)` | Apply LoG across channels |
 | `erode_mask(img, px_to_remove)` | Binary erosion of mask |
 | `convert_to_int8(image, rescale, ...)` | Convert array to uint8 |
-| `calculate_threshold_for_spot_detection(image_TZYXC, ...)` | Compute detection threshold |
+| `calculate_threshold_for_spot_detection(image_TZYXC, ...)` | Deterministic multi-frame Big-FISH elbow threshold picker |
 | `is_spot_in_crop(selected_crop_id, ...)` | Check if crop contains a spot |
 | `normalize_crop_return_list(array_crops_YXC, ...)` | Normalize crops to [0, 1] |
 
@@ -820,7 +821,6 @@ __init__()
 | `convert_str_to_path(file_path)` | Coerce string to `Path` |
 | `combine_images_vertically(image_paths, save_path, ...)` | Stack images into single PNG |
 | `get_one_drive_dir()` | Return OneDrive root path |
-| `convert_to_standard_format(data_folder_path, ...)` | Standardize raw folder layout |
 | `metadata_decorator(...)` | Decorator to auto-save metadata |
 | `get_metadata_folder(*args, **kwargs)` | Resolve metadata output folder |
 
@@ -851,7 +851,7 @@ __init__()
 | `plot_matrix_pair_crops(mean_crop, crop_size, ...)` | Paired-channel crop matrix |
 | `plot_crops_properties(list_particles_arrays, ...)` | Amplitude/sigma distributions |
 
-#### Correlation, Distribution & Animation Views
+#### Correlation & Distribution Views
 
 | Method | Description |
 | --- | --- |
@@ -860,7 +860,6 @@ __init__()
 | `plot_histograms_from_df(df_tracking, ...)` | Per-field histogram |
 | `plot_image_pixel_intensity_distribution(image, ...)` | Pixel intensity histogram |
 | `plot_matrix_sample_time(array1, array2, ...)` | Raster sample-time matrix |
-| `Napari_Visualizer(tested_image_TZYXC, ...)` | Export Napari-compatible GIF |
 
 ---
 
@@ -984,7 +983,7 @@ Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
 
 | Function | Description |
 | --- | --- |
-| `get_model_path(model_name)` | Resolve cached model path |
+| `get_cached_model_path(model_name)` | Resolve cached model path |
 | `is_model_cached(model_name)` | Check if model is in cache |
 | `cache_model(model_name, force_download)` | Download and cache model |
 | `verify_model_integrity(model_name)` | Checksum verification |

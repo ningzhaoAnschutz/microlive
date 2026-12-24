@@ -143,7 +143,7 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
 # Model Cache Functions
 # =============================================================================
 
-def get_model_path(model_name: str) -> Path:
+def get_cached_model_path(model_name: str) -> Path:
     """
     Get the local cache path for a model.
     
@@ -166,7 +166,7 @@ def is_model_cached(model_name: str) -> bool:
     Returns:
         True if the model exists locally, False otherwise.
     """
-    return get_model_path(model_name).exists()
+    return get_cached_model_path(model_name).exists()
 
 
 def cache_model(model_name: str, force_download: bool = False) -> str:
@@ -194,7 +194,7 @@ def cache_model(model_name: str, force_download: bool = False) -> str:
         raise ValueError(f"Unknown model '{model_name}'. Available: {available}")
     
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    cached_file = get_model_path(model_name)
+    cached_file = get_cached_model_path(model_name)
     
     if not cached_file.exists() or force_download:
         url = MODEL_URLS[model_name]
@@ -256,7 +256,7 @@ def verify_model_integrity(model_name: str) -> bool:
     Returns:
         True if the model file exists and is valid.
     """
-    model_path = get_model_path(model_name)
+    model_path = get_cached_model_path(model_name)
     if not model_path.exists():
         return False
     
@@ -278,7 +278,7 @@ def list_cached_models() -> dict:
     """
     result = {}
     for name in MODEL_URLS:
-        path = get_model_path(name)
+        path = get_cached_model_path(name)
         if path.exists():
             size_mb = path.stat().st_size / (1024 * 1024)
             result[name] = {"cached": True, "size_mb": round(size_mb, 2), "path": str(path)}
@@ -295,7 +295,7 @@ def clear_model_cache(model_name: str = None) -> None:
         model_name: Specific model to clear, or None to clear all.
     """
     if model_name:
-        path = get_model_path(model_name)
+        path = get_cached_model_path(model_name)
         if path.exists():
             path.unlink()
             logger.info(f"Cleared cached model: {model_name}")

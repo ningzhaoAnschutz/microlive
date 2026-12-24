@@ -11,16 +11,6 @@ and the Aurora presentation layer used by the final :class:`GUI` window.
 import sys
 import os
 import gc
-import logging
-import re
-import cv2
-
-import warnings
-import pandas as pd
-import numpy as np
-import tifffile
-from pathlib import Path
-from PIL import Image
 from joblib import cpu_count
 NUMBER_OF_CORES = cpu_count()
 
@@ -32,7 +22,6 @@ if sys.platform == 'darwin':
 # Package-aware imports (pip packaging compatible)
 from microlive.imports import *
 from microlive.utils.frame_range import FrameRange
-from microlive.utils.resources import get_icon_path
 # PyQt5 imports
 from PyQt5.QtCore import (
     Qt,
@@ -43,7 +32,6 @@ from PyQt5.QtCore import (
 )
 from skimage.segmentation import find_boundaries
 from scipy.ndimage import center_of_mass, label as ndimage_label
-import matplotlib.colors as mcolors
 from PyQt5.QtGui import (
     QFont,
     QIcon,
@@ -96,10 +84,7 @@ from PyQt5.QtWidgets import (
     QInputDialog,
     QTextEdit,
 )
-import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
-from matplotlib import patches
-from matplotlib.lines import Line2D
 import matplotlib.patheffects as path_effects
 from matplotlib.widgets import RectangleSelector
 from matplotlib.backends.backend_qt5agg import (
@@ -109,14 +94,9 @@ from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
 
 
-from functools import partial
-from scipy.optimize import curve_fit
-from scipy.ndimage import gaussian_filter, distance_transform_edt
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial.distance import cdist
-from scipy.stats import linregress
 from skimage.draw import line as skimage_draw_line
-import traceback
-import trackpy as tp
 from trackpy.linking.utils import SubnetOversizeException
 vispy_logging = None
 try:
@@ -173,7 +153,9 @@ def configure_logging_and_styles():
     and a logging filter to suppress specific stylesheet parse warnings.
     """
     # Setup standard logging
-    log_file = Path(__file__).resolve().parent / 'micro_gui.log'
+    log_dir = Path.home() / '.microlive'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / 'micro_gui.log'
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -3287,30 +3269,7 @@ class MicroLiveGUI(QMainWindow):
                     if channels < 2:
                         img_to_show = plane_img.astype(float)
                     else:
-                        num_channels_to_merge = min(channels, 3)
-                        combined_image = np.zeros((Y, X, 3), dtype=np.float32)
-                        def green_cmap(x):   return np.dstack((np.zeros_like(x), x, np.zeros_like(x)))
-                        def magenta_cmap(x): return np.dstack((x, np.zeros_like(x), x))
-                        def yellow_cmap(x):  return np.dstack((x, x, np.zeros_like(x)))
-                        cmap_funcs = [green_cmap, magenta_cmap, yellow_cmap][:num_channels_to_merge]
-                        for ch in range(num_channels_to_merge):
-                            channel_img = plane_img[:, :, ch]
-                            params = self._get_channel_display_params(ch)
-                            if locked is not None and ch in locked:
-                                min_val, max_val = locked[ch]
-                            else:
-                                min_val = np.percentile(channel_img, params['min_percentile'])
-                                max_val = np.percentile(channel_img, params['max_percentile'])
-                            norm = (np.clip(channel_img, min_val, max_val) - min_val) / (max_val - min_val + 1e-8)
-                            if params['low_sigma'] > 0:
-                                norm = gaussian_filter(norm, sigma=params['low_sigma'])
-                            if params['sigma'] > 0:
-                                norm = gaussian_filter(norm, sigma=params['sigma'])
-                            combined_image += cmap_funcs[ch](norm)
-                        # Apply brightness scaling (60% default, matches compute_merged_image)
-                        brightness = 0.6
-                        combined_image = combined_image * brightness
-                        img_to_show = np.clip(combined_image, 0, 1)
+                        img_to_show = self._merge_rgb_channels_2d(plane_img, use_brightness_slider=False)
                     if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
                         mask = (self.active_mask > 0).astype(float)
                         img_to_show = img_to_show * (mask[..., None] if img_to_show.ndim == 3 else mask)
@@ -3516,6 +3475,52 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'min_percentile_spinbox_tracking'):
             self.update_tracking_sliders()
 
+    def _merge_rgb_channels_2d(self, plane_yxc, use_brightness_slider=False):
+        """Merge a [Y, X, C] plane into a [Y, X, 3] RGB composite using green/magenta/yellow LUTs."""
+        image_size_y, image_size_x, channels = plane_yxc.shape
+        num_channels_to_merge = min(channels, 3)
+
+        def green_colormap(x):
+            return np.dstack((np.zeros_like(x), x, np.zeros_like(x)))
+
+        def magenta_colormap(x):
+            return np.dstack((x, np.zeros_like(x), x))
+
+        def yellow_colormap(x):
+            return np.dstack((x, x, np.zeros_like(x)))
+
+        cmap_list = (
+            [green_colormap, magenta_colormap]
+            if num_channels_to_merge == 2
+            else [green_colormap, magenta_colormap, yellow_colormap]
+        )
+        combined_image = np.zeros((image_size_y, image_size_x, 3), dtype=np.float32)
+        locked = getattr(self, '_video_export_locked_contrast', None)
+        for i in range(num_channels_to_merge):
+            channel_img = plane_yxc[:, :, i]
+            params = self._get_channel_display_params(i)
+            if locked is not None and i in locked:
+                min_val, max_val = locked[i]
+            else:
+                min_val = np.percentile(channel_img, params['min_percentile'])
+                max_val = np.percentile(channel_img, params['max_percentile'])
+            norm_channel = (np.clip(channel_img, min_val, max_val) - min_val) / (max_val - min_val + 1e-8)
+            if params['low_sigma'] > 0:
+                norm_channel = gaussian_filter(norm_channel, sigma=params['low_sigma'])
+            if params['sigma'] > 0:
+                norm_channel = gaussian_filter(norm_channel, sigma=params['sigma'])
+            combined_image += cmap_list[i](norm_channel)
+
+        # Import tab uses fixed 60%; Tracking Visualization tab uses slider
+        brightness = 0.6
+        if use_brightness_slider and hasattr(self, 'merge_brightness_slider'):
+            brightness = self.merge_brightness_slider.value() / 100.0
+            if hasattr(self, 'merge_brightness_label'):
+                self.merge_brightness_label.setText(f"{int(brightness * 100)}%")
+        if brightness < 1.0:
+            combined_image = combined_image * brightness
+        return np.clip(combined_image, 0, 1)
+
     def compute_merged_image(self, use_brightness_slider=False):
         """Compute a multi-channel color-merged image using per-channel LUT colormaps."""
         display_stack = self._get_display_tab_image_source()
@@ -3530,53 +3535,9 @@ class MicroLiveGUI(QMainWindow):
             max_proj = display_stack  # Already [Y, X, C]
         else:
             return None
-        image_size_y, image_size_x, channels = max_proj.shape
-        if channels < 2:
+        if max_proj.shape[2] < 2:
             return None  # Nothing to merge if only one channel
-        num_channels_to_merge = min(channels, 3)
-        # Define custom colormaps for each channel.
-        def green_colormap(x):
-            return np.dstack((np.zeros_like(x), x, np.zeros_like(x)))
-        def magenta_colormap(x):
-            return np.dstack((x, np.zeros_like(x), x))
-        def yellow_colormap(x):
-            return np.dstack((x, x, np.zeros_like(x)))
-        cmap_list = ([green_colormap, magenta_colormap] if num_channels_to_merge == 2
-                     else [green_colormap, magenta_colormap, yellow_colormap])
-        combined_image = np.zeros((image_size_y, image_size_x, 3), dtype=np.float32)
-        locked = getattr(self, '_video_export_locked_contrast', None)
-        # For each channel to merge, apply channel-specific display parameters
-        for i in range(num_channels_to_merge):
-            channel_img = max_proj[:, :, i]
-            # Get per-channel parameters or default to global
-            params = self._get_channel_display_params(i)
-            if locked is not None and i in locked:
-                min_val, max_val = locked[i]
-            else:
-                min_val = np.percentile(channel_img, params['min_percentile'])
-                max_val = np.percentile(channel_img, params['max_percentile'])
-            norm_channel = (np.clip(channel_img, min_val, max_val) - min_val) / (max_val - min_val + 1e-8)
-            # Optionally, apply Gaussian smoothing before merging
-            if params['low_sigma'] > 0:
-                norm_channel = gaussian_filter(norm_channel, sigma=params['low_sigma'])
-            if params['sigma'] > 0:
-                norm_channel = gaussian_filter(norm_channel, sigma=params['sigma'])
-            colored_channel = cmap_list[i](norm_channel)
-            combined_image += colored_channel
-        
-        # Apply brightness scaling (prevents oversaturation with multiple channels)
-        # Import tab uses fixed 60%; Tracking Visualization tab uses slider
-        brightness = 0.6  # Default 60% brightness for Import tab
-        if use_brightness_slider and hasattr(self, 'merge_brightness_slider'):
-            brightness = self.merge_brightness_slider.value() / 100.0
-            if hasattr(self, 'merge_brightness_label'):
-                self.merge_brightness_label.setText(f"{int(brightness * 100)}%")
-        
-        if brightness < 1.0:
-            combined_image = combined_image * brightness
-        
-        merged_img = np.clip(combined_image, 0, 1)
-        return merged_img
+        return self._merge_rgb_channels_2d(max_proj, use_brightness_slider=use_brightness_slider)
 
     def merge_color_channels(self):
         """Create and display the merged multi-channel color composite."""
@@ -11097,26 +11058,8 @@ class MicroLiveGUI(QMainWindow):
 
     def clear_all_tracking(self):
         """Clear all tracking data for all channels."""
-        self._invalidate_msd_results(reset_fit_control=False)
-        self.multi_channel_tracking_data = {}
-        self.tracked_channels = []
-        self.tracking_thresholds = {}
-        self.auto_threshold_per_channel = {}
-        self.tracking_parameters_per_channel = {}
-        self.primary_tracking_channel = None
-        self.df_tracking = pd.DataFrame()
-        self.has_tracked = False
-        self.detected_spots_frame = None
-        self.df_random_spots = pd.DataFrame()
-        self.correlation_results = []
-        self.current_total_plots = None
-        if hasattr(self, '_last_tracking_run_source_info'):
-            self._last_tracking_run_source_info = {}
-        if hasattr(self, '_last_tracking_run_channel'):
-            self._last_tracking_run_channel = None
-        
+        MicroLiveGUI._clear_all_tracking_data(self)
         self.reset_colocalization_tab()  # Clear stale colocalization state
-        self._update_tracked_channels_list()
         self.plot_tracking()
 
     def _clear_all_tracking_data(self):
@@ -20717,6 +20660,11 @@ class MicroLiveGUI(QMainWindow):
         self.user_comment_textedit.setEnabled(True)
         self.user_comment_textedit.clear()
         self.user_comment_textedit.setPlaceholderText("Enter any notes or comments here...")
+
+
+# =============================================================================
+# AURORA PRESENTATION LAYER & APPLICATION ENTRY POINT
+# =============================================================================
 
 
 def get_aurora_app_icon_path():

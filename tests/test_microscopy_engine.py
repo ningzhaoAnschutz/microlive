@@ -568,3 +568,52 @@ def test_watershed_touching_cells_and_center_puncta_selection():
     zeros = np.zeros((64, 64), dtype=np.uint16)
     out_zeros = mi.CellSegmentationWatershed(zeros).apply_watershed()
     assert out_zeros.shape == (64, 64) and int(out_zeros.sum()) == 0
+
+
+# =============================================================================
+# Reproducibility & memmap regression tests
+# =============================================================================
+
+def test_calculate_threshold_for_spot_detection_is_deterministic():
+    """Multi-frame elbow threshold picker must return identical values across calls."""
+    rng = np.random.default_rng(12345)
+    t_len, z_len, y_len, x_len, c_len = 10, 3, 48, 48, 1
+    synth = rng.normal(loc=100.0, scale=8.0, size=(t_len, z_len, y_len, x_len, c_len))
+    # Vary spots per frame so random frame sampling would change the threshold
+    for t in range(t_len):
+        for s in range(t + 1):
+            cy = 8 + (s * 7) % 32
+            cx = 8 + (s * 11 + t * 3) % 32
+            synth[t, 1, cy, cx, 0] += 800.0 + t * 150.0
+    synth = np.clip(synth, 0, 65535).astype(np.uint16)
+
+    util = mi.Utilities()
+    t1 = util.calculate_threshold_for_spot_detection(
+        synth, list_spot_size_px=[2, 4], list_voxels=[300, 130], channels_spots=[0], show_plot=False
+    )
+    t2 = util.calculate_threshold_for_spot_detection(
+        synth, list_spot_size_px=[2, 4], list_voxels=[300, 130], channels_spots=[0], show_plot=False
+    )
+    assert t1 == t2
+    assert len(t1) == 1 and np.isfinite(t1[0])
+
+
+def test_cellpose_timeseries_expand_to_full_time_memmap():
+    """_expand_to_full_time(use_memmap=True) must work without NameError on tempfile."""
+    dummy = np.zeros((5, 1, 16, 16, 1), dtype=np.uint16)
+    cts = mi.CellposeTimeSeries(dummy, use_memmap=True)
+    m0 = np.zeros((16, 16), dtype=np.uint16)
+    m0[2:6, 2:6] = 1
+    m4 = np.zeros((16, 16), dtype=np.uint16)
+    m4[6:10, 6:10] = 1
+    full = cts._expand_to_full_time([m0, m4], [0, 4])
+    try:
+        assert isinstance(full, np.memmap)
+        assert full.shape == (5, 16, 16)
+        assert np.array_equal(full[0], m0)
+        assert np.array_equal(full[4], m4)
+    finally:
+        memmap_path = full.filename
+        del full
+        if memmap_path and os.path.exists(memmap_path):
+            os.remove(memmap_path)

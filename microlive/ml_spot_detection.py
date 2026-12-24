@@ -6,6 +6,7 @@ from PIL import Image
 import os
 import numpy as np
 import random
+from microlive.utils.device import get_device
 
 RESHAPE_IMAGE_SIZE = 64
 perform_validation = False
@@ -22,7 +23,7 @@ def random_rotate_image(image):
 
 def load_model(model, path):
     # pick target device
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = get_device()
     try:
         # always map to CPU or CUDA
         state_dict = torch.load(path, map_location=device)
@@ -37,12 +38,7 @@ def load_model(model, path):
 
 def predict_crops(model, list_crops, threshold=0.5):
     model.eval()
-    if torch.cuda.is_available():
-        device = torch.device('cuda')
-    elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        device = torch.device('mps')
-    else:
-        device = torch.device('cpu')
+    device = get_device()
     model.to(device)
     
     flag_vector = []
@@ -153,14 +149,7 @@ def run_network(image_dir='training_crops', num_epochs=10000, learning_rate=0.00
         valid_dataset = ParticleDataset(image_dir, subset='valid', use_transform=False)  # No augmentation for validation
         valid_loader = DataLoader(valid_dataset, batch_size=batch_size, shuffle=False)
 
-    #device = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
-    # adapt to windows or mac
-    if torch.cuda.is_available():
-        device = torch.device('cuda')
-    elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        device = torch.device('mps')
-    else:
-        device = torch.device('cpu')
+    device = get_device()
     model = ParticleDetectionCNN().to(device)
     criterion = nn.BCELoss()
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
