@@ -8179,7 +8179,12 @@ class Correlation:
             if self.max_lag >= self.primary_data.shape[1]:
                 raise ValueError("Max lag cannot be greater than the length of the time series.")
 
-        if self.primary_data.shape[0] == 0:
+        n_samples = (
+            min(self.primary_data.shape[0], self.secondary_data.shape[0])
+            if self.secondary_data is not None
+            else self.primary_data.shape[0]
+        )
+        if n_samples == 0:
             if not self.multi_tau:
                 lags = np.arange(-self.max_lag, self.max_lag + 1) * self.time_interval_between_frames_in_seconds
             else:
@@ -8291,7 +8296,7 @@ class Correlation:
                     return np.full(L, np.nan), np.zeros(L)
 
             results = Parallel(n_jobs=-1, prefer="threads")(
-                delayed(process_sample_linear)(i) for i in range(self.primary_data.shape[0])
+                delayed(process_sample_linear)(i) for i in range(n_samples)
             )
             correlations_array = np.stack([r[0] for r in results], axis=0)
             pair_weights_array = np.stack([r[1] for r in results], axis=0)
@@ -8444,7 +8449,7 @@ class Correlation:
                     print(f"Error in process_sample_multi_tau for sample {i}: {e}")
                     return np.full(len(global_lags_idx), np.nan), np.zeros(len(global_lags_idx))
             results = Parallel(n_jobs=-1, prefer="threads")(
-                delayed(process_sample_multi_tau)(i) for i in range(self.primary_data.shape[0])
+                delayed(process_sample_multi_tau)(i) for i in range(n_samples)
             )
             correlations_array = np.stack([r[0] for r in results], axis=0)
             pair_weights_array = np.stack([r[1] for r in results], axis=0)

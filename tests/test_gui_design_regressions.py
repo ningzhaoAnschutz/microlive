@@ -1946,3 +1946,106 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         plt.close("all")
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         qapp.processEvents()
+
+
+def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
+    """Verify Pass-1 multi-agent Mac + Windows UI audit fixes."""
+    from PyQt5.QtWidgets import QFileDialog, QMessageBox
+
+    warnings = []
+    saved_dialogs = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[1:3]))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *a, **k: (saved_dialogs.append(a[1]) or (str(tmp_path / "out.png"), "PNG (*.png)")),
+    )
+
+    win = GUI(icon_path=get_aurora_app_icon_path())
+    try:
+        win.resize(1280, 800)
+        win.show()
+        qapp.processEvents()
+
+        # 1. Window fits cleanly inside 1280px width
+        assert win.minimumSizeHint().width() <= 1280, (
+            f"minimumSizeHint width too large: {win.minimumSizeHint().width()}"
+        )
+
+        # 2. Empty-state guards on Export Image buttons (including Photobleaching)
+        for fn in (
+            win.export_photobleaching_button.click,
+            win.export_segmentation_image,
+            win.export_tracking_image,
+            win.export_intensity_image,
+            win.export_time_course_image,
+            win.export_correlation_image,
+        ):
+            before_w = len(warnings)
+            before_d = len(saved_dialogs)
+            fn()
+            assert len(warnings) == before_w + 1, f"{fn} did not warn on empty state"
+            assert len(saved_dialogs) == before_d, f"{fn} opened save dialog on empty state"
+
+        # 3. Export Photobleaching Image writes PNG without blanking canvas when calculated
+        win.image_stack = np.zeros((4, 1, 16, 16, 1), dtype=np.uint16)
+        win.photobleaching_calculated = True
+        win.figure_photobleaching.clear()
+        ax = win.figure_photobleaching.add_subplot(111)
+        ax.plot([0, 1, 2], [1, 0.5, 0.25])
+        win.canvas_photobleaching.draw()
+        before_d = len(saved_dialogs)
+        win.export_photobleaching_button.click()
+        assert len(saved_dialogs) == before_d + 1
+        assert (tmp_path / "out.png").exists()
+        assert len(win.figure_photobleaching.axes) == 1
+
+        # 4. update_channel handles tracking_thresholds[ch] = None without TypeError
+        win.tracking_thresholds = {0: None}
+        win.update_channel(0)
+
+        # 5. applyTheme syncs themeToggle and styles banners/indicators cleanly
+        win.applyTheme(False)
+        qapp.processEvents()
+        assert win.themeToggle.isChecked() is False
+        assert "check_white.svg" in qapp.styleSheet()
+        assert "chevron_down_light.svg" in qapp.styleSheet()
+        assert "spin_up_light.svg" in qapp.styleSheet()
+
+        win.applyTheme(True)
+        qapp.processEvents()
+        assert win.themeToggle.isChecked() is True
+        assert "chevron_down_dark.svg" in qapp.styleSheet()
+
+        # 6. apply_and_save_edits preserves Saved status after selector refresh
+        win.segmentation_mask = np.zeros((16, 16), dtype=np.int32)
+        win.segmentation_mask[4:12, 4:12] = 1
+        win.edit_working_mask = win.segmentation_mask.copy()
+        win.edit_original_mask = win.segmentation_mask.copy()
+        win.edit_original_2d = win.segmentation_mask.copy()
+        win.edit_current_mask_key = "watershed"
+        win.edit_source_is_tyx = False
+        win.apply_and_save_edits()
+        assert "Saved!" in win.edit_status_label.text()
+
+        # 7. Photobleaching Radius controls enabled only in use_circular_region mode
+        win.mode_combo.setCurrentText("entire_image")
+        assert not win.radius_slider.isEnabled()
+        win.mode_combo.setCurrentText("use_circular_region")
+        assert win.radius_slider.isEnabled()
+
+        # 8. Tracking button has no leading space and fixed-unset shows '--'
+        win.use_fixed_threshold = True
+        win._reset_threshold_for_new_channel()
+        assert win.threshold_value_label.text() == "Value: --"
+        win.use_fixed_threshold = False
+        win._reset_threshold_for_new_channel()
+        assert win.threshold_value_label.text() == "Value: Auto"
+        assert win.tracking_button.text() == "Tracking"
+    finally:
+        win.close()
+        win.deleteLater()
+        plt.close("all")
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        qapp.processEvents()

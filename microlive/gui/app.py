@@ -427,7 +427,7 @@ class Plots:
                             index_max_lag_for_fit=None, start_lag=0, line_color='blue',
                             plot_title=None, fit_type='linear', de_correlation_threshold=0.05,
                             normalize_plot_with_g0=False, axes=None, max_lag_index=None, plot_individual_trajectories=False,
-                            y_min_percentile=None, y_max_percentile=None, verbose=False):
+                            y_min_percentile=None, y_max_percentile=None, verbose=False, label_prefix=None):
         """Plot autocorrelation with optional linear or exponential decay fit."""
         
         def single_exponential_decay(tau, A, tau_c, C):
@@ -442,7 +442,8 @@ class Plots:
             normalized_correlation = mean_correlation / mean_correlation[start_lag]
         else:
             normalized_correlation = mean_correlation
-        ax.plot(lags[start_lag:], normalized_correlation[start_lag:], 'o-', color=line_color, linewidth=2, label='Mean', alpha=0.5)
+        mean_label = f"{label_prefix} Mean" if label_prefix else "Mean"
+        ax.plot(lags[start_lag:], normalized_correlation[start_lag:], 'o-', color=line_color, linewidth=2, label=mean_label, alpha=0.5)
         ax.fill_between(lags[start_lag:],
                         normalized_correlation[start_lag:] - error_correlation[start_lag:],
                         normalized_correlation[start_lag:] + error_correlation[start_lag:],
@@ -498,7 +499,8 @@ class Plots:
                                     [slope * start_lag_time + intercept, 0.0],
                                     dtype=float,
                                 )
-                                ax.plot(proj_lags, proj_vals, 'r-', label='Linear Fit')
+                                fit_label = f'{label_prefix} Linear Fit' if label_prefix else 'Linear Fit'
+                                ax.plot(proj_lags, proj_vals, 'r-', label=fit_label)
                                 base_amp = (
                                     autocorrelations[0]
                                     if (autocorrelations.size > 0 and np.isfinite(autocorrelations[0]))
@@ -511,9 +513,11 @@ class Plots:
                                         max(start_lag, start_lag + index_max_lag_for_fit),
                                     )
                                     text_x = 0.5 * (start_lag_time + float(lags_arr[fit_end_idx]))
-                                    text_str = f"Dwell Time: {dwell_time:.1f}"
+                                    existing_boxes = len(ax.texts)
+                                    y_offset = max_value * (1.0 - 0.14 * existing_boxes)
+                                    text_str = f"{label_prefix} Dwell Time: {dwell_time:.1f} s" if label_prefix else f"Dwell Time: {dwell_time:.1f} s"
                                     props = dict(boxstyle='round', facecolor='white', alpha=0.9)
-                                    ax.text(text_x, max_value, s=text_str, color='black', bbox=props, fontsize=10)
+                                    ax.text(text_x, y_offset, s=text_str, color='black', bbox=props, fontsize=9)
                             else:
                                 logging.debug(
                                     f"Skipping linear dwell-time projection: dwell_time={dwell_time} <= first_fit_lag={first_fit_lag}"
@@ -579,7 +583,7 @@ class Plots:
                 except Exception as exc:
                     logging.debug(f"Exponential fit failed: {exc}")
                     ax.axhline(y=de_correlation_threshold, color='r', linestyle='--', linewidth=1)
-        ax.set_xlabel(r"$\tau$(au)")
+        ax.set_xlabel(r"$\tau$ (s)")
         if normalize_plot_with_g0:
             ax.set_ylabel(r"$G(\tau)/G(0)$")
         else:
@@ -591,11 +595,10 @@ class Plots:
                 max_lag_index = len(lags) - 1
                 if verbose:
                     logging.warning('max_lag_index is out of range. Setting it to the last index')
-            if max_lag_index < 20:
-                space_before_start = 5
-            else:
-                space_before_start = 20
-            ax.set_xlim(lags[start_lag]-space_before_start, lags[max_lag_index])
+            left_lim = max(0.0, float(lags[start_lag]))
+            right_lim = float(lags[max_lag_index])
+            if right_lim > left_lim:
+                ax.set_xlim(left_lim, right_lim)
         if y_min_percentile is None:
             y_min_percentile = 0.1
         if y_max_percentile is None:
@@ -681,7 +684,7 @@ class Plots:
                 pass # Handle empty or all-NaN slice
 
         ax.axvline(x=max_lag, color='r', linestyle='--', linewidth=2)
-        text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} au'
+        text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} s'
         props = dict(boxstyle='round', facecolor='white', alpha=0.9)
         
         finite_cc = mean_corr_slice[np.isfinite(mean_corr_slice)]
@@ -717,7 +720,7 @@ class Plots:
             y_limits[1] - 0.05 * delta_y
         )
         ax.text(x_position, y_position, s=text, color='black', bbox=props, fontsize=10)
-        ax.set_xlabel(r"$\tau$(au)")
+        ax.set_xlabel(r"$\tau$ (s)")
         if normalize_plot_with_g0:
             ax.set_ylabel(r"$G(\tau)/G(0)$")
         else:
@@ -1447,6 +1450,143 @@ class MicroLiveGUI(QMainWindow):
             elif self.cellpose_masks_nuc is not None:
                 return (self.cellpose_masks_nuc > 0).astype(np.uint8)
         return self.segmentation_mask
+
+    def _semantic_color(self, role: str) -> str:
+        """Return a theme-aware high-contrast color hex for status/accent labels."""
+        dark = bool(getattr(self, "_aurora_dark", True))
+        palette = {
+            "cyan": "#00e5ff" if dark else "#006d7a",
+            "green": "#39ff88" if dark else "#157347",
+            "success": "#4ade80" if dark else "#157347",
+            "teal": "#00d4aa" if dark else "#00796b",
+            "warn": "#ffd166" if dark else "#9a6700",
+            "alert": "#ffb4a2" if dark else "#b42318",
+            "error": "#ff6b6b" if dark else "#c92a2a",
+            "info": "#88ccff" if dark else "#1d4ed8",
+            "muted": "#a9adb8" if dark else "#525766",
+            "accent_orange": "#ff884d" if dark else "#b45309",
+            "result_green": "#22d37a" if dark else "#146c43",
+        }
+        return palette.get(role, "#f3f4f7" if dark else "#22242b")
+
+    def _style_z_label(self, label, text=None):
+        """Apply theme-aware Max/Z-slice readout styling."""
+        if label is None:
+            return
+        if text is not None:
+            label.setText(text)
+        current = label.text().strip()
+        role = "cyan" if current == "Max" else "green"
+        size_css = " font-size: 9px;" if label in (
+            getattr(self, "z_label_display", None),
+            getattr(self, "z_label_tracking", None),
+            getattr(self, "z_label_dist_coloc", None),
+        ) else ""
+        label.setStyleSheet(f"color: {self._semantic_color(role)}; font-weight: bold;{size_css}")
+
+    def _refresh_semantic_label_colors(self):
+        """Re-apply high-contrast semantic colors across all dynamic labels on theme change."""
+        for attr in ("z_label_display", "segmentation_z_label", "z_label_tracking", "z_label_dist_coloc"):
+            self._style_z_label(getattr(self, attr, None))
+
+        if hasattr(self, "roi_status_label"):
+            txt = self.roi_status_label.text()
+            role = "success" if ("Selected" in txt and "Not Selected" not in txt) else "warn"
+            self.roi_status_label.setStyleSheet(f"color: {self._semantic_color(role)}; font-size: 11px; font-weight: bold;")
+        if hasattr(self, "registration_status_label"):
+            txt = self.registration_status_label.text()
+            if "✓" in txt or "Complete" in txt or "Registered" in txt:
+                self.registration_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-size: 10px; font-weight: bold;")
+            else:
+                self.registration_status_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-size: 10px;")
+
+        if hasattr(self, "watershed_threshold_label"):
+            self.watershed_threshold_label.setStyleSheet(f"color: {self._semantic_color('green')}; font-weight: bold; font-size: 14px;")
+        if hasattr(self, "max_proj_status_label"):
+            txt = self.max_proj_status_label.text()
+            role = "success" if "ON" in txt else "muted"
+            self.max_proj_status_label.setStyleSheet(f"color: {self._semantic_color(role)}; font-weight: 600;")
+        if hasattr(self, "manual_status_label"):
+            txt = self.manual_status_label.text()
+            if "saved" in txt.lower() or "✓" in txt or "complete" in txt.lower():
+                self.manual_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-size: 11px; font-weight: bold;")
+            elif "point" in txt.lower() and "place" not in txt.lower():
+                self.manual_status_label.setStyleSheet(f"color: {self._semantic_color('info')}; font-size: 11px; font-weight: bold;")
+            else:
+                self.manual_status_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-size: 11px; font-style: italic;")
+        for attr in ("label_cyto_mask_status", "label_nuc_mask_status"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                txt = lbl.text()
+                role = "muted" if txt.lower().startswith("no ") else "success"
+                lbl.setStyleSheet(f"color: {self._semantic_color(role)};")
+        if hasattr(self, "knife_info_label"):
+            self.knife_info_label.setStyleSheet(f"color: {self._semantic_color('warn')}; font-size: 11px; font-weight: bold;")
+        if hasattr(self, "edit_mask_info_label"):
+            txt = self.edit_mask_info_label.text()
+            role = "muted" if txt.lower().startswith("no ") else "success"
+            self.edit_mask_info_label.setStyleSheet(f"color: {self._semantic_color(role)}; font-size: 10px;")
+        if hasattr(self, "edit_instructions_label"):
+            self.edit_instructions_label.setStyleSheet(f"color: {self._semantic_color('info')}; font-size: 11px;")
+        if hasattr(self, "edit_tyx_info_label"):
+            self.edit_tyx_info_label.setStyleSheet(f"color: {self._semantic_color('info')}; font-size: 10px;")
+        if hasattr(self, "edit_status_label"):
+            txt = self.edit_status_label.text()
+            if "No masks" in txt:
+                self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('error')};")
+            elif txt.startswith("✓") or "Undid" in txt or "Reset" in txt or "Kept largest" in txt:
+                self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-weight: bold;")
+            elif "Knife:" in txt:
+                self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('accent_orange')};")
+            elif "Nothing" in txt:
+                self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('muted')};")
+            else:
+                self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('warn')};")
+
+        if hasattr(self, "image_source_combo"):
+            self.image_source_combo.setStyleSheet(f"color: {self._semantic_color('accent_orange')}; font-weight: 600;")
+        if hasattr(self, "threshold_value_label"):
+            self.threshold_value_label.setStyleSheet(f"color: {self._semantic_color('teal')}; font-size: 11px; font-weight: bold;")
+
+        if hasattr(self, "msd_fit_points_range_label"):
+            self.msd_fit_points_range_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-style: italic;")
+        if hasattr(self, "msd_mode_label"):
+            txt = self.msd_mode_label.text()
+            if "3D" in txt:
+                self.msd_mode_label.setStyleSheet(f"color: {self._semantic_color('green')}; font-weight: bold;")
+            elif "2D" in txt:
+                self.msd_mode_label.setStyleSheet(f"color: {self._semantic_color('cyan')}; font-weight: bold;")
+            else:
+                self.msd_mode_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-style: italic;")
+        if hasattr(self, "msd_calibration_label"):
+            txt = self.msd_calibration_label.text()
+            role = "muted" if txt.strip() == "Calibration: --" else "cyan"
+            self.msd_calibration_label.setStyleSheet(f"color: {self._semantic_color(role)};")
+        if hasattr(self, "msd_motion_classification_label"):
+            self.msd_motion_classification_label.setStyleSheet(f"color: {self._semantic_color('warn')}; font-weight: bold;")
+        if hasattr(self, "msd_anomalous_status_label"):
+            self.msd_anomalous_status_label.setStyleSheet(f"color: {self._semantic_color('alert')};")
+        if hasattr(self, "msd_anomalous_ci_caveat_label"):
+            self.msd_anomalous_ci_caveat_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-style: italic;")
+        if hasattr(self, "msd_fit_provenance_label"):
+            self.msd_fit_provenance_label.setStyleSheet(f"color: {self._semantic_color('muted')};")
+
+        for attr in ("min_pct_label", "fit_lag_label"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"font-size: 10px; color: {self._semantic_color('muted')};")
+        if hasattr(self, "colocalization_percentage_label"):
+            self.colocalization_percentage_label.setStyleSheet(
+                f"font-size: 14px; font-weight: bold; color: {self._semantic_color('result_green')};"
+            )
+        if hasattr(self, "dist_results_label"):
+            self.dist_results_label.setStyleSheet(
+                f"font-size: 13px; font-weight: bold; color: {self._semantic_color('result_green')};"
+            )
+        for attr in ("verify_visual_hint_label", "verify_distance_hint_label"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"font-style: italic; color: {self._semantic_color('muted')};")
 
     def _format_time_interval(self, value, reference_interval=None):
         """Format time interval for display, handling small values appropriately.
@@ -3201,8 +3341,7 @@ class MicroLiveGUI(QMainWindow):
         self.z_slider_display.setValue(Z if Z > 1 else 0)
         # Reset Z-label to default
         if hasattr(self, 'z_label_display'):
-            self.z_label_display.setText("Max")
-            self.z_label_display.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_display, "Max")
         # Configure Tracking tab Z-slider (same range, defaults to max projection)
         if hasattr(self, 'z_slider_tracking'):
             self.z_slider_tracking.setMinimum(0)
@@ -3213,8 +3352,7 @@ class MicroLiveGUI(QMainWindow):
             self.z_slider_tracking.setValue(Z if Z > 1 else 0)
         # Reset Tracking Z-label to default
         if hasattr(self, 'z_label_tracking'):
-            self.z_label_tracking.setText("Max")
-            self.z_label_tracking.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_tracking, "Max")
         self.y_pixels_label.setText(str(Y))
         self.x_pixels_label.setText(str(X))
         self.channels_label.setText(str(C))
@@ -3303,8 +3441,7 @@ class MicroLiveGUI(QMainWindow):
         self.z_slider_display.setValue(Z if Z > 1 else 0)
         # Reset Z-label to default
         if hasattr(self, 'z_label_display'):
-            self.z_label_display.setText("Max")
-            self.z_label_display.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_display, "Max")
         # Configure Tracking tab Z-slider (same range, defaults to max projection)
         if hasattr(self, 'z_slider_tracking'):
             self.z_slider_tracking.setMinimum(0)
@@ -3315,8 +3452,7 @@ class MicroLiveGUI(QMainWindow):
             self.z_slider_tracking.setValue(Z if Z > 1 else 0)
         # Reset Tracking Z-label to default
         if hasattr(self, 'z_label_tracking'):
-            self.z_label_tracking.setText("Max")
-            self.z_label_tracking.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_tracking, "Max")
         self.y_pixels_label.setText(str(Y))
         self.x_pixels_label.setText(str(X))
         self.channels_label.setText(str(self.number_color_channels))
@@ -3359,15 +3495,27 @@ class MicroLiveGUI(QMainWindow):
         self.populate_colocalization_channels()
         
         # Reset or restore threshold for the new channel
-        if hasattr(self, 'tracking_thresholds') and channel in self.tracking_thresholds:
+        if (
+            hasattr(self, 'tracking_thresholds')
+            and channel in self.tracking_thresholds
+            and self.tracking_thresholds[channel] is not None
+        ):
             # Restore previously-used threshold for this channel
-            self.user_selected_threshold = self.tracking_thresholds[channel]
+            restored_val = float(self.tracking_thresholds[channel])
+            self.user_selected_threshold = restored_val
             if hasattr(self, 'threshold_slider'):
+                scale = float(getattr(self, '_threshold_slider_scale', 1.0) or 1.0)
+                slider_pos = int(np.clip(
+                    round(restored_val / scale),
+                    self.threshold_slider.minimum(),
+                    self.threshold_slider.maximum(),
+                ))
                 self.threshold_slider.blockSignals(True)
-                self.threshold_slider.setValue(int(self.user_selected_threshold))
+                self.threshold_slider.setValue(slider_pos)
                 self.threshold_slider.blockSignals(False)
             if hasattr(self, 'threshold_value_label'):
-                self.threshold_value_label.setText(f"Value: {int(self.user_selected_threshold)}")
+                formatted = f"{int(round(restored_val))}" if restored_val >= 10 else f"{restored_val:.4g}"
+                self.threshold_value_label.setText(f"Value: {formatted}")
         else:
             # Reset threshold for new channel (auto-detect based on histogram)
             self._reset_threshold_for_new_channel()
@@ -3605,8 +3753,7 @@ class MicroLiveGUI(QMainWindow):
                 self.z_label_display.setText("Max")
                 self.z_label_display.setStyleSheet("color: cyan; font-weight: bold;")
             else:
-                self.z_label_display.setText(f"Z={value}")
-                self.z_label_display.setStyleSheet("color: lime; font-weight: bold;")
+                self._style_z_label(self.z_label_display, f"Z={value}")
         # No need to sync other sliders; just refresh the display
         self.current_frame = 0  # Reset to first frame for new Z selection
         self.plot_image()
@@ -4249,6 +4396,8 @@ class MicroLiveGUI(QMainWindow):
                 if any(widget is preserved for preserved in preserved_widgets):
                     widget.setParent(None)
                 else:
+                    widget.hide()
+                    widget.setParent(None)
                     widget.deleteLater()
                 continue
             child_layout = item.layout()
@@ -4287,7 +4436,7 @@ class MicroLiveGUI(QMainWindow):
         self._clear_import_sidebar_layout(sidebar_layout, preserved_widgets)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
-        sidebar.setMinimumWidth(420)
+        sidebar.setMinimumWidth(390)
         sidebar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
         self.import_sidebar_scroll = QScrollArea(sidebar)
@@ -4505,8 +4654,10 @@ class MicroLiveGUI(QMainWindow):
         instructions_layout.setContentsMargins(10, 8, 10, 8)
         instructions_layout.setSpacing(4)
         
-        workflow_label = QLabel("📋 <b>Workflow:</b>  ① Draw ROI on the left image (click & drag)  →  ② Click 'Perform Registration'")
+        workflow_label = QLabel("<b>Workflow:</b>  ① Draw ROI on the left image (click & drag)  →  ② Click 'Perform Registration'")
+        workflow_label.setObjectName("regWorkflowLabel")
         workflow_label.setStyleSheet("color: #cccccc; font-size: 11px;")
+        self.reg_workflow_label = workflow_label
         instructions_layout.addWidget(workflow_label)
         
         # ROI Status indicator
@@ -4544,7 +4695,7 @@ class MicroLiveGUI(QMainWindow):
         left_layout.setContentsMargins(4, 4, 4, 4)
         left_layout.setSpacing(2)
         
-        left_title = QLabel("🖼️ Original Image")
+        left_title = QLabel("Original Image")
         left_title.setStyleSheet("color: white; font-weight: bold; font-size: 11px; border: none; background: transparent;")
         left_layout.addWidget(left_title)
         
@@ -4571,7 +4722,7 @@ class MicroLiveGUI(QMainWindow):
         right_layout.setContentsMargins(4, 4, 4, 4)
         right_layout.setSpacing(2)
         
-        right_title = QLabel("✅ Registered Image")
+        right_title = QLabel("Registered Image")
         right_title.setStyleSheet("color: white; font-weight: bold; font-size: 11px; border: none; background: transparent;")
         right_layout.addWidget(right_title)
         
@@ -6794,13 +6945,11 @@ class MicroLiveGUI(QMainWindow):
         if value == max_val:
             # Top of slider = max Z-projection
             self.segmentation_current_z = -1
-            self.segmentation_z_label.setText("Max")
-            self.segmentation_z_label.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.segmentation_z_label, "Max")
         else:
             # Specific Z-slice (slider value directly maps to Z index)
             self.segmentation_current_z = value
-            self.segmentation_z_label.setText(f"Z={value}")
-            self.segmentation_z_label.setStyleSheet("color: lime; font-weight: bold;")
+            self._style_z_label(self.segmentation_z_label, f"Z={value}")
         
         # Update display (but don't change the stored mask)
         self.plot_segmentation()
@@ -6837,8 +6986,7 @@ class MicroLiveGUI(QMainWindow):
         self.segmentation_z_used_for_mask = -1
         
         if hasattr(self, 'segmentation_z_label'):
-            self.segmentation_z_label.setText("Max")
-            self.segmentation_z_label.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.segmentation_z_label, "Max")
 
     def plot_segmentation(self):
         """Render segmentation masks with boundaries and cell labels."""
@@ -7037,6 +7185,8 @@ class MicroLiveGUI(QMainWindow):
         self.figure_segmentation, self.ax_segmentation = plt.subplots()
         self.figure_segmentation.patch.set_facecolor('black')
         self.canvas_segmentation = FigureCanvas(self.figure_segmentation)
+        self.canvas_segmentation.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.canvas_segmentation.setMinimumSize(0, 0)
         canvas_z_layout.addWidget(self.canvas_segmentation, stretch=1)
         
         # Z-slider (vertical, on the right of canvas)
@@ -7152,6 +7302,7 @@ class MicroLiveGUI(QMainWindow):
             "2. Click near first point or double-click to close<br>"
             "   (Mask saves automatically)"
         )
+        self.manual_instructions_label.setObjectName("manualInstructionsLabel")
         self.manual_instructions_label.setTextFormat(Qt.RichText)
         self.manual_instructions_label.setWordWrap(True)
         self.manual_instructions_label.setStyleSheet("color: #cccccc; font-size: 11px;")
@@ -7238,6 +7389,8 @@ class MicroLiveGUI(QMainWindow):
         
         # === MAIN THRESHOLD SLIDER (Prominent, Green, Large) ===
         threshold_group = QGroupBox("Detection Threshold")
+        threshold_group.setObjectName("watershedThresholdGroup")
+        self.watershed_threshold_group = threshold_group
         threshold_group.setStyleSheet("""
             QGroupBox { 
                 font-weight: bold; 
@@ -7271,6 +7424,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Large slider with green styling (like tracking tab)
         self.watershed_threshold_slider = QSlider(Qt.Horizontal)
+        self.watershed_threshold_slider.setObjectName("watershedThresholdSlider")
         self.watershed_threshold_slider.setMinimum(10)
         self.watershed_threshold_slider.setMaximum(200)
         self.watershed_threshold_slider.setValue(100)
@@ -7680,8 +7834,10 @@ class MicroLiveGUI(QMainWindow):
         knife_options_layout.setContentsMargins(0, 5, 0, 0)
         
         knife_info = QLabel("Click to add points.\nDouble-click to cut.")
+        knife_info.setObjectName("knifeInfoLabel")
         knife_info.setStyleSheet("color: #ffcc66; font-size: 11px; font-weight: bold;")
         knife_info.setWordWrap(True)
+        self.knife_info_label = knife_info
         knife_options_layout.addWidget(knife_info)
         
         self.knife_options_widget.setVisible(True)  # Knife is the default tool
@@ -8179,11 +8335,6 @@ class MicroLiveGUI(QMainWindow):
         self.edit_original_mask = self.edit_working_mask.copy()
         self.edit_original_2d = self.edit_working_mask.copy()
         
-        # Update status
-        self.edit_status_label.setText(f"✓ Saved! Re-run Photobleaching/Tracking if needed.")
-        self.edit_status_label.setStyleSheet("color: #88ff88; font-weight: bold;")
-        self.statusBar().showMessage(f"✓ Edited mask saved ({source_key})")
-        
         # Provide prominent visual feedback on the button itself
         original_text = self.btn_apply_edits.text()
         original_style = self.btn_apply_edits.styleSheet()
@@ -8201,6 +8352,11 @@ class MicroLiveGUI(QMainWindow):
                 self.edit_mask_selector.setCurrentIndex(i)
                 self.edit_mask_selector.blockSignals(False)
                 break
+        
+        # Update status AFTER _refresh_edit_mask_selector() so it isn't overwritten
+        self.edit_status_label.setText("✓ Saved! Re-run Photobleaching/Tracking if needed.")
+        self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-weight: bold;")
+        self.statusBar().showMessage(f"✓ Edited mask saved ({source_key})")
         
         self._update_edit_buttons_state()
         self.plot_edit_mode()
@@ -9002,22 +9158,27 @@ class MicroLiveGUI(QMainWindow):
                                     "Please perform segmentation first, or use 'entire_image' mode.")
                 return
         
-        # If Cellpose masks exist but no segmentation mask, use entire_image mode
-        # (Cellpose masks are labeled, not suitable for photobleaching mask input)
-        if has_cellpose_mask and not has_segmentation_mask:
-            mode = 'entire_image'
-            # Inform user via status bar (non-blocking)
-            self.statusBar().showMessage("Cellpose detected: using entire image for photobleaching calculation.", 5000)
-        
-        self.photobleaching_mode = mode
-        radius = self.radius_slider.value()
-        
-        if self.segmentation_mask is None:
-            mask_GUI = None 
-        else:
+        mask_GUI = None
+        if self.segmentation_mask is not None:
             mask_GUI = self.segmentation_mask.copy().astype(int)
             mask_GUI = np.where(mask_GUI > 0, 1, 0)
             mask_GUI.setflags(write=1)
+        elif has_cellpose_mask and mode in ('inside_cell', 'outside_cell'):
+            src_mask = (
+                self.cellpose_masks_cyto
+                if self.cellpose_masks_cyto is not None
+                else self.cellpose_masks_nuc
+            )
+            if src_mask is not None:
+                mask_2d = np.max(src_mask, axis=0) if src_mask.ndim == 3 else src_mask
+                mask_GUI = (mask_2d > 0).astype(int)
+                mask_GUI.setflags(write=1)
+        elif has_cellpose_mask and mode != 'entire_image':
+            mode = 'entire_image'
+            self.statusBar().showMessage("Cellpose detected: using entire image for photobleaching calculation.", 5000)
+
+        self.photobleaching_mode = mode
+        radius = self.radius_slider.value()
 
         # Step 1: Calculate photobleaching parameters from RAW image (avoids registration artifacts)
         raw_photobleaching_obj = mi.Photobleaching(
@@ -9248,6 +9409,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Radius slider (replaces spinbox)
         radius_label = QLabel("Radius:")
+        self.photobleaching_radius_label = radius_label
         controls_layout.addWidget(radius_label)
         
         self.radius_slider = QSlider(Qt.Horizontal)
@@ -9269,6 +9431,8 @@ class MicroLiveGUI(QMainWindow):
         self.radius_slider.valueChanged.connect(
             lambda v: self.radius_value_label.setText(str(v))
         )
+        self.mode_combo.currentTextChanged.connect(self._update_photobleaching_mode_controls)
+        self._update_photobleaching_mode_controls(self.mode_combo.currentText())
         
         controls_layout.addStretch()
         
@@ -9312,6 +9476,8 @@ class MicroLiveGUI(QMainWindow):
             transform=ax_pb.transAxes
         )
         self.canvas_photobleaching = FigureCanvas(self.figure_photobleaching)
+        self.canvas_photobleaching.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.canvas_photobleaching.setMinimumSize(0, 0)
         photobleaching_layout.addWidget(self.canvas_photobleaching)
         
         # Horizontal layout for toolbar + export
@@ -9323,9 +9489,18 @@ class MicroLiveGUI(QMainWindow):
         toolbar_and_export_layout.addStretch()
         # Export button
         self.export_photobleaching_button = QPushButton("Export Photobleaching Image", self)
-        self.export_photobleaching_button.clicked.connect(self._export_photobleaching_image)
+        self.export_photobleaching_button.clicked.connect(self.export_photobleaching_image)
         toolbar_and_export_layout.addWidget(self.export_photobleaching_button)
         photobleaching_layout.addLayout(toolbar_and_export_layout)
+
+    def _update_photobleaching_mode_controls(self, mode_text=None):
+        """Enable Radius slider controls only when using circular-region mode."""
+        mode = (mode_text if mode_text is not None else self.mode_combo.currentText()).strip().lower()
+        enabled = mode == "use_circular_region"
+        for attr in ("photobleaching_radius_label", "radius_slider", "radius_value_label"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setEnabled(enabled)
 
     def reset_photobleaching_tab(self):
         self.figure_photobleaching.clear()
@@ -9370,8 +9545,7 @@ class MicroLiveGUI(QMainWindow):
                 self.z_label_tracking.setText("Max")
                 self.z_label_tracking.setStyleSheet("color: cyan; font-weight: bold;")
             else:
-                self.z_label_tracking.setText(f"Z={value}")
-                self.z_label_tracking.setStyleSheet("color: lime; font-weight: bold;")
+                self._style_z_label(self.z_label_tracking, f"Z={value}")
         self.plot_tracking()
 
     def next_frame_tracking(self):
@@ -9790,9 +9964,10 @@ class MicroLiveGUI(QMainWindow):
         self.threshold_slider.setValue(slider_min)
         self.threshold_slider.blockSignals(False)
         
-        # Update label to indicate auto/unset
+        # Update label to indicate fixed-unset or auto mode
         if hasattr(self, 'threshold_value_label'):
-            self.threshold_value_label.setText("Value: Auto")
+            text = "Value: --" if getattr(self, 'use_fixed_threshold', False) else "Value: Auto"
+            self.threshold_value_label.setText(text)
         
         # Redraw histogram without threshold line
         self.update_threshold_histogram()
@@ -10085,6 +10260,9 @@ class MicroLiveGUI(QMainWindow):
 
     def update_use_fixed_threshold(self, checked):
         self.use_fixed_threshold = bool(checked)
+        if getattr(self, 'user_selected_threshold', None) is None and hasattr(self, 'threshold_value_label'):
+            text = "Value: --" if self.use_fixed_threshold else "Value: Auto"
+            self.threshold_value_label.setText(text)
         if self.image_stack is None:
             return
         self.update_threshold_histogram()
@@ -11102,7 +11280,7 @@ class MicroLiveGUI(QMainWindow):
             self.on_tracking_finished_with_progress(results, progress)
         except Exception as e:
             QMessageBox.critical(self, "Tracking Error", f"An error occurred while starting tracking:\n{str(e)}")
-            self.tracking_button.setText(" Tracking")
+            self.tracking_button.setText("Tracking")
             self.tracking_button.setEnabled(True)
             progress.close()
         if hasattr(self, 'random_mode_enabled') and self.random_mode_enabled:
@@ -11277,7 +11455,7 @@ class MicroLiveGUI(QMainWindow):
             self.detected_spots_frame = None
             self.plot_tracking()
         finally:
-            self.tracking_button.setText(" Tracking")
+            self.tracking_button.setText("Tracking")
             self.tracking_button.setEnabled(True)
 
     def _rebuild_combined_tracking_dataframe(self):
@@ -11943,6 +12121,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Threshold Slider with styled handle
         self.threshold_slider = QSlider(Qt.Horizontal)
+        self.threshold_slider.setObjectName("trackingThresholdSlider")
         self.threshold_slider.setMinimum(0)
         self.threshold_slider.setMaximum(10000)
         self.threshold_slider.setValue(0)
@@ -12585,7 +12764,7 @@ class MicroLiveGUI(QMainWindow):
             self.figure_msd.clear()
             self.ax_msd = self.figure_msd.add_subplot(111)
             self.ax_msd.text(
-                0.5, 0.5, 'No MSD data available.\nRun tracking first, then click "Calculate MSD".',
+                0.5, 0.5, 'No MSD data available.\nRun tracking first, then click "Calculate MSD Fits".',
                 horizontalalignment='center',
                 verticalalignment='center',
                 fontsize=12, color='gray'
@@ -12635,10 +12814,10 @@ class MicroLiveGUI(QMainWindow):
         # Reset mode label to default
         if hasattr(self, 'msd_mode_label'):
             self.msd_mode_label.setText("Mode: Auto-detect")
-            self.msd_mode_label.setStyleSheet("color: gray; font-style: italic;")
+            self.msd_mode_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-style: italic;")
         if hasattr(self, 'msd_calibration_label'):
             self.msd_calibration_label.setText("Calibration: --")
-            self.msd_calibration_label.setStyleSheet("color: gray;")
+            self.msd_calibration_label.setStyleSheet(f"color: {self._semantic_color('muted')};")
         
         # Reset the fit-point slider when the image or tracking dataset is
         # replaced. Crop invalidation passes False so the current selection is
@@ -12756,7 +12935,9 @@ class MicroLiveGUI(QMainWindow):
             # Update the mode label to reflect auto-detected value
             mode_text = "3D (D = slope/6)" if is_3d else "2D (D = slope/4)"
             self.msd_mode_label.setText(f"Mode: {mode_text}")
-            self.msd_mode_label.setStyleSheet("color: lime; font-weight: bold;" if is_3d else "color: cyan; font-weight: bold;")
+            self.msd_mode_label.setStyleSheet(
+                f"color: {self._semantic_color('green' if is_3d else 'cyan')}; font-weight: bold;"
+            )
             
             max_fit_points = self.msd_fit_points_slider.value()
             
@@ -13020,7 +13201,7 @@ class MicroLiveGUI(QMainWindow):
                 f"fit = {fit_times[0]:.4g}–{fit_times[-1]:.4g} s"
             )
             self.msd_calibration_label.setText("; ".join(calibration_parts))
-            self.msd_calibration_label.setStyleSheet("color: cyan;")
+            self.msd_calibration_label.setStyleSheet(f"color: {self._semantic_color('cyan')};")
             self.msd_fit_provenance_label.setText(
                 f"Channel {selected_tracking_ch}; "
                 f"{len(fit_times)}/{max_fit_points} lag points used/requested; "
@@ -13525,11 +13706,11 @@ class MicroLiveGUI(QMainWindow):
             if anomalous_fit is not None and anomalous_fit.warnings:
                 self.ax_msd.text(
                     0.98, 0.98,
-                    "Anomalous: " + '; '.join(anomalous_fit.warnings[:2]),
+                    "Anomalous:\n" + '\n'.join(anomalous_fit.warnings[:2]),
                     transform=self.ax_msd.transAxes,
-                    fontsize=8, color='#ffb4a2',
+                    fontsize=7.5, color='#ffb4a2',
                     verticalalignment='top', horizontalalignment='right',
-                    bbox=dict(boxstyle='round', facecolor='black', alpha=0.8, edgecolor='#ffb4a2'),
+                    bbox=dict(boxstyle='round', facecolor='black', alpha=0.85, edgecolor='#ffb4a2'),
                 )
         
         # Labels
@@ -13544,6 +13725,10 @@ class MicroLiveGUI(QMainWindow):
         if self.msd_loglog_checkbox.isChecked():
             self.ax_msd.set_xscale('log')
             self.ax_msd.set_yscale('log')
+        else:
+            _, ymax = self.ax_msd.get_ylim()
+            if np.isfinite(ymax) and ymax > 0:
+                self.ax_msd.set_ylim(bottom=0, top=ymax * 1.18)
         
         self.figure_msd.tight_layout()
         self.canvas_msd.draw_idle()
@@ -13745,6 +13930,11 @@ class MicroLiveGUI(QMainWindow):
             ax.text(0.02, 0.98, stats_text.strip(), transform=ax.transAxes, 
                    verticalalignment='top', horizontalalignment='left', 
                    color='white', bbox=props, fontsize=8, family='monospace')
+        
+        # Reserve top headroom so stats box and legend do not cover histogram bars
+        _, ymax = ax.get_ylim()
+        if np.isfinite(ymax) and ymax > 0:
+            ax.set_ylim(0, ymax * 1.22)
         
         self.figure_distribution.tight_layout()
         self.canvas_distribution.draw()
@@ -13949,9 +14139,16 @@ class MicroLiveGUI(QMainWindow):
         """
         time_course_layout = QVBoxLayout(self.time_course_tab)
 
-        # Top row of controls
-        controls_layout = QHBoxLayout()
-        time_course_layout.addLayout(controls_layout)
+        # Top controls split into two compact rows so minimum width stays <= 1260px
+        controls_rows = QVBoxLayout()
+        controls_rows.setSpacing(4)
+        controls_row1 = QHBoxLayout()
+        controls_row1.setSpacing(6)
+        controls_row2 = QHBoxLayout()
+        controls_row2.setSpacing(8)
+        controls_rows.addLayout(controls_row1)
+        controls_rows.addLayout(controls_row2)
+        time_course_layout.addLayout(controls_rows)
 
         # Tracking channel filter (first/prominent - single channel only)
         tracking_ch_label = QLabel("Tracking Ch:")
@@ -13959,14 +14156,14 @@ class MicroLiveGUI(QMainWindow):
         self.time_course_tracking_channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
         # Will be populated on tab switch with tracked channels (no "All" option for multi-cell)
-        controls_layout.addWidget(tracking_ch_label)
-        controls_layout.addWidget(self.time_course_tracking_channel_combo)
+        controls_row1.addWidget(tracking_ch_label)
+        controls_row1.addWidget(self.time_course_tracking_channel_combo)
 
         # Channel selection (data channel)
         channel_label = QLabel("Data Channel:")
         self.time_course_channel_combo = QComboBox()
-        controls_layout.addWidget(channel_label)
-        controls_layout.addWidget(self.time_course_channel_combo)
+        controls_row1.addWidget(channel_label)
+        controls_row1.addWidget(self.time_course_channel_combo)
 
         # Data type selection
         data_type_label = QLabel("Data:")
@@ -13975,51 +14172,33 @@ class MicroLiveGUI(QMainWindow):
             "particles", "spot_int", "spot_size", "psf_amplitude",
             "psf_sigma", "total_spot_int", "snr"
         ])
-        controls_layout.addWidget(data_type_label)
-        controls_layout.addWidget(self.data_type_combo)
+        controls_row1.addWidget(data_type_label)
+        controls_row1.addWidget(self.data_type_combo)
 
         # Percentile controls
-        min_percentile_label = QLabel("Min_Perc:")
+        min_percentile_label = QLabel("Min %:")
         self.min_percentile_spinbox = QDoubleSpinBox()
         self.min_percentile_spinbox.setRange(0.0, 50.0)
         self.min_percentile_spinbox.setValue(5.0)
         self.min_percentile_spinbox.setSuffix("%")
-        controls_layout.addWidget(min_percentile_label)
-        controls_layout.addWidget(self.min_percentile_spinbox)
+        self.min_percentile_spinbox.setToolTip("Lower percentile limit for y-axis scaling")
+        controls_row1.addWidget(min_percentile_label)
+        controls_row1.addWidget(self.min_percentile_spinbox)
 
-        max_percentile_label = QLabel("Max_Perc:")
+        max_percentile_label = QLabel("Max %:")
         self.max_percentile_spinbox = QDoubleSpinBox()
         self.max_percentile_spinbox.setRange(50.0, 100.0)
         self.max_percentile_spinbox.setValue(95.0)
         self.max_percentile_spinbox.setSuffix("%")
-        controls_layout.addWidget(max_percentile_label)
-        controls_layout.addWidget(self.max_percentile_spinbox)
+        self.max_percentile_spinbox.setToolTip("Upper percentile limit for y-axis scaling")
+        controls_row1.addWidget(max_percentile_label)
+        controls_row1.addWidget(self.max_percentile_spinbox)
 
-        # Show Individual Traces checkbox
-        self.show_traces_checkbox = QCheckBox("Individual")
-        self.show_traces_checkbox.setChecked(False)
-        controls_layout.addWidget(self.show_traces_checkbox)
-
-        # Normalize Data checkbox
-        self.normalize_time_course_checkbox = QCheckBox("Normalize")
-        self.normalize_time_course_checkbox.setChecked(False)
-        controls_layout.addWidget(self.normalize_time_course_checkbox)
-
-        # Show Time in Minutes checkbox
-        self.show_time_in_minutes_checkbox = QCheckBox("Minutes")
-        self.show_time_in_minutes_checkbox.setChecked(False)
-        controls_layout.addWidget(self.show_time_in_minutes_checkbox)
-
-        # Moving Average SpinBox
-        ma_label = QLabel("moving_ave:")
-        self.moving_average_spinbox = QSpinBox()
-        self.moving_average_spinbox.setRange(1, 50)
-        self.moving_average_spinbox.setValue(1)
-        controls_layout.addWidget(ma_label)
-        controls_layout.addWidget(self.moving_average_spinbox)
+        controls_row1.addStretch(1)
 
         # Plot button
         self.plot_time_course_button = QPushButton("Plot", self)
+        self.plot_time_course_button.setMinimumWidth(84)
         self.plot_time_course_button.setStyleSheet("""
             QPushButton {
                 background-color: #28a745;
@@ -14037,7 +14216,33 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         self.plot_time_course_button.clicked.connect(self.plot_intensity_time_course)
-        controls_layout.addWidget(self.plot_time_course_button)
+        controls_row1.addWidget(self.plot_time_course_button)
+
+        # Row 2: display options and moving average
+        ma_label = QLabel("Moving Avg:")
+        self.moving_average_spinbox = QSpinBox()
+        self.moving_average_spinbox.setRange(1, 50)
+        self.moving_average_spinbox.setValue(1)
+        self.moving_average_spinbox.setToolTip("Window size (frames) for moving average smoothing")
+        controls_row2.addWidget(ma_label)
+        controls_row2.addWidget(self.moving_average_spinbox)
+
+        # Show Individual Traces checkbox
+        self.show_traces_checkbox = QCheckBox("Individual")
+        self.show_traces_checkbox.setChecked(False)
+        controls_row2.addWidget(self.show_traces_checkbox)
+
+        # Normalize Data checkbox
+        self.normalize_time_course_checkbox = QCheckBox("Normalize")
+        self.normalize_time_course_checkbox.setChecked(False)
+        controls_row2.addWidget(self.normalize_time_course_checkbox)
+
+        # Show Time in Minutes checkbox
+        self.show_time_in_minutes_checkbox = QCheckBox("Minutes")
+        self.show_time_in_minutes_checkbox.setChecked(False)
+        controls_row2.addWidget(self.show_time_in_minutes_checkbox)
+
+        controls_row2.addStretch(1)
 
         # Connect data_type changes to enable/disable the checkbox
         self.data_type_combo.currentTextChanged.connect(self.on_data_type_changed)
@@ -14175,8 +14380,14 @@ class MicroLiveGUI(QMainWindow):
                 if cell_df.empty:
                     continue
                 
-                # Get color for this cell
-                cell_color = cell_colors[cell_idx % len(cell_colors)] if n_cells > 1 else (color_override or 'cyan')
+                # Get distinct color & linestyle for each (cell, channel) pair
+                if channel_text == "All" and n_cells > 1:
+                    n_ch = max(1, int(getattr(self, 'number_color_channels', 1) or 1))
+                    cell_color = cell_colors[(cell_idx * n_ch + int(ch_idx)) % len(cell_colors)]
+                    line_style = ['-', '--', ':', '-.'][cell_idx % 4]
+                else:
+                    cell_color = cell_colors[cell_idx % len(cell_colors)] if n_cells > 1 else (color_override or 'cyan')
+                    line_style = '-'
                 
                 intensity_array = mi.Utilities().df_trajectories_to_array(
                     dataframe=cell_df,
@@ -14232,12 +14443,12 @@ class MicroLiveGUI(QMainWindow):
                 else:
                     label_text = f"Ch {ch_idx}" if channel_text == "All" else "Mean"
                 
-                self.ax_time_course.plot(time_points, mean_time_intensity, 'o-',
+                self.ax_time_course.plot(time_points, mean_time_intensity, marker='o', linestyle=line_style,
                                         color=cell_color, linewidth=2, label=label_text, 
                                         alpha=mean_alpha, zorder=3, markersize=3)
                 
                 # Fill between for std dev
-                fill_alpha = 0.1 if n_cells > 3 else 0.15
+                fill_alpha = 0.06 if (channel_text == "All" and n_cells > 1) else (0.1 if n_cells > 3 else 0.15)
                 self.ax_time_course.fill_between(time_points,
                                                 mean_time_intensity - std_time_intensity,
                                                 mean_time_intensity + std_time_intensity,
@@ -14484,7 +14695,7 @@ class MicroLiveGUI(QMainWindow):
         self.ax_correlation = self.figure_correlation.add_subplot(111)
         self.ax_correlation.set_facecolor('black')
         self.ax_correlation.axis('off')
-        self.ax_correlation.text(0.5, 0.5, 'Press "Compute Correlations" to perform calculations.',
+        self.ax_correlation.text(0.5, 0.5, 'Press "Run" to compute correlations.',
                                  horizontalalignment='center', verticalalignment='center',
                                  fontsize=12, color='white', transform=self.ax_correlation.transAxes)
         self.canvas_correlation.draw()
@@ -14693,9 +14904,57 @@ class MicroLiveGUI(QMainWindow):
 
         else:  # crosscorrelation
             ch1, ch2 = selected_channels
-            d1 = intensity_arrays.get(ch1)
-            d2 = intensity_arrays.get(ch2)
-            if d1 is None or d2 is None:
+            col1 = f"{field_base}_ch_{ch1}"
+            col2 = f"{field_base}_ch_{ch2}"
+            if col1 not in df_for_correlation.columns or col2 not in df_for_correlation.columns:
+                QMessageBox.warning(self, "No Data", f"Selected channels ({ch1}, {ch2}) are missing from tracking data.")
+                return
+            arr_a_raw, arr_b_raw, _ = mi.Utilities().df_fields_to_arrays_aligned(
+                dataframe=df_for_correlation,
+                selected_field_a=col1,
+                selected_field_b=col2,
+                total_frames=self.total_frames,
+                require_both_non_nan=True,
+            )
+            if arr_a_raw.shape[0] == 0:
+                QMessageBox.warning(self, "No Data", "No paired trajectories remain for cross-correlation.")
+                return
+            try:
+                d1, d2 = mi.Utilities().shift_trajectories(
+                    arr_a_raw,
+                    arr_b_raw,
+                    min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory,
+                )
+            except ValueError as e:
+                QMessageBox.warning(self, "Correlation Error", str(e))
+                return
+            if threshold > 0 and d1.shape[0] > 0:
+                snr_ch = tracking_ch if (tracking_ch is not None and f"snr_ch_{tracking_ch}" in df_for_correlation.columns) else (
+                    ch1 if f"snr_ch_{ch1}" in df_for_correlation.columns else (
+                        ch2 if f"snr_ch_{ch2}" in df_for_correlation.columns else None
+                    )
+                )
+                if snr_ch is not None:
+                    _, arr_snr_raw, _ = mi.Utilities().df_fields_to_arrays_aligned(
+                        dataframe=df_for_correlation,
+                        selected_field_a=col1,
+                        selected_field_b=f"snr_ch_{snr_ch}",
+                        total_frames=self.total_frames,
+                        require_both_non_nan=True,
+                    )
+                    if arr_snr_raw.shape[0] == arr_a_raw.shape[0]:
+                        _, _, snr_aligned = mi.Utilities().shift_trajectories(
+                            arr_a_raw,
+                            arr_b_raw,
+                            arr_snr_raw,
+                            min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory,
+                        )
+                        mean_snr = np.nanmean(snr_aligned, axis=1)
+                        valid_idx = np.where(mean_snr >= threshold)[0]
+                        d1 = d1[valid_idx]
+                        d2 = d2[valid_idx]
+            if d1.shape[0] == 0 or d2.shape[0] == 0:
+                QMessageBox.warning(self, "No Data", "No paired trajectories pass the current SNR and length filters.")
                 return
             try:
                 corr = mi.Correlation(
@@ -15223,9 +15482,11 @@ class MicroLiveGUI(QMainWindow):
             time_interval = 1.0
         
         # Update X-axis slider range
+        max_lag_avail = max(1, total_frames - 1)
+        min_lag_slider = min(10, max_lag_avail)
         if hasattr(self, 'x_max_lag_slider'):
-            self.x_max_lag_slider.setRange(10, max(total_frames - 1, 10))
-            current_val = min(self.x_max_lag_slider.value(), total_frames - 1)
+            self.x_max_lag_slider.setRange(min_lag_slider, max_lag_avail)
+            current_val = max(min_lag_slider, min(self.x_max_lag_slider.value(), max_lag_avail))
             self.x_max_lag_slider.setValue(current_val)
             max_time = current_val * time_interval
             self.x_lag_label.setText(f"{current_val} frames ({max_time:.1f} s)")
@@ -15238,14 +15499,14 @@ class MicroLiveGUI(QMainWindow):
         
         # Update max lag spinboxes
         if hasattr(self, 'max_lag_input'):
-            self.max_lag_input.setMaximum(total_frames - 1)
+            self.max_lag_input.setMaximum(max_lag_avail)
         if hasattr(self, 'index_max_lag_for_fit_input'):
-            self.index_max_lag_for_fit_input.setMaximum(total_frames - 1)
+            self.index_max_lag_for_fit_input.setMaximum(max_lag_avail)
         
         # Update fit lag slider range
         if hasattr(self, 'fit_lag_slider'):
-            self.fit_lag_slider.setRange(10, max(total_frames - 1, 10))
-            current_val = min(self.fit_lag_slider.value(), total_frames - 1)
+            self.fit_lag_slider.setRange(min_lag_slider, max_lag_avail)
+            current_val = max(min_lag_slider, min(self.fit_lag_slider.value(), max_lag_avail))
             self.fit_lag_slider.setValue(current_val)
             fit_time = current_val * time_interval
             self.fit_lag_label.setText(f"{current_val} frames ({fit_time:.1f} s)")
@@ -15398,7 +15659,7 @@ class MicroLiveGUI(QMainWindow):
             ax.axis('off')
             ax.text(
                 0.5, 0.5,
-                'Press "Compute Correlations" to perform calculations.',
+                'Press "Run" to compute correlations.',
                 horizontalalignment='center',
                 verticalalignment='center',
                 fontsize=12,
@@ -15451,6 +15712,11 @@ class MicroLiveGUI(QMainWindow):
             for idx, r in enumerate(results):
                 # Use actual channel number for color, not loop index
                 color = list_colors_default[r['channel'] % len(list_colors_default)]
+                curve_prefix = (
+                    f"Cell {r['cell_id']} Ch {r['channel']}"
+                    if r.get('cell_id') is not None
+                    else f"Ch {r['channel']}"
+                )
                 self.plots.plot_autocorrelation(
                     mean_correlation                   = r['mean_corr'],
                     error_correlation                  = r['std_corr'],
@@ -15469,6 +15735,7 @@ class MicroLiveGUI(QMainWindow):
                     y_min_percentile                   = self.correlation_min_percentile_input.value(),
                     y_max_percentile                   = self.correlation_max_percentile_input.value(),
                     plot_title                         = None,  # title set globally below
+                    label_prefix                       = curve_prefix,
                 )
             # Combine all autocorrelation values (normalized if needed) to determine y-limits across all channels
             all_vals = np.hstack([
@@ -16384,8 +16651,7 @@ class MicroLiveGUI(QMainWindow):
             self.z_slider_dist_coloc.setValue(0)
             self.z_slider_dist_coloc.setEnabled(False)
         if hasattr(self, 'z_label_dist_coloc'):
-            self.z_label_dist_coloc.setText("Max")
-            self.z_label_dist_coloc.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_dist_coloc, "Max")
         self.dist_coloc_current_z = -1
         
         # Reset zoom ROI
@@ -16534,7 +16800,7 @@ class MicroLiveGUI(QMainWindow):
             ax = self.figure_colocalization.add_subplot(111)
             ax.set_facecolor('black')
             ax.axis('off')
-            ax.text(0.5, 0.5, 'Press "Compute Colocalization" to calculate.',
+            ax.text(0.5, 0.5, 'Press "Run" to calculate colocalization.',
                     horizontalalignment='center', verticalalignment='center',
                     fontsize=12, color='white', transform=ax.transAxes)
         self.canvas_colocalization.draw()
@@ -16554,27 +16820,30 @@ class MicroLiveGUI(QMainWindow):
             return
         x_main, y_main = event.xdata, event.ydata
         im = ax_main.images[0].get_array()
-        zoom_fraction = 0.05
-        height, width, _ = im.shape if im.ndim == 3 else im.shape
-        region_w = int(width * zoom_fraction)
-        region_h = int(height * zoom_fraction)
-        left = int(np.clip(x_main - region_w/2, 0, width - region_w))
-        bottom = int(np.clip(y_main - region_h/2, 0, height - region_h))
+        height, width = im.shape[:2]
+        side = max(8, min(width, height, max(12, int(min(width, height) * 0.25))))
+        region_w = side
+        region_h = side
+        left = int(np.clip(x_main - region_w / 2, 0, max(0, width - region_w)))
+        bottom = int(np.clip(y_main - region_h / 2, 0, max(0, height - region_h)))
         region = im[bottom:bottom+region_h, left:left+region_w, :] if im.ndim == 3 else im[bottom:bottom+region_h, left:left+region_w]
-        zoom_scale = 1.5
-        zoom_w = int(region_w * zoom_scale)
-        zoom_h = int(region_h * zoom_scale)
+        if region.size == 0 or not np.isfinite(np.nanmax(region)) or float(np.nanmax(region)) <= 0.0:
+            self.on_colocalization_leave(event)
+            return
+        zoom_scale = 2.0
+        zoom_w = max(1, int(region_w * zoom_scale))
+        zoom_h = max(1, int(region_h * zoom_scale))
         region_zoomed = cv2.resize(region, (zoom_w, zoom_h), interpolation=cv2.INTER_NEAREST)
         if self.ax_inset is None or self.ax_inset.figure is not self.figure_colocalization:
-            self.ax_inset = inset_axes(ax_main, width="25%", height="25%", loc='upper right', borderpad=1)
+            self.ax_inset = inset_axes(ax_main, width=1.3, height=1.3, loc='upper right', borderpad=0.8)
             self.ax_inset.set_xticks([])
             self.ax_inset.set_yticks([])
         else:
             self.ax_inset.cla()
         if region_zoomed.ndim == 3:
-            self.ax_inset.imshow(region_zoomed, aspect='auto')
+            self.ax_inset.imshow(region_zoomed, aspect='equal')
         else:
-            self.ax_inset.imshow(region_zoomed, cmap='gray', aspect='auto')
+            self.ax_inset.imshow(region_zoomed, cmap='gray', aspect='equal')
         self.ax_inset.set_xticks([])
         self.ax_inset.set_yticks([])
         if hasattr(self, 'rect_zoom') and self.rect_zoom is not None:
@@ -16647,13 +16916,15 @@ class MicroLiveGUI(QMainWindow):
         layout = QVBoxLayout(self.coloc_visual_widget)
         top_controls_layout = QVBoxLayout()
         top_row_layout = QHBoxLayout()
+        top_row_layout.setSpacing(6)
         second_row_layout = QHBoxLayout()
+        second_row_layout.setSpacing(6)
         
         # Tracking channel selector (single channel only)
         trackingChannelGroup = QGroupBox("Tracking Channel")
         trackingChLayout = QHBoxLayout(trackingChannelGroup)
         self.colocalization_tracking_channel_combo = QComboBox()
-        self.colocalization_tracking_channel_combo.setMinimumWidth(150)
+        self.colocalization_tracking_channel_combo.setMinimumWidth(115)
         # Will be populated on tab switch with tracked channels
         trackingChLayout.addWidget(self.colocalization_tracking_channel_combo)
         top_row_layout.addWidget(trackingChannelGroup)
@@ -16670,9 +16941,9 @@ class MicroLiveGUI(QMainWindow):
         channelGroup = QGroupBox("Select Channels")
         chLayout = QHBoxLayout(channelGroup)
         self.channel_combo_box_1 = QComboBox()
-        self.channel_combo_box_1.setMinimumWidth(100)  # Ensure channel names are visible
+        self.channel_combo_box_1.setMinimumWidth(76)  # Ensure channel names are visible
         self.channel_combo_box_2 = QComboBox()
-        self.channel_combo_box_2.setMinimumWidth(100)  # Ensure channel names are visible
+        self.channel_combo_box_2.setMinimumWidth(76)  # Ensure channel names are visible
         chLayout.addWidget(QLabel("Reference:"))
         chLayout.addWidget(self.channel_combo_box_1)
         chLayout.addWidget(QLabel("Colocalize:"))
@@ -16728,7 +16999,7 @@ class MicroLiveGUI(QMainWindow):
         columnsLayout.addWidget(self.columns_spinbox)
         second_row_layout.addWidget(columnsGroup)
         actionsGroup = QGroupBox("Actions")
-        actionsGroup.setMinimumWidth(220)
+        actionsGroup.setMinimumWidth(120)
         actionsLayout = QHBoxLayout(actionsGroup)
         self.compute_colocalization_button = QPushButton("Run")
         self._apply_colocalization_run_button_style()
@@ -16804,7 +17075,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Controls row (compact)
         controls = QHBoxLayout()
-        controls.setSpacing(10)
+        controls.setSpacing(6)
         
         # Channel selectors (tracked channels only)
         ch_group = QGroupBox("Channels")
@@ -16812,11 +17083,11 @@ class MicroLiveGUI(QMainWindow):
         ch_layout.setContentsMargins(5, 5, 5, 5)
         ch_layout.addWidget(QLabel("Reference:"))
         self.dist_channel_0_combo = QComboBox()
-        self.dist_channel_0_combo.setMinimumWidth(145)
+        self.dist_channel_0_combo.setMinimumWidth(100)
         ch_layout.addWidget(self.dist_channel_0_combo)
         ch_layout.addWidget(QLabel("Colocalize:"))
         self.dist_channel_1_combo = QComboBox()
-        self.dist_channel_1_combo.setMinimumWidth(145)
+        self.dist_channel_1_combo.setMinimumWidth(100)
         ch_layout.addWidget(self.dist_channel_1_combo)
         controls.addWidget(ch_group)
         
@@ -17018,7 +17289,9 @@ class MicroLiveGUI(QMainWindow):
         
         # Info label
         info_label = QLabel("Review and correct Visual (ML/Intensity) colocalization results:")
+        info_label.setObjectName("verifyVisualHintLabel")
         info_label.setStyleSheet("font-style: italic; color: #999;")
+        self.verify_visual_hint_label = info_label
         layout.addWidget(info_label)
         
         # Top bar with stats and buttons
@@ -17059,7 +17332,8 @@ class MicroLiveGUI(QMainWindow):
         
         # Scroll area for spot listings
         self.verify_visual_scroll_area = QScrollArea()
-        self.verify_visual_scroll_area.setMaximumWidth(400)
+        self.verify_visual_scroll_area.setMinimumWidth(260)
+        self.verify_visual_scroll_area.setMaximumWidth(480)
         self.verify_visual_scroll_area.setWidgetResizable(True)
         self.verify_visual_scroll_area.setContentsMargins(0, 0, 0, 0)
         placeholder = QWidget()
@@ -17085,8 +17359,10 @@ class MicroLiveGUI(QMainWindow):
             "Review unique particle tracks. Each row shows a time-averaged crop. "
             "A track is marked colocalized (✓) if ANY frame is within the distance threshold."
         )
+        info_label.setObjectName("verifyDistanceHintLabel")
         info_label.setStyleSheet("font-style: italic; color: #999;")
         info_label.setWordWrap(True)
+        self.verify_distance_hint_label = info_label
         layout.addWidget(info_label)
         
         # Top bar with stats and buttons
@@ -17111,7 +17387,8 @@ class MicroLiveGUI(QMainWindow):
         
         # Scroll area for spot listings
         self.verify_distance_scroll_area = QScrollArea()
-        self.verify_distance_scroll_area.setMaximumWidth(400)
+        self.verify_distance_scroll_area.setMinimumWidth(260)
+        self.verify_distance_scroll_area.setMaximumWidth(480)
         self.verify_distance_scroll_area.setWidgetResizable(True)
         self.verify_distance_scroll_area.setContentsMargins(0, 0, 0, 0)
         placeholder = QWidget()
@@ -17163,8 +17440,7 @@ class MicroLiveGUI(QMainWindow):
             else:
                 self.dist_coloc_current_z = value
                 if hasattr(self, 'z_label_dist_coloc'):
-                    self.z_label_dist_coloc.setText(f"Z={value}")
-                    self.z_label_dist_coloc.setStyleSheet("color: lime; font-weight: bold;")
+                    self._style_z_label(self.z_label_dist_coloc, f"Z={value}")
         
         # Redraw with new Z-plane
         self.display_distance_colocalization()
@@ -17199,8 +17475,7 @@ class MicroLiveGUI(QMainWindow):
         self.dist_coloc_current_z = -1  # Default to max projection
         
         if hasattr(self, 'z_label_dist_coloc'):
-            self.z_label_dist_coloc.setText("Max")
-            self.z_label_dist_coloc.setStyleSheet("color: cyan; font-weight: bold;")
+            self._style_z_label(self.z_label_dist_coloc, "Max")
 
     def update_distance_nm_label(self):
         """Update the nm equivalent label based on current threshold and pixel size."""
@@ -17885,8 +18160,12 @@ class MicroLiveGUI(QMainWindow):
         if cell_selection is not None and cell_selection >= 0 and 'cell_id' in df_frame.columns:
             df_frame = df_frame[df_frame['cell_id'] == cell_selection]
         
-        # Filter by Z-plane if not in max projection mode
-        if current_z != -1 and 'z' in df_frame.columns:
+        # Filter by Z-plane only when viewing a specific Z-slice of 3D-tracked spots
+        has_3d_z = ('z' in df_frame.columns) and (
+            not getattr(self, 'use_maximum_projection', True)
+            or (df_track['z'].dropna().abs() > 1e-6).any()
+        )
+        if current_z != -1 and has_3d_z:
             # Filter spots to current Z-plane (with some tolerance for subpixel positions)
             z_tolerance = 0.5
             df_frame = df_frame[np.abs(df_frame['z'] - current_z) <= z_tolerance]
@@ -18516,14 +18795,14 @@ class MicroLiveGUI(QMainWindow):
         scroll_area.takeWidget()
         container = QWidget()
         container_layout = QVBoxLayout(container)
-        container_layout.setSpacing(3)
-        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(4)
+        container_layout.setContentsMargins(6, 4, 14, 4)
         
         checkboxes = []
         
         for i in range(num_spots):
             spot_layout = QHBoxLayout()
-            spot_layout.setSpacing(1)
+            spot_layout.setSpacing(8)
             spot_layout.setContentsMargins(0, 0, 0, 0)
             
             crop_block = mean_crop[i*crop_size:(i+1)*crop_size, :, :]
@@ -19174,13 +19453,15 @@ class MicroLiveGUI(QMainWindow):
                 time_val = float(self.current_frame) * float(self.time_interval_value)
                 ts = self._format_time_interval(time_val, reference_interval=self.time_interval_value)
                 ax_main.text(
-                    5, 5,
+                    0.02, 0.02,
                     ts,
                     color='white',
-                    fontsize=12,
-                    backgroundcolor='black',
-                    va='top',
-                    ha='left'
+                    fontsize=10,
+                    va='bottom',
+                    ha='left',
+                    transform=ax_main.transAxes,
+                    zorder=101,
+                    bbox=dict(boxstyle='round,pad=0.25', facecolor='black', edgecolor='none', alpha=0.75),
                 )
         
         # Draw trajectories if enabled
@@ -19513,7 +19794,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Tracked particles list (multi-select)
         self.tracked_particles_list = QListWidget()
-        self.tracked_particles_list.setFixedWidth(150)
+        self.tracked_particles_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.tracked_particles_list.setFixedHeight(200)
         self.tracked_particles_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tracked_particles_list.itemSelectionChanged.connect(self.display_tracking_visualization)
@@ -19574,6 +19855,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Trajectory statistics label (updated when selection changes)
         self.trajectory_stats_label = QLabel("Select a trajectory")
+        self.trajectory_stats_label.setObjectName("trajectoryStatsLabel")
         self.trajectory_stats_label.setWordWrap(True)
         self.trajectory_stats_label.setStyleSheet("""
             QLabel {
@@ -20744,8 +21026,29 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Export Failed", f"{error_prefix}{str(e)}")
 
+    def export_photobleaching_image(self):
+        """Export the currently displayed photobleaching figure as PNG."""
+        if self.image_stack is None or not getattr(self, 'photobleaching_calculated', False):
+            QMessageBox.warning(
+                self, "No Data",
+                "No photobleaching plot available. Run Photobleaching first."
+            )
+            return
+        self._save_figure_png_dialog(
+            self.figure_photobleaching,
+            'photobleaching',
+            "Save Photobleaching Image",
+            "Photobleaching image exported successfully to:\n{file_path}",
+        )
+
     def export_time_course_image(self):
         """Export the currently displayed time courses figure as PNG."""
+        if self.image_stack is None or self.df_tracking.empty:
+            QMessageBox.warning(
+                self, "No Data",
+                "No time course data available. Please load an image and run tracking first."
+            )
+            return
         self._save_figure_png_dialog(
             self.figure_time_course,
             'time_course',
@@ -20755,6 +21058,12 @@ class MicroLiveGUI(QMainWindow):
 
     def export_tracking_image(self):
         """Export the currently displayed tracking image as a PNG."""
+        if self.image_stack is None:
+            QMessageBox.warning(
+                self, "No Image",
+                "No image to export. Please load an image first."
+            )
+            return
         self._save_figure_png_dialog(
             self.figure_tracking,
             'tracking_image',
@@ -20800,6 +21109,12 @@ class MicroLiveGUI(QMainWindow):
         """
         Export the segmentation figure to a PNG file, using the default naming format.
         """
+        if self.image_stack is None:
+            QMessageBox.warning(
+                self, "No Image",
+                "No image to export. Please load an image first."
+            )
+            return
         default_filename = self.get_default_export_filename(prefix="segmentation", extension="png")
         options = QFileDialog.Options()
         file_path, _ = QFileDialog.getSaveFileName(
@@ -20863,6 +21178,12 @@ class MicroLiveGUI(QMainWindow):
         """
         Export the current Intensity tab figure as a high-resolution PNG.
         """
+        if self.image_stack is None or self.df_tracking.empty:
+            QMessageBox.warning(
+                self, "No Data",
+                "No distribution data available. Please load an image and run tracking first."
+            )
+            return
         self._save_figure_png_dialog(
             self.figure_distribution,
             "distribution",
@@ -20874,6 +21195,12 @@ class MicroLiveGUI(QMainWindow):
 
     def export_correlation_image(self):
         """Export the currently displayed correlation figure as a PNG."""
+        if self.image_stack is None or not getattr(self, 'correlation_results', None):
+            QMessageBox.warning(
+                self, "No Data",
+                "No correlation plot available. Run Correlation first."
+            )
+            return
         self._save_figure_png_dialog(
             self.figure_correlation,
             'correlation_image',
@@ -21225,6 +21552,54 @@ def get_aurora_app_icon_path():
             return native_icon_path
     icon_path = icon_dir / "icon_aurora_app.png"
     return icon_path if icon_path.exists() else get_icon_path()
+
+
+_AURORA_QSS_ICON_CACHE = {}
+
+
+def _ensure_aurora_qss_icons(dark: bool) -> dict:
+    """Create tiny cached SVG icons for Qt QSS combo/spinbox/checkbox indicators."""
+    key = "dark" if dark else "light"
+    cached = _AURORA_QSS_ICON_CACHE.get(key)
+    if cached and all(Path(p).exists() for p in cached.values()):
+        return cached
+    stroke = "#c8ccd6" if dark else "#4a4f5c"
+    icon_dir = Path(tempfile.gettempdir()) / "microlive_aurora_icons"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "chevron_down": (
+            f"chevron_down_{key}.svg",
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="{stroke}" '
+            f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        ),
+        "spin_up": (
+            f"spin_up_{key}.svg",
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 6">'
+            f'<path d="M1.8 4.8L5 1.6L8.2 4.8" fill="none" stroke="{stroke}" '
+            f'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        ),
+        "spin_down": (
+            f"spin_down_{key}.svg",
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 6">'
+            f'<path d="M1.8 1.2L5 4.4L8.2 1.2" fill="none" stroke="{stroke}" '
+            f'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        ),
+        "check_white": (
+            "check_white.svg",
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            '<path d="M2.3 6.2L4.9 8.8L9.7 3.2" fill="none" stroke="#ffffff" '
+            'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        ),
+    }
+    paths = {}
+    for name, (filename, svg) in specs.items():
+        path = icon_dir / filename
+        if not path.exists() or path.read_text(encoding="utf-8") != svg:
+            path.write_text(svg, encoding="utf-8")
+        paths[name] = path.as_posix()
+    _AURORA_QSS_ICON_CACHE[key] = paths
+    return paths
 
 
 class CompactCanvasToolbar(QFrame):
@@ -21856,6 +22231,10 @@ class AuroraGUI(MicroLiveGUI):
     def applyTheme(self, useDarkTheme: bool):
         """Apply Aurora's neutral graphite and violet visual system."""
         self._aurora_dark = bool(useDarkTheme)
+        if hasattr(self, "themeToggle") and self.themeToggle.isChecked() != bool(useDarkTheme):
+            prev_blocked = self.themeToggle.blockSignals(True)
+            self.themeToggle.setChecked(bool(useDarkTheme))
+            self.themeToggle.blockSignals(prev_blocked)
         app = QApplication.instance()
         if app is not None:
             palette = QPalette()
@@ -21889,6 +22268,23 @@ class AuroraGUI(MicroLiveGUI):
             self.tracked_channels_list.setStyleSheet("")
         if hasattr(self, "watershed_instructions_label"):
             self.watershed_instructions_label.setStyleSheet("")
+        for obj_name in ("regInstructionsFrame", "manualInstructionsFrame"):
+            frame = self.findChild(QFrame, obj_name)
+            if frame is not None:
+                frame.setStyleSheet("")
+        for attr in (
+            "reg_workflow_label",
+            "manual_instructions_label",
+            "watershed_threshold_group",
+            "watershed_threshold_slider",
+            "threshold_slider",
+            "trajectory_stats_label",
+        ):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setStyleSheet("")
+        if hasattr(self, "_refresh_semantic_label_colors"):
+            self._refresh_semantic_label_colors()
         icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
         for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
             if hasattr(toolbar, "apply_icon_color"):
@@ -21899,6 +22295,7 @@ class AuroraGUI(MicroLiveGUI):
         base_font = _aurora_font_size(11)
         small_font = _aurora_font_size(10)
         tiny_font = _aurora_font_size(9)
+        icons = _ensure_aurora_qss_icons(dark)
         if dark:
             c = {
                 "base": "#15161b", "surface": "#1c1d24", "raised": "#24262f",
@@ -21907,6 +22304,7 @@ class AuroraGUI(MicroLiveGUI):
                 "accent": "#9b8cff", "accent_hover": "#b3a8ff", "accent_soft": "#302c50",
                 "blue": "#7188ff", "blue_hover": "#8fa1ff", "selection": "#2b3040",
                 "danger": "#aeb9d8", "danger_soft": "#292d3b", "disabled": "#686d78",
+                "ws_green": "#39ff88", "ws_border": "#00aa55", "teal": "#00d4aa",
             }
         else:
             c = {
@@ -21916,26 +22314,38 @@ class AuroraGUI(MicroLiveGUI):
                 "accent": "#7162db", "accent_hover": "#5e50c7", "accent_soft": "#ebe9ff",
                 "blue": "#4c69df", "blue_hover": "#3d58c1", "selection": "#edeef6",
                 "danger": "#6478a7", "danger_soft": "#edf0f7", "disabled": "#a7aab5",
+                "ws_green": "#157347", "ws_border": "#198754", "teal": "#00796b",
             }
         return f"""
             QMainWindow, QWidget {{ background: {c['base']}; color: {c['text']}; font-size: {base_font}; }}
             QLabel, QCheckBox, QRadioButton, QWidget#transparentContainer {{ background: transparent; }}
-            QListWidget#trackedChannelsList {{ background: {c['field']}; color: {'#00d4aa' if dark else '#00796b'}; border: 1px solid {c['border']}; border-radius: 5px; font-size: {small_font}; }}
+            QListWidget#trackedChannelsList {{ background: {c['field']}; color: {c['teal']}; border: 1px solid {c['border']}; border-radius: 5px; font-size: {small_font}; }}
             QLabel#watershedInstructions {{ background: {c['raised']}; color: {c['muted']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 6px 8px; font-size: {small_font}; }}
+            QFrame#regInstructionsFrame, QFrame#manualInstructionsFrame {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 6px 8px; }}
+            QLabel#regWorkflowLabel, QLabel#manualInstructionsLabel {{ color: {c['muted']}; font-size: {small_font}; }}
+            QLabel#trajectoryStatsLabel {{ background: {c['raised']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 4px; padding: 6px; font-family: monospace; font-size: {small_font}; }}
+            QGroupBox#watershedThresholdGroup {{ background: {c['surface']}; color: {c['ws_green']}; border: 2px solid {c['ws_border']}; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: bold; font-size: {base_font}; }}
+            QGroupBox#watershedThresholdGroup::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color: {c['ws_green']}; }}
+            QSlider#watershedThresholdSlider::groove:horizontal {{ border: 1px solid {c['border_hi']}; height: 8px; background: {c['raised']}; border-radius: 4px; }}
+            QSlider#watershedThresholdSlider::handle:horizontal {{ background: {c['ws_green']}; border: 2px solid {c['ws_border']}; width: 18px; height: 18px; margin: -6px 0; border-radius: 9px; }}
+            QSlider#watershedThresholdSlider::sub-page:horizontal {{ background: {c['ws_border']}; border-radius: 4px; }}
+            QSlider#trackingThresholdSlider::groove:horizontal {{ border: 1px solid {c['border_hi']}; height: 6px; background: {c['raised']}; border-radius: 3px; }}
+            QSlider#trackingThresholdSlider::handle:horizontal {{ background: {c['teal']}; border: 2px solid {c['teal']}; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; }}
+            QSlider#trackingThresholdSlider::sub-page:horizontal {{ background: {c['teal']}; border-radius: 3px; }}
             QFrame#auroraHeader {{ background: {c['surface']}; border-bottom: 1px solid {c['border']}; }}
             QLabel#auroraLogo {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; }}
             QFrame#auroraDivider {{ color: {c['border_hi']}; }}
             QWidget#auroraNavigation {{ background: transparent; }}
-            QToolButton#auroraTab {{ background: transparent; color: {c['muted']}; border: none; border-bottom: 3px solid transparent; border-radius: 5px; padding: 8px 5px 6px; font-size: {small_font}; font-weight: 600; }}
+            QToolButton#auroraTab {{ background: transparent; color: {c['muted']}; border: none; border-bottom: 3px solid transparent; border-radius: 5px; padding: 8px 4px 6px; font-size: {small_font}; font-weight: 600; }}
             QToolButton#auroraTab:hover:!checked {{ background: {c['raised']}; color: {c['text']}; }}
             QToolButton#auroraTab:checked {{ color: {c['accent']}; border-bottom-color: {c['accent']}; background: {c['accent_soft']}; }}
             QCheckBox#themeToggle {{ color: {c['muted']}; spacing: 5px; padding-right: 6px; min-width: 68px; font-size: {small_font}; font-weight: 600; }}
-            QCheckBox#themeToggle::indicator {{ width: 28px; height: 16px; border: 1px solid {c['border_hi']}; border-radius: 8px; background: {c['raised']}; }}
-            QCheckBox#themeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
+            QCheckBox#themeToggle::indicator {{ width: 28px; height: 16px; border: 1px solid {c['border_hi']}; border-radius: 8px; background: {c['raised']}; image: none; }}
+            QCheckBox#themeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
             QLabel#trackingModeLabel {{ color: {c['muted']}; font-size: {small_font}; font-weight: 600; }}
             QCheckBox#trackingModeToggle {{ color: {c['text']}; spacing: 6px; min-width: 84px; font-size: {small_font}; font-weight: 700; }}
-            QCheckBox#trackingModeToggle::indicator {{ width: 44px; height: 22px; border: 1px solid {c['border_hi']}; border-radius: 11px; background: {c['raised']}; }}
-            QCheckBox#trackingModeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
+            QCheckBox#trackingModeToggle::indicator {{ width: 44px; height: 22px; border: 1px solid {c['border_hi']}; border-radius: 11px; background: {c['raised']}; image: none; }}
+            QCheckBox#trackingModeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
             QGroupBox#trackingSourceGroup,
             QGroupBox#trackingThresholdGroup,
             QGroupBox#trackingActionGroup,
@@ -21965,9 +22375,17 @@ class AuroraGUI(MicroLiveGUI):
             QPushButton:disabled {{ background: {c['raised']}; color: {c['disabled']}; border-color: {c['border']}; }}
 
             QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QAbstractSpinBox {{ background: {c['field']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 5px; padding: 5px 7px; selection-background-color: {c['selection']}; }}
+            QComboBox, QAbstractSpinBox {{ padding-right: 20px; }}
             QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover {{ border-color: {c['border_hi']}; }}
             QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{ border-color: {c['accent']}; }}
-            QComboBox::drop-down {{ border: none; width: 23px; }}
+            QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {{ color: {c['disabled']}; background: {c['surface']}; border-color: {c['border']}; }}
+            QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 20px; }}
+            QComboBox::down-arrow {{ image: url("{icons['chevron_down']}"); width: 10px; height: 10px; }}
+            QAbstractSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 18px; border: none; border-left: 1px solid {c['border']}; border-top-right-radius: 4px; background: transparent; }}
+            QAbstractSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 18px; border: none; border-left: 1px solid {c['border']}; border-bottom-right-radius: 4px; background: transparent; }}
+            QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{ background: {c['selection']}; }}
+            QAbstractSpinBox::up-arrow {{ image: url("{icons['spin_up']}"); width: 8px; height: 5px; }}
+            QAbstractSpinBox::down-arrow {{ image: url("{icons['spin_down']}"); width: 8px; height: 5px; }}
 
             QTreeWidget, QListWidget, QTableWidget {{ background: {c['field']}; alternate-background-color: {c['surface']}; border: 1px solid {c['border']}; border-radius: 6px; gridline-color: {c['border']}; outline: none; }}
             QTreeWidget::item, QListWidget::item, QTableWidget::item {{ padding: 5px; }}
@@ -21985,7 +22403,8 @@ class AuroraGUI(MicroLiveGUI):
             QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; border: 1px solid {c['border_hi']}; background: {c['field']}; }}
             QCheckBox::indicator {{ border-radius: 4px; }}
             QRadioButton::indicator {{ border-radius: 8px; }}
-            QCheckBox::indicator:checked, QRadioButton::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
+            QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: url("{icons['check_white']}"); }}
+            QRadioButton::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
 
             QScrollArea {{ background: transparent; border: none; }}
             QScrollBar:vertical {{ background: transparent; width: 9px; margin: 1px; }}

@@ -833,3 +833,35 @@ def test_headless_plotting_closes_figures(tmp_path):
 
     after = set(plt.get_fignums())
     assert after == before
+
+
+def test_cross_correlation_handles_unequal_trajectory_counts():
+    """Correlation.run must handle unequal primary/secondary sample counts without IndexError."""
+    rng = np.random.default_rng(7)
+    primary = 100.0 + rng.normal(0.0, 5.0, size=(5, 40))
+    secondary = 100.0 + rng.normal(0.0, 5.0, size=(2, 40))
+    empty = np.empty((0, 40), dtype=np.float64)
+
+    for multi_tau in (False, True):
+        mean_c, err_c, lags, arr, _ = mi.Correlation(
+            primary_data=primary,
+            secondary_data=secondary,
+            nan_handling="ignore",
+            time_interval_between_frames_in_seconds=0.5,
+            multi_tau=multi_tau,
+            show_plot=False,
+        ).run()
+        assert arr.shape[0] <= 2
+        assert len(mean_c) == len(lags) == len(err_c)
+
+        mean_e, err_e, lags_e, arr_e, dwell_e = mi.Correlation(
+            primary_data=primary,
+            secondary_data=empty,
+            nan_handling="ignore",
+            time_interval_between_frames_in_seconds=0.5,
+            multi_tau=multi_tau,
+            show_plot=False,
+        ).run()
+        assert arr_e.shape[0] == 0
+        assert dwell_e is None
+        assert len(mean_e) == len(lags_e) == len(err_e)
