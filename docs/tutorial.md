@@ -780,7 +780,7 @@ Quantify spatial relationships between particles in different channels using aut
 1. **Machine Learning Method**
    - Select "ML" radio button
    - Uses trained neural network for classification
-   - **ML Threshold**: Set confidence threshold (0.5-1.0)
+   - **ML Threshold**: Set calibrated probability threshold (0.05–0.99, default: 0.50)
    - Higher thresholds = more stringent colocalization
 
 2. **Intensity-Based Method**

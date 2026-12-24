@@ -73,7 +73,7 @@ conda create -n microlive python=3.10 -y
 conda activate microlive
 
 # Install PyTorch with CUDA 12.4 (adjust version as needed)
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+pip install torch --index-url https://download.pytorch.org/whl/cu124
 
 # Then install MicroLive
 pip install microlive

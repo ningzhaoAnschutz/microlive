@@ -865,37 +865,45 @@ __init__()
 
 ## `microlive.ml_spot_detection` — `microlive/ml_spot_detection.py`
 
-CNN-based spot classification for colocalization verification.
+D4-equivariant 5-fold native-`11×11` CNN spot classification for colocalization verification.
+
+### Constants
+
+| Constant | Value | Description |
+| --- | --- | --- |
+| `CANONICAL_CROP_SIZE` | `11` | Canonical spatial window size (`11×11`) |
+| `RESHAPE_IMAGE_SIZE` | `11` | Backward-compatible alias for `CANONICAL_CROP_SIZE` |
 
 ### Functions
 
 | Function | Description |
 | --- | --- |
-| `random_rotate_image(image)` | Random 90° rotation augmentation |
-| `load_model(model, path)` | Load model weights from file |
-| `save_model(model, path)` | Save model weights to file |
-| `predict_crops(model, list_crops, threshold=0.5, batch_size=256)` | Run mini-batched CNN inference on crop list |
-| `validate(model, loader, criterion, device)` | Validation loop |
-| `run_network(image_dir, num_epochs, ...)` | Train the CNN |
+| `preprocess_crop(crop)` | Canonicalize variable-size crop to `(2, 11, 11)` `[local_minmax, robust_annular_z]` float32 tensor |
+| `random_rotate_image(image, rng=None)` | Random 90° rotation using a local RNG |
+| `load_model(model, path)` | Load pure-tensor model weights (`weights_only=True`) onto best device |
+| `save_model(model, path='spot_detection_cnn.pth')` | Save pure CPU contiguous model weights |
+| `predict_crops(model, list_crops, threshold=0.5, batch_size=256)` | Run mini-batched calibrated `[0, 1]` CNN inference on crop list |
+| `validate(model, loader, criterion, device, fold_idx=None)` | Validation loop preserving training mode |
+| `run_network(image_dir, num_epochs=120, learning_rate=3e-3, batch_size=64, perform_validation=True, n_splits=5, seed=42)` | Train 5-fold D4-equivariant CNN with inner-val early stopping and strict out-of-fold evaluation |
 
 ### Classes
 
 #### `ParticleDetectionCNN`
 
-Lightweight CNN binary classifier for spot/no-spot.
+5-fold D4-equivariant native-`11×11` CNN ensemble for binary spot classification.
 
 ```python
-__init__()
+__init__(num_folds=5, in_channels=2)
 ```
 
-**Methods:** `forward(x)`
+**Methods:** `forward(x)` (calibrated `[0, 1]` probabilities), `forward_logits(x, d4_average=True)`, `forward_fold_logits(x, fold_idx, d4_average=False)`
 
 #### `ParticleDataset`
 
-PyTorch Dataset for labeled spot crops.
+Deterministic stratified PyTorch Dataset for labeled spot crops.
 
 ```python
-__init__(images_dir, subset='train', use_transform=False)
+__init__(images_dir, subset='train', use_transform=False, n_splits=5, fold=0, seed=42)
 ```
 
 ---

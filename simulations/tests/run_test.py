@@ -799,7 +799,7 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
 def test_colocalization_recovery(image_tzyxc: np.ndarray,
                                  df_tracked: pd.DataFrame,
                                  config: dict,
-                                 ml_threshold: float = 0.51,
+                                 ml_threshold: float = 0.50,
                                  df_gt: Optional[pd.DataFrame] = None) -> Dict:
     """Test colocalization recovery using ML-based detection.
     
@@ -810,7 +810,7 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
         image_tzyxc: 5D image array [T, Z, Y, X, C]
         df_tracked: Tracked spots DataFrame (from Ch0 tracking)
         config: Simulation configuration
-        ml_threshold: ML threshold for colocalization (default 0.51)
+        ml_threshold: ML threshold for colocalization (default 0.50)
         
     Returns:
         Dictionary with colocalization results
@@ -1449,7 +1449,7 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             ),
             'Colocalization Recovery': (
                 "Tests ML-based colocalization detection between channels. "
-                "For each trajectory-averaged Ch0 crop, uses the CNN classifier (threshold=0.51) "
+                "For each trajectory-averaged Ch0 crop, uses the CNN classifier (threshold=0.50) "
                 "to detect colocalized signal in Ch1 and Ch2. Compares measured colocalization "
                 "percentages against target probabilities (ground truth when available, otherwise config; "
                 "≤25% absolute error threshold)."
@@ -1798,7 +1798,7 @@ Examples:
         image_tzyxc, (cytosol_mask, nucleus_mask), config, df_tracked=df_tracked_shared
     )
     results['Colocalization Recovery'] = test_colocalization_recovery(
-        image_tzyxc, df_tracked_coloc, config, ml_threshold=0.51, df_gt=df_gt
+        image_tzyxc, df_tracked_coloc, config, ml_threshold=0.50, df_gt=df_gt
     )
     results['GUI Syntax'] = test_gui_syntax()
     

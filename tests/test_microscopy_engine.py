@@ -745,6 +745,48 @@ def test_ml_predict_crops_batched_equivalence_and_empty():
     assert np.array_equal(f_small, f_large)
 
 
+def test_ml_deployed_model_calibration_d4_and_size_invariance():
+    """Bundled spot_detection_cnn.pth is calibrated [0, 1], D4-invariant, and size/scale-invariant."""
+    from microlive import ml_spot_detection as ML
+    from microlive.utils.resources import get_model_path
+
+    model_path = get_model_path()
+    assert model_path is not None and model_path.exists()
+    assert model_path.stat().st_size < 600_000
+
+    model = ML.ParticleDetectionCNN()
+    ML.load_model(model, model_path)
+
+    def make_spot(size, sigma=1.4):
+        yy, xx = np.mgrid[0:size, 0:size]
+        c = (size - 1) / 2.0
+        g = np.exp(-((yy - c) ** 2 + (xx - c) ** 2) / (2.0 * sigma ** 2))
+        return (g * 255.0).astype(np.uint8)
+
+    flat = np.zeros((11, 11), dtype=np.uint8)
+    spot_11 = make_spot(11)
+    flags, probs = ML.predict_crops(model, [flat, spot_11], threshold=0.50)
+    assert probs[0] < 0.20 and flags[0] == 0
+    assert probs[1] > 0.80 and flags[1] == 1
+
+    # Exact D4 dihedral invariance (4 rotations x 2 reflections)
+    d4_crops = [
+        np.flip(np.rot90(spot_11, k), axis=1) if fl else np.rot90(spot_11, k)
+        for k in range(4)
+        for fl in (False, True)
+    ]
+    _, d4_probs = ML.predict_crops(model, d4_crops, threshold=0.50)
+    assert np.allclose(d4_probs, probs[1], atol=1e-5)
+
+    # Variable GUI crop sizes (11, 13, 15) and [0, 1] vs [0, 255] float scaling invariance
+    spot_13 = make_spot(13)
+    spot_15 = make_spot(15)
+    spot_11_01 = spot_11.astype(np.float32) / 255.0
+    spot_11_255 = spot_11.astype(np.float32)
+    _, inv_probs = ML.predict_crops(model, [spot_11, spot_13, spot_15, spot_11_01, spot_11_255])
+    assert np.allclose(inv_probs, inv_probs[0], atol=1e-4)
+
+
 def test_headless_plotting_closes_figures(tmp_path):
     """show_plot=False across microscopy plotting helpers must not leak pyplot figures."""
     plt.close("all")

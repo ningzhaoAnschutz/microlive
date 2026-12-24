@@ -1744,6 +1744,18 @@ def test_display_colocalization_plot_does_not_leak_leave_callbacks(design_window
     assert len(zoom_cbs) == zoom_before
 
 
+def test_ml_threshold_spinbox_calibrated_range_and_reset(design_window):
+    """ML threshold spinbox spans calibrated [0.05, 0.99] probabilities with default 0.50."""
+    spin = design_window.ml_threshold_input
+    assert np.isclose(spin.minimum(), 0.05)
+    assert np.isclose(spin.maximum(), 0.99)
+    assert np.isclose(spin.value(), 0.50)
+
+    spin.setValue(0.25)
+    design_window.reset_colocalization_tab()
+    assert np.isclose(spin.value(), 0.50)
+
+
 def test_gui_close_event_closes_pyplot_figures(qapp):
     """Closing a GUI window must release its pyplot-registered figures."""
     temp_win = GUI(icon_path=get_aurora_app_icon_path())

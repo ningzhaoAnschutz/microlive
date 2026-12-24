@@ -1224,10 +1224,10 @@ Colocalization analysis determines whether particles detected in one channel (re
 
 **Machine Learning (ML) Method:**
 
-- **Technology**: Convolutional Neural Network (CNN) trained on manually-annotated image crops
-- **Training data**: Combination of real experimental data and synthetic augmented datasets
-- **Input**: Image crops centered on detected particles from both channels
-- **Output**: Confidence score (0.5-1.0) indicating colocalization probability
+- **Technology**: Convolutional Neural Network (CNN) trained on 3-annotator human-consensus image crops
+- **Architecture**: 5-fold D4-equivariant native-`11×11` 2-channel CNN ensemble (`local min-max` + affine-invariant `robust annular Z-score`)
+- **Input**: Image crops centered on detected particles (variable crop sizes canonicalized to `11×11`)
+- **Output**: Calibrated confidence score (0.0–1.0) indicating colocalization probability
 
 **Intensity-Based Method:**
 
@@ -1247,7 +1247,7 @@ Colocalization analysis determines whether particles detected in one channel (re
 
 *ML Method:*
 
-- **ML Threshold**: Confidence cutoff (0.5-1.0, default: 0.50)
+- **ML Threshold**: Calibrated probability cutoff (0.05–0.99, default: 0.50)
   - Higher values: More stringent, fewer false positives
   - Lower values: More permissive, captures weaker colocalizations
 

@@ -19,7 +19,6 @@ dependencies:
   - distributed=2024.8
   # PyTorch for Cellpose (MPS acceleration on Apple Silicon)
   - pytorch::pytorch=2.4
-  - pytorch::torchvision=0.19
   - pip:
     # Install MicroLive package (which pulls remaining dependencies)
     - microlive

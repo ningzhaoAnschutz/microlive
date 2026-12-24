@@ -15597,6 +15597,11 @@ class MicroLiveGUI(QMainWindow):
             return np.array([]), np.array([])
         
         if method == "ML":
+            if model_ML is None:
+                logging.warning(
+                    "ML spot detection model unavailable; returning empty colocalization flags."
+                )
+                return np.array([], dtype=int), np.array([], dtype=np.float32)
             crops_norm = mi.Utilities().normalize_crop_return_list(
                 array_crops_YXC=mean_crop,
                 crop_size=crop_size,
@@ -15925,7 +15930,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Reset ML/Intensity settings to defaults
         if hasattr(self, 'ml_threshold_input'):
-            self.ml_threshold_input.setValue(0.51)
+            self.ml_threshold_input.setValue(0.50)
         if hasattr(self, 'snr_threshold_input'):
             self.snr_threshold_input.setValue(3.0)
         if hasattr(self, 'method_ml_radio'):
@@ -16308,9 +16313,13 @@ class MicroLiveGUI(QMainWindow):
         mlLayout.addWidget(QLabel("ML Threshold:"))
         self.ml_threshold_input = QDoubleSpinBox()
         self.ml_threshold_input.setDecimals(2)
-        self.ml_threshold_input.setRange(0.5, 1.0)
+        self.ml_threshold_input.setRange(0.05, 0.99)
         self.ml_threshold_input.setSingleStep(0.05)
-        self.ml_threshold_input.setValue(0.51)  # Default 0.51 for optimal accuracy (97.5%)
+        self.ml_threshold_input.setValue(0.50)
+        self.ml_threshold_input.setToolTip(
+            "Calibrated ML spot probability threshold (0.05–0.99, default 0.50). "
+            "Lower = more permissive; higher = stricter."
+        )
         mlLayout.addWidget(self.ml_threshold_input)
         threshOptionsLayout.addWidget(mlGroup)
         intensityGroup = QGroupBox("Intensity Options")
