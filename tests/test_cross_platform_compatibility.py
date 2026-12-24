@@ -233,6 +233,8 @@ def test_launchers_and_packaging_invariants():
 
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'requires-python = ">=3.10,<3.13"' in pyproject
+    assert '"PyQt5>=5.15,<5.15.12"' in pyproject
+    assert '"PyQt5-sip>=12.15,<12.20"' in pyproject
     for asset in (
         "spot_detection_cnn.pth",
         "icon_gui.png",

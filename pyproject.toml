@@ -71,8 +71,9 @@ dependencies = [
     "opencv-python-headless>=4.9",
     "roifile",
     
-    # GUI
-    "PyQt5>=5.15",
+    # GUI - Pin below 5.15.12 / PyQt5-sip 12.20 (Windows QApplication 0xC0000005 regression)
+    "PyQt5>=5.15,<5.15.12",
+    "PyQt5-sip>=12.15,<12.20",
     
     # ML/Analysis - Cellpose pulls PyTorch automatically
     "cellpose>=3.1.0,<4.0",
