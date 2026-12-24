@@ -576,6 +576,7 @@ def test_export_metadata_includes_distance_coloc_and_imported_masks_without_trun
     design_window.cellpose_masks_nuc_tyx = None
     design_window.cellpose_masks_nuc = None
     design_window.use_fixed_threshold = True
+    design_window.photobleaching_calculated = True
     design_window.tracking_parameters_per_channel = {}
     if design_window.image_source_combo.findText("Photobleaching Corrected") < 0:
         design_window.image_source_combo.addItem("Photobleaching Corrected")
@@ -2105,3 +2106,129 @@ def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
         qapp.processEvents()
         if prev_font is not None:
             qapp.setFont(prev_font)
+
+
+def test_loading_new_image_clears_colocalization_export_dataframes(
+    design_window, tmp_path, synthetic_ome_tiff_path
+):
+    """Loading a new image must clear cached colocalization export tables so Tab 11
+    cannot write stale 2-channel results under the new image's filename."""
+    import tifffile
+
+    win = design_window
+    win.load_tif_image(str(synthetic_ome_tiff_path))
+    win.df_colocalization = pd.DataFrame(
+        [
+            {
+                "file name": "synthetic_2ch_source",
+                "image name": "scene_0",
+                "reference channel": 1,
+                "colocalize channel": 0,
+                "number of spots reference": 10,
+                "number of spots colocalize": 7,
+                "colocalization percentage": 70.0,
+                "threshold value": 0.5,
+                "method": "ML",
+            }
+        ]
+    )
+    win.df_manual_colocalization = pd.DataFrame(
+        [
+            {
+                "file name": "synthetic_2ch_source",
+                "manual_colocalization_percentage": 60.0,
+            }
+        ]
+    )
+    win._verify_visual_sorted_crop = np.zeros((15, 15, 2), dtype=np.float32)
+    win.verify_distance_mean_crop = np.zeros((15, 15, 2), dtype=np.float32)
+
+    one_ch_path = tmp_path / "synthetic_1ch_target.ome.tif"
+    arr = np.zeros((3, 1, 2, 16, 16), dtype=np.uint16)
+    tifffile.imwrite(
+        one_ch_path,
+        arr,
+        imagej=False,
+        metadata={
+            "axes": "TCZYX",
+            "PhysicalSizeX": 0.13,
+            "PhysicalSizeY": 0.13,
+            "PhysicalSizeZ": 0.30,
+            "PhysicalSizeXUnit": "µm",
+            "PhysicalSizeYUnit": "µm",
+            "PhysicalSizeZUnit": "µm",
+            "TimeIncrement": 5.0,
+            "TimeIncrementUnit": "s",
+            "Channel": {"Name": ["Synthetic_Ch0"]},
+        },
+    )
+
+    win.load_tif_image(str(one_ch_path))
+
+    assert win.df_colocalization is None
+    assert win.df_manual_colocalization is None
+    assert win._verify_visual_sorted_crop is None
+    assert win.verify_distance_mean_crop is None
+
+    coloc_csv = tmp_path / "colocalization_data_target.csv"
+    manual_csv = tmp_path / "colocalization_manual_data_target.csv"
+    win._export_colocalization_data_to_csv(coloc_csv)
+    win._export_manual_colocalization_data_to_csv(manual_csv)
+    assert not coloc_csv.exists()
+    assert not manual_csv.exists()
+
+
+def test_p0_segmentation_source_isolation_and_metadata_provenance(
+    design_window, tmp_path, parity_test_movie
+):
+    """Tab 2 Watershed must stay pinned to raw/registered stack after Photobleaching,
+    reset_photobleaching_tab clears photobleaching_data, and exported metadata reports
+    threshold units, SNR method, and accurate PB usage without slider truncation."""
+    vol, _, _ = parity_test_movie
+    win = design_window
+    win.image_stack = vol.copy()
+    win.source_image_stack = win.image_stack
+    win.registered_image = None
+    win.corrected_image = None
+    win.total_frames = vol.shape[0]
+    win.segmentation_current_channel = 0
+    win.segmentation_current_frame = 0
+    win.use_max_proj_for_segmentation = True
+    win.segmentation_maxproj = None
+    win._segmentation_maxproj_src_key = None
+
+    win.run_watershed_segmentation()
+    mask_before_pb = win.segmentation_mask.copy()
+
+    # Simulate a drastically altered photobleaching-corrected stack
+    win.corrected_image = np.clip(vol.astype(np.float32) * 3.0, 0, 65535).astype(np.uint16)
+    win.corrected_image[:, :, 40:56, 40:56, 0] = 0
+    win.run_watershed_segmentation()
+    mask_after_pb = win.segmentation_mask.copy()
+    assert np.array_equal(mask_before_pb, mask_after_pb)
+
+    # reset_photobleaching_tab clears photobleaching_data and provenance attributes
+    win.photobleaching_data = {"decay_rates": [0.001, 1000.0]}
+    win.photobleaching_applied_to_source = "original"
+    win.photobleaching_fit_parameters_source = "original"
+    win.reset_photobleaching_tab()
+    assert win.photobleaching_data is None
+    assert win.photobleaching_applied_to_source is None
+    assert win.photobleaching_fit_parameters_source is None
+
+    # Metadata reports Threshold Units, SNR Method, actual float threshold, and PB='No' when uncomputed
+    win.photobleaching_calculated = False
+    win.tracking_parameters_per_channel = {}
+    win.user_selected_threshold = 0.725
+    win._threshold_slider_scale = 0.001
+    win.snr_method = "disk_doughnut"
+    if win.image_source_combo.findText("Photobleaching Corrected") < 0:
+        win.image_source_combo.addItem("Photobleaching Corrected")
+    win.image_source_combo.setCurrentText("Photobleaching Corrected")
+
+    meta_path = tmp_path / "metadata_p0.txt"
+    win._export_metadata(meta_path)
+    text = meta_path.read_text(encoding="utf-8")
+    assert "Threshold Units......................... raw_intensity" in text
+    assert "SNR Method.............................. disk_doughnut" in text
+    assert "Using Photobleaching Corrected Image.... No" in text

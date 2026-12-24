@@ -459,6 +459,7 @@ class ReadLif(_BioImageSceneReader):
                 - list_wave_ranges (list[list[tuple]]): Spectral ranges per scene.
         """
         # attempt to open LIF metadata
+        xml_root = None
         try:
             lif_image = LifFile(self.path)
             read_meta = True
@@ -471,6 +472,10 @@ class ReadLif(_BioImageSceneReader):
                 bit_depth = lif_image.get_image(0).bit_depth[0]
             except Exception:
                 pass
+            try:
+                xml_root = ET.fromstring(lif_image.xml_header)
+            except Exception:
+                xml_root = None
         # scene list + pixel sizes + channel names
         images   = self._aics if self.lazy else BioImage(str(self.path))
         scenes   = list(images.scenes)        
@@ -485,14 +490,25 @@ class ReadLif(_BioImageSceneReader):
         list_intensities  = []
         list_wave_ranges  = []
         for idx, scene in enumerate(scenes):
-            ti = 0
+            ti = 0.0
             if read_meta:
                 try:
-                    ti = lif_image.get_image(idx).settings.get('CycleTime', 0)
+                    im_meta = lif_image.get_image(idx)
+                    raw_ct = im_meta.settings.get('CycleTime', None)
+                    ct_val = float(raw_ct) if raw_ct not in (None, '') else 0.0
+                    if np.isfinite(ct_val) and ct_val > 0.0:
+                        ti = ct_val
+                    elif im_meta.scale and len(im_meta.scale) > 3 and im_meta.scale[3]:
+                        sc_t = float(im_meta.scale[3])
+                        if np.isfinite(sc_t) and sc_t > 0.0:
+                            ti = 1.0 / sc_t
                 except Exception:
-                    pass
-            list_time_intervals.append(ti)
+                    ti = 0.0
+            list_time_intervals.append(float(ti))
             images.set_scene(idx)
+            sc_sizes = images.physical_pixel_sizes
+            scene_xy = float(abs(sc_sizes.Y or sc_sizes.X or 0)) or pixel_XY
+            scene_z = float(abs(sc_sizes.Z or 0)) or pixel_Z
             if self.lazy and not (self.save_tif or self.save_png):
                 arr = images.get_image_dask_data(self.format)
             else:
@@ -507,13 +523,13 @@ class ReadLif(_BioImageSceneReader):
                 scene_ch_names = [f"Ch {i}" for i in range(n_scene_ch)]
             list_images.append(arr)
             list_names.append(scene)
-            ll, iv, wr = self.get_laser_info(idx)
+            ll, iv, wr = self.get_laser_info(idx, _xml_root=xml_root)
             list_laser_lines.append(ll)
             list_intensities.append(iv)
             list_wave_ranges.append(wr)
             self._print_and_export_scene(
                 idx, len(scenes), scene, arr, scene_ch_names,
-                pixel_XY, pixel_Z, ti, bit_depth, ll, iv, wr,
+                scene_xy, scene_z, ti, bit_depth, ll, iv, wr,
             )
 
         return (
@@ -547,11 +563,12 @@ class ReadLif(_BioImageSceneReader):
         self._aics.set_scene(image_index)
         return self._aics.get_image_data(self.format)
 
-    def get_laser_info(self, image_index: int):
+    def get_laser_info(self, image_index: int, _xml_root=None):
         """Extract laser and spectral info for a scene from LIF XML metadata.
         
         Args:
             image_index: Zero-based scene index.
+            _xml_root: Optional pre-parsed XML root element to avoid re-reading file.
         
         Returns:
             tuple: (laser_lines, intensities, wave_ranges)
@@ -559,11 +576,14 @@ class ReadLif(_BioImageSceneReader):
                 - intensities (list[float]): Laser power percentages.
                 - wave_ranges (list[tuple]): Spectral windows as (start_nm, end_nm).
         """
-        try:
-            lif  = LifFile(self.path)
-            root = ET.fromstring(lif.xml_header)
-        except Exception:
-            return [], [], []
+        if _xml_root is not None:
+            root = _xml_root
+        else:
+            try:
+                lif  = LifFile(self.path)
+                root = ET.fromstring(lif.xml_header)
+            except Exception:
+                return [], [], []
         proj  = root.find('Element')
         parts = self._aics.scenes[image_index].split('/')
         elem  = proj
@@ -697,6 +717,9 @@ class ReadCzi(_BioImageSceneReader):
             list_time_intervals.append(ti)
 
             images.set_scene(idx)
+            sc_sizes = images.physical_pixel_sizes
+            scene_xy = float(abs(sc_sizes.Y or sc_sizes.X or 0)) or pixel_XY
+            scene_z = float(abs(sc_sizes.Z or 0)) or pixel_Z
             if self.lazy and not (self.save_tif or self.save_png):
                 arr = images.get_image_dask_data(self.format)
             else:
@@ -730,7 +753,7 @@ class ReadCzi(_BioImageSceneReader):
 
             self._print_and_export_scene(
                 idx, len(scenes), scene, arr, scene_ch_names,
-                pixel_XY, pixel_Z, ti, bit_depth, ll, iv, wr,
+                scene_xy, scene_z, ti, bit_depth, ll, iv, wr,
             )
 
         return (
@@ -4457,7 +4480,8 @@ class BigFISH():
                 - threshold: Detection threshold used.
         """
         # Setting the colormap
-        mpl.rc('image', cmap='viridis')
+        if self.show_plot or self.save_files:
+            mpl.rc('image', cmap='viridis')
         rna=self.image[:,:,:,self.channels_spots] # [Z,Y,X]
         
         # Calculating Sigma with  the parameters for the PSF.
@@ -4678,7 +4702,8 @@ class SpotDetection():
         use_maximum_projection: Use 2D max-projection. Defaults to False.
         calculate_intensity: Calculate spot intensities. Defaults to True.
         use_fixed_size_for_intensity_calculation: Use fixed spot size. Defaults to True.
-        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to True.
+        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to False.
+        snr_method: SNR calculation method ('disk_doughnut' or 'peak'). Defaults to 'disk_doughnut'.
     
     Note:
         The spot_type column contains the actual imaging channel number
@@ -4689,7 +4714,7 @@ class SpotDetection():
     def __init__(self,image,  channels_spots ,channels_cytosol,channels_nucleus, cluster_radius_nm=500,masks_complete_cells = None, masks_nuclei  = None, masks_cytosol_no_nuclei = None,
                 dataframe=None, image_counter=0, list_voxels=None, show_plot=True,image_name=None,save_all_images=True,display_spots_on_multiple_z_planes=False,
                 use_log_filter_for_spot_detection=True,threshold_for_spot_detection=None,save_files=True,yx_spot_size_in_px=None, z_spot_size_in_px=None, 
-                use_trackpy=False,use_maximum_projection=False,calculate_intensity=True,use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=True, reference_threshold=None, snr_method='peak',
+                use_trackpy=False,use_maximum_projection=False,calculate_intensity=True,use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=False, reference_threshold=None, snr_method='disk_doughnut',
                 decompose_dense_regions=False, decompose_alpha=0.3, decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2):
         if list_voxels is None:
             list_voxels = [500, 160]
@@ -4996,14 +5021,13 @@ class Intensity():
         use_max_projection: Use Z max-projection instead of exact Z slice. Defaults to False.
         optimize_spot_size: Search for optimal spot size (5-11 px). Slower. Defaults to False.
         allow_subpixel_repositioning: Search ±2px for better center. Defaults to False.
-        fast_gaussian_fit: Use moment-based (fast) vs full Gaussian fit. Defaults to True.
+        fast_gaussian_fit: Use moment-based (fast) vs full Gaussian fit. Defaults to False.
         snr_method: Method for calculating signal-to-noise ratio. Options:
-            - 'peak' (default): Uses the maximum pixel value in the spot region as signal.
-              This is the standard definition of SNR: (max_spot - mean_bg) / std_bg.
-              Recommended for most applications.
-            - 'disk_doughnut': Uses mean disk intensity as signal instead of peak value.
+            - 'disk_doughnut' (default): Uses mean disk intensity as signal instead of peak value.
               Calculates SNR as: (mean_disk - mean_bg) / std_bg.
               More robust when data is very noisy or spots are dim.
+            - 'peak': Uses the maximum pixel value in the spot region as signal.
+              This is the standard definition of SNR: (max_spot - mean_bg) / std_bg.
     
     Attributes:
         number_spots: Number of spots to measure.
@@ -5012,7 +5036,7 @@ class Intensity():
     
     def __init__(self, original_image, spot_size=5, array_spot_location_z_y_x=None, 
                  use_max_projection=False, optimize_spot_size=False, allow_subpixel_repositioning=False,
-                 fast_gaussian_fit=True, snr_method='peak'):
+                 fast_gaussian_fit=False, snr_method='disk_doughnut'):
         self.original_image = original_image
         if array_spot_location_z_y_x is None:
             self.array_spot_location_z_y_x = np.array([[0, 0, 0]])
@@ -5198,7 +5222,7 @@ class Intensity():
                 'offset': bg_val,
             }
 
-        def signal_to_noise_ratio(values_disk, values_donut, snr_method='peak'):
+        def signal_to_noise_ratio(values_disk, values_donut, snr_method='disk_doughnut'):
             """Calculate signal-to-noise ratio for a spot.
             
             Args:
@@ -5261,14 +5285,16 @@ class Intensity():
                     best_fit, best_size = self.optimize_spot_size_method(frame_data[:,:,i], orig_x, orig_y)
                     if best_fit is None:
                         best_size = self.spot_size[sp]
+                    fit_size = best_size
                 else:
-                    # Fast Path: Use 2D Moments for fast Sigma/Amplitude estimation
-                    best_size = self.spot_size[sp] + 2  # Add 2 pixels to ensure full spot coverage
-                    half = best_size // 2
-                    y_min = max(orig_y - half, 0)
-                    y_max = min(orig_y + half + 1, frame_data.shape[0])
-                    x_min = max(orig_x - half, 0)
-                    x_max = min(orig_x + half + 1, frame_data.shape[1])
+                    # Keep photometry aperture at spot_size while padding the PSF-fit crop by +2 px
+                    best_size = self.spot_size[sp]
+                    fit_size = self.spot_size[sp] + 2
+                    half_fit = fit_size // 2
+                    y_min = max(orig_y - half_fit, 0)
+                    y_max = min(orig_y + half_fit + 1, frame_data.shape[0])
+                    x_min = max(orig_x - half_fit, 0)
+                    x_max = min(orig_x + half_fit + 1, frame_data.shape[1])
                     spot_data = frame_data[y_min:y_max, x_min:x_max, i].astype(float)
                     
                     try:
@@ -5299,11 +5325,10 @@ class Intensity():
                 
                 # If using fast CoM/Moments AND repositioning is enabled, shift to nearest integer CoM
                 elif self.allow_subpixel_repositioning and not self.optimize_spot_size and best_fit is not None:
-                    # Convert local CoM to global coordinates
-                    # Note: recalculate bounds based on original coordinates used for the crop
-                    half = best_size // 2
-                    y_min_static = max(orig_y - half, 0)
-                    x_min_static = max(orig_x - half, 0)
+                    # Convert local CoM to global coordinates using the PSF-fit crop bounds
+                    half_fit = fit_size // 2
+                    y_min_static = max(orig_y - half_fit, 0)
+                    x_min_static = max(orig_x - half_fit, 0)
                     
                     global_com_x = x_min_static + best_fit['x_position']
                     global_com_y = y_min_static + best_fit['y_position']
@@ -5391,7 +5416,8 @@ class DataProcessing():
         number_color_channels: Number of channels. Defaults to None.
         use_maximum_projection: Use Z max-projection for intensity. Defaults to False.
         use_fixed_size_for_intensity_calculation: Fixed spot size. Defaults to True.
-        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to True.
+        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to False.
+        snr_method: SNR calculation method ('disk_doughnut' or 'peak'). Defaults to 'disk_doughnut'.
     
     Returns:
         pd.DataFrame: Columns include:
@@ -5406,7 +5432,7 @@ class DataProcessing():
             - intensity, intensity_snr: Spot measurements
     """
     
-    def __init__(self, clusters_and_spots, image, masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei,  channels_cytosol, channels_nucleus, yx_spot_size_in_px,  spot_type=0, dataframe =None,reset_cell_counter=False,image_counter=0,number_color_channels=None,use_maximum_projection=False,use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=True, snr_method='peak'):
+    def __init__(self, clusters_and_spots, image, masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei,  channels_cytosol, channels_nucleus, yx_spot_size_in_px,  spot_type=0, dataframe =None,reset_cell_counter=False,image_counter=0,number_color_channels=None,use_maximum_projection=False,use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=False, snr_method='disk_doughnut'):
         self.clusters_and_spots=clusters_and_spots
         self.channels_cytosol=channels_cytosol
         self.channels_nucleus=channels_nucleus
@@ -6128,7 +6154,7 @@ class ParticleTracking:
         remove_clusters: Remove spots in clusters. Defaults to False.
         maximum_spots_cluster: Max spots per cluster to keep. Defaults to None.
         min_length_trajectory: Minimum trajectory length. Defaults to 10.
-        threshold_for_spot_detection: Detection threshold. Defaults to 100.
+        threshold_for_spot_detection: Detection threshold. Defaults to None (auto).
         masks: Cell mask [Y, X] or [T, Y, X]. Defaults to None.
         masks_nuclei: Nucleus mask [Y, X] or [T, Y, X]. Defaults to None.
         masks_cytosol_no_nuclei: Cytosol mask [Y, X] or [T, Y, X]. Defaults to None.
@@ -6146,8 +6172,11 @@ class ParticleTracking:
         generate_random_particles: Generate random control spots. Defaults to False.
         number_of_random_particles_trajectories: Number of random trajectories.
         step_size_in_sec: Time step for trajectories. Defaults to 1.0.
-        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to True.
+        fast_gaussian_fit: Use moment-based PSF estimation. Defaults to False.
         verbose: Print progress messages. Defaults to False.
+        use_fixed_threshold: Compute frame-0 reference threshold for all frames. Defaults to True.
+        snr_method: SNR calculation method ('disk_doughnut' or 'peak'). Defaults to 'disk_doughnut'.
+        random_seed: Optional RNG seed for reproducible random-control spots. Defaults to None.
     
     Attributes:
         list_dfs_traj: List of DataFrames per channel with trajectory data.
@@ -6158,7 +6187,7 @@ class ParticleTracking:
     
     def __init__(self, image, channels_spots, list_voxels, channels_cytosol, channels_nucleus,
                  remove_clusters=False, maximum_spots_cluster=None, min_length_trajectory=10,
-                 threshold_for_spot_detection=100, masks=None, masks_nuclei=None, masks_cytosol_no_nuclei=None,
+                 threshold_for_spot_detection=None, masks=None, masks_nuclei=None, masks_cytosol_no_nuclei=None,
                  memory=0, yx_spot_size_in_px=5, z_spot_size_in_px=2,
                  cluster_radius_nm=None, link_particles=True, use_trackpy=False,
                  use_fixed_size_for_intensity_calculation=True, number_cores=None,
@@ -6166,8 +6195,8 @@ class ParticleTracking:
                  maximum_range_search_pixels=10, link_using_3d_coordinates=False,
                  neighbor_strategy='KDTree', generate_random_particles=False,
                  number_of_random_particles_trajectories=None, step_size_in_sec=1.0, 
-                 fast_gaussian_fit=True, verbose=False, use_fixed_threshold=False,
-                 snr_method='peak'):
+                 fast_gaussian_fit=False, verbose=False, use_fixed_threshold=True,
+                 snr_method='disk_doughnut', random_seed=None):
 
         self.verbose = verbose
         if len(image.shape) != 5:
@@ -6256,6 +6285,7 @@ class ParticleTracking:
         self.step_size_in_sec = float(step_size_in_sec)
         self.fast_gaussian_fit = fast_gaussian_fit
         self.use_fixed_threshold = use_fixed_threshold
+        self.random_seed = random_seed
 
     def _compute_reference_threshold(self):
         """Compute detection threshold from frame 0 for fixed-threshold mode.
@@ -6401,7 +6431,8 @@ class ParticleTracking:
                 if len(indices) == 0:
                     raise ValueError("The mask is empty; cannot generate random locations.")
                 replace = n_rand > len(indices)
-                chosen = indices[np.random.choice(len(indices), size=n_rand, replace=replace)]
+                rng = np.random.default_rng(self.random_seed)
+                chosen = indices[rng.choice(len(indices), size=n_rand, replace=replace)]
                 spot_id = 0
                 for i in range(n_rand):
                     y, x = chosen[i]
@@ -6444,7 +6475,8 @@ class ParticleTracking:
                 if len(indices) == 0:
                     raise ValueError("The mask is empty; cannot generate random locations.")
                 replace = n_rand > len(indices)
-                chosen = indices[np.random.choice(len(indices), size=n_rand, replace=replace)]
+                rng = np.random.default_rng(self.random_seed)
+                chosen = indices[rng.choice(len(indices), size=n_rand, replace=replace)]
                 spot_id = 0
                 for i in range(n_rand):
                     # Here, we expect each chosen element to have three values: (z, y, x)
@@ -6520,7 +6552,7 @@ class ParticleTracking:
             if self.NUMBER_OF_CORES <= 1 or T <= 1:
                 processed_frames = [process_frame(t) for t in range(T)]
             else:
-                processed_frames = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                processed_frames = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
                     delayed(process_frame)(t) for t in range(T)
                 )
             # Filter out None results and check for empty list
@@ -6585,7 +6617,7 @@ class ParticleTracking:
             if self.NUMBER_OF_CORES <= 1 or self.number_time_points <= 1:
                 dataframes = [process_time_point(i) for i in range(self.number_time_points)]
             else:
-                dataframes = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                dataframes = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
                     delayed(process_time_point)(i) for i in range(self.number_time_points)
                 )
             df_all = pd.concat(dataframes, ignore_index=True)

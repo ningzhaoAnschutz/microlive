@@ -459,8 +459,8 @@ Calculate spot intensities via disk-doughnut background subtraction or Gaussian 
 ```python
 __init__(original_image, spot_size=5, array_spot_location_z_y_x=None,
          use_max_projection=False, optimize_spot_size=False,
-         allow_subpixel_repositioning=False, fast_gaussian_fit=True,
-         snr_method='peak')
+         allow_subpixel_repositioning=False, fast_gaussian_fit=False,
+         snr_method='disk_doughnut')
 ```
 
 **Methods:** `calculate_intensity()`, `fit_2D_gaussian(data)`,
@@ -609,7 +609,8 @@ __init__(image, channels_spots, channels_cytosol, channels_nucleus,
          yx_spot_size_in_px=None, z_spot_size_in_px=None,
          use_trackpy=False, use_maximum_projection=False,
          calculate_intensity=True, use_fixed_size_for_intensity_calculation=True,
-         fast_gaussian_fit=True, reference_threshold=None)
+         fast_gaussian_fit=False, reference_threshold=None,
+         snr_method='disk_doughnut')
 ```
 
 **Methods:** `get_dataframe()`
@@ -623,7 +624,7 @@ Multi-frame spot detection and particle linking for time-lapse imaging.
 ```python
 __init__(image, channels_spots, list_voxels, channels_cytosol,
          channels_nucleus, remove_clusters=False, maximum_spots_cluster=None,
-         min_length_trajectory=10, threshold_for_spot_detection=100,
+         min_length_trajectory=10, threshold_for_spot_detection=None,
          masks=None, masks_nuclei=None, masks_cytosol_no_nuclei=None,
          memory=0, yx_spot_size_in_px=5, z_spot_size_in_px=2,
          cluster_radius_nm=None, link_particles=True, use_trackpy=False,
@@ -632,7 +633,8 @@ __init__(image, channels_spots, list_voxels, channels_cytosol,
          maximum_range_search_pixels=10, link_using_3d_coordinates=False,
          neighbor_strategy='KDTree', generate_random_particles=False,
          number_of_random_particles_trajectories=None, step_size_in_sec=1.0,
-         fast_gaussian_fit=True, verbose=False, use_fixed_threshold=False)
+         fast_gaussian_fit=False, verbose=False, use_fixed_threshold=True,
+         snr_method='disk_doughnut', random_seed=None)
 ```
 
 **Methods:** `run()`
@@ -662,7 +664,8 @@ __init__(clusters_and_spots, image, masks_complete_cells, masks_nuclei,
          yx_spot_size_in_px, spot_type=0, dataframe=None,
          reset_cell_counter=False, image_counter=0,
          number_color_channels=None, use_maximum_projection=False,
-         use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=True)
+         use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=False,
+         snr_method='disk_doughnut')
 ```
 
 **Methods:** `get_dataframe()`

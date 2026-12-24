@@ -987,8 +987,10 @@ class Metadata:
                 
                 write_subsection('Options')
                 write_attr('Use Fixed Threshold', 'use_fixed_threshold')
+                write_value('Threshold Units', 'raw_intensity')
                 write_attr('Use Fixed Spot Size for Intensity', 'use_fixed_size_for_intensity_calculation')
                 write_attr('Fast Gaussian Fit', 'fast_gaussian_fit')
+                write_attr('SNR Method', 'snr_method')
                 if self.use_maximum_projection:
                     write_value('Projection Mode', '2D Maximum Projection (Trackpy)')
                 else:
@@ -1009,7 +1011,7 @@ class Metadata:
                 if used_flags:
                     using_corrected = 'Mixed' if any(used_flags) and not all(used_flags) else ('Yes' if all(used_flags) else 'No')
                 else:
-                    using_corrected = 'Yes' if 'Corrected' in str(combo_text) else 'No'
+                    using_corrected = 'Yes' if ('Corrected' in str(combo_text) and bool(getattr(self, 'photobleaching_calculated', False))) else 'No'
                 write_value('Using Photobleaching Corrected Image', using_corrected)
                 
                 # MSD Results (from dedicated MSD tab)
@@ -2521,6 +2523,8 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
         self.tracking_channel = None
+        self._last_tracking_run_source_info = None
+        self._last_tracking_run_channel = None
         
         # Reset display parameters
         self.display_min_percentile = 1.0
@@ -2905,7 +2909,12 @@ class MicroLiveGUI(QMainWindow):
                 self.voxel_z_nm = val if ok else default_z
                 self.voxel_size_z_nm = self.voxel_z_nm
             elif "time increment" in field or "TimeIncrement" in field:
-                default_t = float(self.time_interval_value) if isinstance(self.time_interval_value, (int, float)) and self.time_interval_value is not None else 1.0
+                raw_dt = self.time_interval_value
+                try:
+                    parsed_dt = float(raw_dt) if raw_dt is not None else np.nan
+                except (TypeError, ValueError):
+                    parsed_dt = np.nan
+                default_t = parsed_dt if (np.isfinite(parsed_dt) and parsed_dt > 0) else 1.0
                 val, ok = QInputDialog.getDouble(
                     self,
                     "Missing Metadata",
@@ -3306,8 +3315,12 @@ class MicroLiveGUI(QMainWindow):
         elif T_new == 1:
             self.time_interval_value = None
 
+        self.source_image_stack = None
+        self.registered_image = None
+        self.corrected_image = None
+        self.segmentation_maxproj = None
+        gc.collect()
         self.image_stack = converted
-        # Update dimensions and channel count
         dims = self.image_stack.shape
         T = dims[0]
         C = dims[4] if len(dims) == 5 else dims[-1]
@@ -3387,6 +3400,12 @@ class MicroLiveGUI(QMainWindow):
         self.list_time_intervals = intervals
         self.time_interval_value = self.list_time_intervals[image_index]
         self.bit_depth = bd
+        self.source_image_stack = None
+        self.image_stack = None
+        self.registered_image = None
+        self.corrected_image = None
+        self.segmentation_maxproj = None
+        gc.collect()
         raw5d = reader.read_scene(image_index)
         # Multi-scene LIF/CZI files can mix objectives or Z sampling. Refresh
         # physical calibration from the newly active scene instead of retaining
@@ -5085,6 +5104,8 @@ class MicroLiveGUI(QMainWindow):
             QApplication.processEvents()
         
         try:
+            self.registered_image = None
+            gc.collect()
             reg = mi.Registration(
                 image=self.image_stack,
                 roi_bounds=self.registration_roi,
@@ -5342,7 +5363,7 @@ class MicroLiveGUI(QMainWindow):
         x, y = event.xdata, event.ydata
         
         # Get image dimensions to validate
-        image_to_use = self.get_current_image_source()
+        image_to_use = self.get_segmentation_image_source()
         if image_to_use is None:
             return
         
@@ -5444,7 +5465,7 @@ class MicroLiveGUI(QMainWindow):
             return
         
         # Get image dimensions
-        image_to_use = self.get_current_image_source()
+        image_to_use = self.get_segmentation_image_source()
         if image_to_use is None:
             return
         
@@ -5751,7 +5772,7 @@ class MicroLiveGUI(QMainWindow):
             diameter = int(diameter_input.value())
             model_name = model_input.currentText()
             num_masks = self.num_masks_slider.value()
-            image_to_use = self.get_current_image_source()
+            image_to_use = self.get_segmentation_image_source()
             selection_metric = 'max_cells_and_area' if opt_checkbox.isChecked() else None
 
             if (num_masks > 1 and
@@ -6496,7 +6517,7 @@ class MicroLiveGUI(QMainWindow):
         self.ax_segmentation.clear()
         
         # Get current image slice - use registered image if available
-        image_to_use = self.get_current_image_source()
+        image_to_use = self.get_segmentation_image_source()
         ch = self.segmentation_current_channel  # Use segmentation channel, not separate cellpose channel
         fr = self.segmentation_current_frame    # Use segmentation frame, not separate cellpose frame
         
@@ -6726,7 +6747,7 @@ class MicroLiveGUI(QMainWindow):
         """Execute watershed-based cell segmentation on the current image."""
         if self.image_stack is not None:
             # Use registered image if available
-            image_to_use = self.get_current_image_source()
+            image_to_use = self.get_segmentation_image_source()
             ch = self.segmentation_current_channel
             maxproj = self._ensure_segmentation_maxproj() if self.use_max_proj_for_segmentation else None
             if maxproj is not None:
@@ -6919,7 +6940,7 @@ class MicroLiveGUI(QMainWindow):
         """Lazily compute and cache T+Z max projection tied to the active image source."""
         if self.image_stack is None:
             return None
-        image_to_use = self.get_current_image_source()
+        image_to_use = self.get_segmentation_image_source()
         if image_to_use is None:
             return None
         src_key = (id(image_to_use), image_to_use.shape)
@@ -6996,7 +7017,7 @@ class MicroLiveGUI(QMainWindow):
         self.ax_segmentation.set_facecolor('black')
         if self.image_stack is not None:
             # Use registered image if available
-            image_to_use = self.get_current_image_source()
+            image_to_use = self.get_segmentation_image_source()
             ch = self.segmentation_current_channel
             # Choose image to display (temporal max projection vs current frame, then Z selection)
             maxproj = self._ensure_segmentation_maxproj() if self.use_max_proj_for_segmentation else None
@@ -8423,7 +8444,7 @@ class MicroLiveGUI(QMainWindow):
         ch = self.segmentation_current_channel
         
         # Use registered image if available (same as plot_segmentation)
-        image_to_use = self.get_current_image_source()
+        image_to_use = self.get_segmentation_image_source()
         
         # Choose image to display (temporal max projection vs current frame, then Z selection)
         maxproj = self._ensure_segmentation_maxproj() if self.use_max_proj_for_segmentation else None
@@ -9028,6 +9049,9 @@ class MicroLiveGUI(QMainWindow):
         self.edit_mode_active = False
         self.edit_working_mask = None
         self.edit_original_mask = None
+        self.edit_original_2d = None
+        self._original_cellpose_masks_cyto = None
+        self._original_cellpose_masks_nuc = None
         self.edit_current_mask_key = None
         self.edit_undo_stack = []
         # A fresh segmentation session always starts with Knife selected.
@@ -9200,6 +9224,8 @@ class MicroLiveGUI(QMainWindow):
 
         # Step 2: Determine which image to apply correction to
         image_for_correction = self.registered_image if self.registered_image is not None else self.image_stack
+        self.corrected_image = None
+        gc.collect()
 
         # Step 3: Apply correction using pre-calculated parameters from raw image
         correction_obj = mi.Photobleaching(
@@ -9515,6 +9541,9 @@ class MicroLiveGUI(QMainWindow):
         )
         self.canvas_photobleaching.draw()
         self.photobleaching_calculated = False
+        self.photobleaching_data = None
+        self.photobleaching_applied_to_source = None
+        self.photobleaching_fit_parameters_source = None
         self.corrected_image = None
         
         # Reset image source combo to "Original Image" in tracking tab
@@ -9653,6 +9682,12 @@ class MicroLiveGUI(QMainWindow):
             return []
 
         return df_list
+
+    def get_segmentation_image_source(self):
+        """Return image source for Tab 2 segmentation: registered if available, else original raw stack."""
+        if self.registered_image is not None:
+            return self.registered_image
+        return self.image_stack
 
     def get_current_image_source(self):
         """Returns the current image source in priority order: corrected > registered > original.
@@ -10382,6 +10417,8 @@ class MicroLiveGUI(QMainWindow):
             )
         # Compute threshold (user-selected or 99th percentile)
         threshold_value = self.user_selected_threshold if getattr(self, 'user_selected_threshold', None) is not None else np.percentile(image_to_use[:, :, :, :, self.current_channel].ravel(), 99)
+        if self.use_maximum_projection:
+            image_to_use = np.max(image_to_use, axis=1, keepdims=True)
         # Prepare masks for tracking (supports both Cellpose and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
         if masks_complete is None:
@@ -11604,6 +11641,8 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
         self.tracking_channel = None
+        self._last_tracking_run_source_info = None
+        self._last_tracking_run_channel = None
         self.df_tracking = pd.DataFrame()
         self.has_tracked = False
         self.detected_spots_frame = None
@@ -12342,6 +12381,8 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
         self.tracking_channel = None
+        self._last_tracking_run_source_info = None
+        self._last_tracking_run_channel = None
         self.has_tracked = False
         
         # Update tracked channels list widget if available
@@ -16552,6 +16593,10 @@ class MicroLiveGUI(QMainWindow):
                     fontsize=12, color='white', transform=ax.transAxes)
             self.canvas_colocalization.draw()
         self.colocalization_results = None
+        self.df_colocalization = None
+        self.df_manual_colocalization = None
+        self._verify_visual_sorted_crop = None
+        self.verify_distance_mean_crop = None
         # Strip colocalization columns from df_tracking on reset
         for col in ['is_colocalized', 'is_colocalized_distance']:
             if hasattr(self, 'df_tracking') and not self.df_tracking.empty and col in self.df_tracking.columns:
@@ -20443,6 +20488,9 @@ class MicroLiveGUI(QMainWindow):
             fig.savefig(file_path, dpi=300)
         except Exception as e:
             print(f"Failed to export manual colocalization image: {e}")
+        finally:
+            if 'fig' in locals():
+                fig.clear()
 
     def _export_manual_colocalization_data_to_csv(self, out_path: Path):
         source_kind, _ = self._resolve_active_manual_colocalization_source()
@@ -20627,7 +20675,9 @@ class MicroLiveGUI(QMainWindow):
         mem = self.memory_input.value() if hasattr(self, 'memory_input') else self.memory
         
         # Thresholds
-        thresh_spot = self.threshold_slider.value() if hasattr(self, 'threshold_slider') else self.threshold_spot_detection
+        thresh_spot = getattr(self, 'user_selected_threshold', None)
+        if thresh_spot is None:
+            thresh_spot = getattr(self, 'threshold_spot_detection', None)
         
         # Correlation Settings
         # Read radio buttons directly to ensure accuracy
@@ -20727,6 +20777,7 @@ class MicroLiveGUI(QMainWindow):
             use_fixed_threshold=self.use_fixed_threshold,
             use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
             fast_gaussian_fit=self.fast_gaussian_fit,
+            snr_method=self.snr_method,
             
             # Updated Correlation Params (Values)
             correlation_fit_type=corr_fit,

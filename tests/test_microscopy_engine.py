@@ -865,3 +865,125 @@ def test_cross_correlation_handles_unequal_trajectory_counts():
         assert arr_e.shape[0] == 0
         assert dwell_e is None
         assert len(mean_e) == len(lags_e) == len(err_e)
+
+
+def test_aligned_engine_defaults_match_gui():
+    """Engine defaults across SpotDetection, Intensity, DataProcessing, and ParticleTracking match GUI."""
+    import inspect
+
+    sd_params = inspect.signature(mi.SpotDetection.__init__).parameters
+    int_params = inspect.signature(mi.Intensity.__init__).parameters
+    dp_params = inspect.signature(mi.DataProcessing.__init__).parameters
+    pt_params = inspect.signature(mi.ParticleTracking.__init__).parameters
+
+    assert sd_params["fast_gaussian_fit"].default is False
+    assert sd_params["snr_method"].default == "disk_doughnut"
+    assert int_params["fast_gaussian_fit"].default is False
+    assert int_params["snr_method"].default == "disk_doughnut"
+    assert dp_params["fast_gaussian_fit"].default is False
+    assert dp_params["snr_method"].default == "disk_doughnut"
+    assert pt_params["fast_gaussian_fit"].default is False
+    assert pt_params["snr_method"].default == "disk_doughnut"
+    assert pt_params["use_fixed_threshold"].default is True
+    assert pt_params["threshold_for_spot_detection"].default is None
+    assert pt_params["random_seed"].default is None
+
+
+def test_intensity_decouples_fit_padding_from_photometry_aperture():
+    """P1.1 Option A: disk-doughnut photometry uses spot_size (5x5), not spot_size + 2 (7x7)."""
+    vol = np.full((1, 25, 25, 1), 100.0, dtype=np.float32)
+    yy, xx = np.mgrid[:25, :25]
+    # Pure Gaussian spot centered at (12, 12)
+    vol[0, :, :, 0] += 1000.0 * np.exp(-((yy - 12) ** 2 + (xx - 12) ** 2) / (2.0 * 1.4 ** 2))
+    spots = np.array([[0, 12, 12]])
+
+    # Exact 5x5 disk (10..15) and 7x7 outer doughnut (9..16 minus disk)
+    disk = vol[0, 10:15, 10:15, 0]
+    outer = vol[0, 9:16, 9:16, 0]
+    dmask = np.ones(outer.shape, dtype=bool)
+    dmask[1:6, 1:6] = False
+    donut = outer[dmask]
+    expected_int = float(np.mean(disk) - np.mean(donut))
+    expected_snr_dd = float(expected_int / np.std(donut))
+
+    calc = mi.Intensity(
+        original_image=vol,
+        array_spot_location_z_y_x=spots,
+        spot_size=4,  # integer half=2 -> 5x5 disk (10..15), matching SpotDetection int(spot_diameter)
+        use_max_projection=True,
+        fast_gaussian_fit=False,
+        snr_method="disk_doughnut",
+    )
+    intensities, _, snr, _, _, amp, sigma, total_int = calc.calculate_intensity()
+    assert abs(float(intensities[0, 0]) - expected_int) < 1e-2
+    assert abs(float(snr[0, 0]) - expected_snr_dd) < 1e-2
+    assert abs(float(total_int[0, 0]) - float(np.sum(disk))) < 1e-1
+    assert np.isfinite(amp[0, 0]) and amp[0, 0] > 900.0
+    assert np.isfinite(sigma[0, 0]) and 1.2 < sigma[0, 0] < 1.6
+
+
+def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
+    """random_seed makes random controls reproducible, and number_cores>1 uses threads (no child processes)."""
+    import psutil
+
+    rng = np.random.default_rng(123)
+    img = rng.normal(500.0, 10.0, size=(3, 1, 32, 32, 1)).astype(np.float32)
+    mask = np.zeros((32, 32), dtype=np.int32)
+    mask[4:28, 4:28] = 1
+
+    def _run_rand(seed, cores=1):
+        dfs, _ = mi.ParticleTracking(
+            image=img,
+            channels_spots=[0],
+            masks=mask,
+            list_voxels=[300.0, 130.0],
+            channels_cytosol=[0],
+            channels_nucleus=[None],
+            use_maximum_projection=True,
+            link_particles=False,
+            generate_random_particles=True,
+            number_of_random_particles_trajectories=15,
+            random_seed=seed,
+            number_cores=cores,
+        ).run()
+        return dfs[0]
+
+    proc = psutil.Process()
+    before_children = {c.pid for c in proc.children(recursive=True)}
+    df1 = _run_rand(seed=42, cores=2)
+    after_children = {c.pid for c in proc.children(recursive=True)}
+    df2 = _run_rand(seed=42, cores=1)
+
+    assert len(after_children - before_children) == 0
+    pd.testing.assert_frame_equal(df1, df2)
+
+
+def test_read_lif_get_laser_info_accepts_preparsed_xml_root():
+    """ReadLif.get_laser_info reuses pre-parsed XML root without re-opening the LIF file."""
+    import xml.etree.ElementTree as ET
+    from types import SimpleNamespace
+
+    xml_str = (
+        '<LMSDataContainerHeader>'
+        '<Element Name="Project"><Children>'
+        '<Element Name="TileScan 1"><Children>'
+        '<Element Name="Position 1">'
+        '<ChannelProperty><Key>SequentialSettingIndex</Key><Value>1</Value></ChannelProperty>'
+        '<Attachment Name="HardwareSetting"><LDM_Block_Sequential_List>'
+        '<ATLConfocalSettingDefinition><Aotf>'
+        '<LaserLineSetting LaserLine="488" IntensityDev="2.5" />'
+        '</Aotf></ATLConfocalSettingDefinition>'
+        '</LDM_Block_Sequential_List></Attachment>'
+        '</Element></Children></Element></Children></Element>'
+        '<ATLConfocalSettingDefinition><Spectro>'
+        '<MultiBand TargetWaveLengthBegin="500" TargetWaveLengthEnd="550" />'
+        '</Spectro></ATLConfocalSettingDefinition>'
+        '</LMSDataContainerHeader>'
+    )
+    reader = mi.ReadLif.__new__(mi.ReadLif)
+    reader.path = "/nonexistent/must_not_open.lif"
+    reader._aics = SimpleNamespace(scenes=["TileScan 1/Position 1"])
+    ll, iv, wr = reader.get_laser_info(0, _xml_root=ET.fromstring(xml_str))
+    assert ll == [488]
+    assert iv == [2.5]
+    assert wr == [(500, 550)]
