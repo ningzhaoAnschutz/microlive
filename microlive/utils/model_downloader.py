@@ -66,15 +66,27 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
     
     file_size = None
     
-    # Handle SSL certificate verification issues
-    ssl_context = ssl.create_default_context()
-    ssl_context.check_hostname = False
-    ssl_context.verify_mode = ssl.CERT_NONE
-    
+    # Verify HTTPS certificates by default; only fall back if verification fails.
+    try:
+        import certifi
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ssl_context = ssl.create_default_context()
+
     try:
         u = urlopen(url, context=ssl_context)
     except URLError as e:
-        raise URLError(f"Failed to connect to {url}: {e}")
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            logger.warning("SSL certificate verification failed; retrying with unverified context.")
+            unverified = ssl.create_default_context()
+            unverified.check_hostname = False
+            unverified.verify_mode = ssl.CERT_NONE
+            try:
+                u = urlopen(url, context=unverified)
+            except URLError as e2:
+                raise URLError(f"Failed to connect to {url}: {e2}")
+        else:
+            raise URLError(f"Failed to connect to {url}: {e}")
     
     meta = u.info()
     if hasattr(meta, "getheaders"):

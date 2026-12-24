@@ -497,7 +497,7 @@ def process_single_image(
     )
 
     mi.Plots().plot_images(
-        image_ZYXC=tested_image[0],
+        image=tested_image[0],
         figsize=(12, 5),
         show_plot=show_plot,
         use_maximum_projection=True,
@@ -699,7 +699,7 @@ def process_single_image(
     )
     plot_name_original_image_and_tracks = results_folder.joinpath('original_image_tracking.png')
     mi.Plots().plot_images(
-        image_ZYXC=corrected_image[0],
+        image=corrected_image[0],
         df=df_tracking,
         masks=masks,
         show_trajectories=True,

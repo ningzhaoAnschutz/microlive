@@ -1235,7 +1235,7 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
         params_single, _ = curve_fit(frap_model_single_exp, time, intensity, p0=p0_single)
         flag_single = True
         t_half_single = np.log(2)/params_single[2]
-    except:
+    except Exception:
         params_single = [np.nan, np.nan, np.nan]
         t_half_single = np.nan
     try:
@@ -1243,7 +1243,7 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
         flag_double = True
         t_half_double_1st_process = np.log(2)/params_double[2]
         t_half_double_2nd_process = np.log(2)/params_double[4]
-    except:
+    except Exception:
         params_double = [np.nan, np.nan, np.nan, np.nan, np.nan]
         t_half_double_1st_process = np.nan
         t_half_double_2nd_process = np.nan
@@ -1326,7 +1326,7 @@ def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None
             flag_single = True
             t_half_single = np.nan
             params_single = [np.nan, np.nan, np.nan]
-    except:
+    except Exception:
         params_single = [np.nan, np.nan, np.nan]
         t_half_single = np.nan
     try:
@@ -1334,7 +1334,7 @@ def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None
         flag_double = True
         t_half_double_1st_process = params_double[1]
         t_half_double_2nd_process = params_double[2]
-    except:
+    except Exception:
         params_double = [np.nan, np.nan, np.nan, np.nan]
         t_half_double_1st_process = np.nan
         t_half_double_2nd_process = np.nan

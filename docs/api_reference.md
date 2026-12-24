@@ -1006,5 +1006,5 @@ Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
 
 | Symbol | Description |
 | --- | --- |
-| `FrameRange` | Immutable active frame-range selection (`start_frame`, `end_frame`, `total_frames`, `full()`, `from_bounds()`, `apply()`) |
+| `FrameRange` | Immutable active frame-range selection (`source_total_frames`, `start`, `end`, `stop`, `count`, `is_full`, `full_range()`, `slice_for_source_stack()`, `signature()`) |
 | `is_full_selection(frame_range)` | Return True if `frame_range` is `None` or spans the entire movie |

@@ -2832,14 +2832,6 @@ class Cellpose():
     def __init__(self, image:np.ndarray, num_iterations:int = 3, channels:list = None, diameter:float = 120, model_type:str = 'cyto3', selection_method:str = 'max_cells_and_area', NUMBER_OF_CORES:int=1,pretrained_model=None,selection_metric='max_cells'):
         if channels is None:
             channels = [0, 0]
-        def preprocess_image(image):
-            image = exposure.rescale_intensity(image)            # Enhance contrast
-            image = exposure.equalize_adapthist(image)
-            image =  Utilities().convert_to_int8( image, rescale=True, min_percentile=0.05, max_percentile=99.95, padding_zeros=False) #Utilities().convert_to_int8(image)
-            return image
-
-        # Apply preprocessing before segmentation
-        self.image = preprocess_image(image)
         self.image = image
         self.num_iterations = num_iterations
         self.minimum_flow_threshold = 0.0
@@ -2850,12 +2842,9 @@ class Cellpose():
         self.selection_method = selection_method # options are 'max_area' or 'max_cells'
         self.NUMBER_OF_CORES = NUMBER_OF_CORES
         self.default_flow_threshold = 0.4 # default is 0.4
-        self.optimization_parameter = np.unique(  np.round(np.linspace(self.minimum_flow_threshold, self.maximum_flow_threshold, self.num_iterations), 2) )
         self.MINIMUM_CELL_AREA = np.pi*(diameter/4)**2 #1000  # using half of the diameter to calculate area.
         self.BATCH_SIZE = 80
         self.pretrained_model=pretrained_model
-        self.minimun_diameter_ratio = 0.5
-        self.maximum_diameter_ratio = 2.5
     
     def calculate_masks(self):
         """Run Cellpose segmentation with optional parameter optimization.
@@ -5899,7 +5888,7 @@ class DataProcessing():
         def mask_selector(mask,calculate_centroid= True):
             mask_area = np.count_nonzero(mask)
             if calculate_centroid == True and mask_area > 0:
-                coords = ndimage.measurements.center_of_mass(mask)
+                coords = ndimage.center_of_mass(mask)
                 if len(coords) >= 2:
                     centroid_y, centroid_x = coords[-2], coords[-1]
                 else:
@@ -6248,7 +6237,11 @@ class DataProcessing():
                 #new_dataframe[spot_size_col] = np.round( 2.355 * new_dataframe[sigma_col],4)
                 new_dataframe[spot_size_col] = (fwhm_factor * new_dataframe[sigma_col]).round(4)
             # Continue with any further processing or type casting if needed
-            df = pd.concat([df, new_dataframe], ignore_index=True)
+            if df.empty:
+                extra_cols = [c for c in new_dataframe.columns if c not in df.columns]
+                df = new_dataframe.reindex(columns=list(df.columns) + extra_cols).reset_index(drop=True)
+            else:
+                df = pd.concat([df, new_dataframe], ignore_index=True)
             
             new_dtypes = {'image_id':'Int64', 'cell_id':'Int64', 'spot_id':'Int64','is_nuc':'Int64','is_cluster':'Int64','nuc_loc_y':'Int64', 'nuc_loc_x':'Int64','cyto_loc_y':'Int64', 'cyto_loc_x':'Int64','nuc_area_px':'Int64','cyto_area_px':'Int64', 'cell_area_px':'Int64','cluster_size':'Int64','spot_type':'Int64','is_cell_fragmented':'Int64'} # 'x':int,'y':int,'z':int,
             df = df.astype(new_dtypes)
@@ -9139,7 +9132,6 @@ class Utilities():
                     counter=0
                     for i in range(number_of_fov):
                         list_files_names.append(  list_files_names_all_fov[k].split(".")[0]+'_img_'+str(k)+'_fov_'+str(i) +'.tif' )
-                        temp_image_fov = np.zeros((number_elements_on_fov,y_shape, x_shape))
                         temp_image_fov = image_all_fov[counter*number_elements_on_fov:number_elements_on_fov*(counter+1),:,:]
                         temp_image = np.zeros((number_z_slices,y_shape, x_shape,number_color_channels))
                         for ch in range(number_color_channels):

@@ -110,7 +110,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
             try:
                 list_dataframes_trajectories, _ = mi.ParticleTracking (image=image_TZYXC,channels_spots= [channel_for_tracking], masks=masks, memory=MEMORY ,list_voxels=list_voxels,list_psfs=list_psfs, channels_cytosol=channels_cytosol,channels_nucleus=channels_nucleus,min_length_trajectory=MIN_LEN_TRAJECTORY,threshold_for_spot_detection=threshold_tracking,yx_spot_size_in_px=SPOT_SIZE_PX,maximum_spots_cluster=maximum_spots_cluster).run()    
                 df_tracking= list_dataframes_trajectories[0]    
-            except:
+            except Exception:
                 df_tracking = pd.DataFrame()
             if df_tracking.empty:
                 list_quality_text.append(list_images_names[selected_image] + '    Rejected : No spots detected')
@@ -141,7 +141,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     max_time_projection_title = ''
                     selected_time = 0
                 suptitle = 'Image: ' + data_folder_path.stem[:16]+'- '+list_images_names[selected_image] +' - Cell_ID: '+ str(selected_image) + max_time_projection_title
-                mi.Plots().plot_images(image_ZYXC=image_to_plot, df=df_tracking, masks=masks,figsize=(14, 3), show_trajectories=True, suptitle=suptitle,show_plot=True,selected_time=selected_time, use_maximum_projection=True, use_gaussian_filter=True,cmap='binary',min_max_percentile=[0.01,99.2],show_gird=False,save_plots=True,plot_name=plot_name_original_image_spots)
+                mi.Plots().plot_images(image=image_to_plot, df=df_tracking, masks=masks,figsize=(14, 3), show_trajectories=True, suptitle=suptitle,show_plot=True,selected_time=selected_time, use_maximum_projection=True, use_gaussian_filter=True,cmap='binary',min_max_percentile=[0.01,99.2],show_gird=False,save_plots=True,plot_name=plot_name_original_image_spots)
                 # crops
                 selected_field = 'snr'  # options are: psf_sigma, snr, 'spot_int'
                 plot_name_selected_field = results_folder.joinpath('spots_'+selected_field+'.png')
