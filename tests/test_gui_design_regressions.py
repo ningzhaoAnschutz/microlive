@@ -1837,3 +1837,88 @@ def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch)
     non_empty_collections = [c for c in design_window.ax_tracking.collections if len(c.get_offsets()) > 0]
     assert non_empty_collections
     assert all(float(c.get_linewidths()[0]) >= 1.1 for c in non_empty_collections)
+
+
+def test_cross_platform_gui_visual_quality_invariants(qapp):
+    """Verify dark/light visual quality, Export checkboxes, toolbar icons, and clipped-text guards."""
+    from PyQt5.QtGui import QPalette
+    from PyQt5.QtWidgets import QCheckBox
+
+    win = GUI(icon_path=get_aurora_app_icon_path())
+    try:
+        win.resize(1440, 900)
+        win.show()
+        qapp.processEvents()
+
+        # 1. No ghost checkboxes in #exportTable even BEFORE DeferredDelete runs
+        win.tabs.setCurrentIndex(11)
+        qapp.processEvents()
+        visible_cbs = [
+            cb for cb in win.export_table.findChildren(QCheckBox)
+            if cb.isVisibleTo(win.export_table)
+        ]
+        assert len(visible_cbs) == 23
+        assert win.export_table.cellWidget(0, 1).objectName() == "exportCheckboxHolder"
+
+        # 2. Dark figure facecolors on startup and after resets
+        for fig_attr in ("figure_photobleaching", "figure_colocalization", "figure_threshold_hist"):
+            rgb = getattr(win, fig_attr).patch.get_facecolor()[:3]
+            assert max(rgb) < 0.15, f"{fig_attr} patch too bright on startup: {rgb}"
+        win.reset_photobleaching_tab()
+        win.reset_colocalization_tab()
+        for fig_attr in ("figure_photobleaching", "figure_colocalization"):
+            rgb = getattr(win, fig_attr).patch.get_facecolor()[:3]
+            assert max(rgb) < 0.15, f"{fig_attr} patch too bright after reset: {rgb}"
+
+        # 3. Time Course title stays completely inside figure bounds after reset
+        win.tabs.setCurrentIndex(7)
+        qapp.processEvents()
+        win.reset_time_course_tab()
+        win.canvas_time_course.draw()
+        renderer = win.canvas_time_course.get_renderer()
+        title_bbox = win.ax_time_course.title.get_window_extent(renderer=renderer)
+        fig_bbox = win.figure_time_course.bbox
+        assert title_bbox.y1 <= fig_bbox.y1 + 1.0, (
+            f"Time Course title clipped at top: title_y1={title_bbox.y1}, fig_y1={fig_bbox.y1}"
+        )
+        assert title_bbox.y0 >= fig_bbox.y0 - 1.0
+
+        # 4. manual_status_label does not collapse on macOS CoreText shaping
+        win.tabs.setCurrentIndex(2)
+        win.segmentation_method_tabs.setCurrentIndex(2)
+        qapp.processEvents()
+        assert win.manual_status_label.sizeHint().width() >= 120
+
+        # 5. themeToggle fits its label and applyTheme updates QPalette + toolbar icon tint
+        assert win.themeToggle.width() >= win.themeToggle.sizeHint().width()
+        toolbar = next(iter(win.compact_canvas_toolbars.values()))
+        first_btn = toolbar.tool_buttons[0]
+
+        def _mean_visible_rgb(icon):
+            img = icon.pixmap(32, 32).toImage()
+            vals = []
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    col = img.pixelColor(x, y)
+                    if col.alpha() > 128:
+                        vals.append((col.red() + col.green() + col.blue()) / 3.0)
+            assert vals, "Toolbar icon has no opaque pixels"
+            return float(np.mean(vals))
+
+        win.applyTheme(False)
+        qapp.processEvents()
+        assert qapp.palette().color(QPalette.Window).lightness() > 200
+        light_icon_lum = _mean_visible_rgb(first_btn.icon())
+        assert light_icon_lum < 120, f"Light-mode toolbar icon too bright: {light_icon_lum}"
+
+        win.applyTheme(True)
+        qapp.processEvents()
+        assert qapp.palette().color(QPalette.Window).lightness() < 60
+        dark_icon_lum = _mean_visible_rgb(first_btn.icon())
+        assert dark_icon_lum > 150, f"Dark-mode toolbar icon too dark: {dark_icon_lum}"
+    finally:
+        win.close()
+        win.deleteLater()
+        plt.close("all")
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        qapp.processEvents()

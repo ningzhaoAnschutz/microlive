@@ -47,6 +47,7 @@ from PyQt5.QtGui import (
     QIcon,
     QImage,
     QKeySequence,
+    QPainter,
     QPixmap,
     QPalette,
     QColor,
@@ -4000,7 +4001,7 @@ class MicroLiveGUI(QMainWindow):
         
         z_label_top_display = QLabel("Z")
         z_label_top_display.setAlignment(Qt.AlignCenter)
-        z_label_top_display.setStyleSheet("color: white; font-weight: bold; font-size: 10px;")
+        z_label_top_display.setStyleSheet("font-weight: bold; font-size: 10px;")
         z_slider_layout_display.addWidget(z_label_top_display)
         
         # Initialize the vertical Z-plane slider
@@ -4488,8 +4489,9 @@ class MicroLiveGUI(QMainWindow):
         
         # --- Workflow Instructions ---
         instructions_frame = QFrame()
+        instructions_frame.setObjectName("regInstructionsFrame")
         instructions_frame.setStyleSheet("""
-            QFrame {
+            QFrame#regInstructionsFrame {
                 background-color: #2a2a3a;
                 border: 1px solid #444;
                 border-radius: 6px;
@@ -5269,7 +5271,7 @@ class MicroLiveGUI(QMainWindow):
                 self.manual_status_label.setText(f"✓ Mask active: {n_pixels:,} pixels")
                 self.manual_status_label.setStyleSheet("color: #00cc66; font-weight: bold;")
             elif n_points == 0:
-                self.manual_status_label.setText("ℹ️ Click on image to place polygon vertices")
+                self.manual_status_label.setText("Click on image to place polygon vertices")
                 self.manual_status_label.setStyleSheet("color: #888888; font-style: italic;")
             elif n_points < 3:
                 self.manual_status_label.setText(f"🔷 {n_points} point(s) - need at least 3 for polygon")
@@ -7040,7 +7042,7 @@ class MicroLiveGUI(QMainWindow):
         
         z_label_top = QLabel("Z")
         z_label_top.setAlignment(Qt.AlignCenter)
-        z_label_top.setStyleSheet("color: white; font-weight: bold;")
+        z_label_top.setStyleSheet("font-weight: bold; font-size: 10px;")
         z_slider_layout.addWidget(z_label_top)
         
         self.segmentation_z_slider = QSlider(Qt.Vertical)
@@ -7128,8 +7130,9 @@ class MicroLiveGUI(QMainWindow):
         
         # Instructions panel with rich styling
         instructions_frame = QFrame()
+        instructions_frame.setObjectName("manualInstructionsFrame")
         instructions_frame.setStyleSheet("""
-            QFrame {
+            QFrame#manualInstructionsFrame {
                 background-color: #2a2a3a;
                 border: 1px solid #444;
                 border-radius: 6px;
@@ -7200,7 +7203,7 @@ class MicroLiveGUI(QMainWindow):
         manual_tab_layout.addLayout(button_layout)
         
         # Status label
-        self.manual_status_label = QLabel("ℹ️ Click on image to place polygon vertices")
+        self.manual_status_label = QLabel("Click on image to place polygon vertices")
         self.manual_status_label.setStyleSheet("color: #888888; font-size: 11px; font-style: italic;")
         manual_tab_layout.addWidget(self.manual_status_label)
         
@@ -8888,7 +8891,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'btn_finish_polygon'):
             self.btn_finish_polygon.setEnabled(False)
         if hasattr(self, 'manual_status_label'):
-            self.manual_status_label.setText("ℹ️ Click on image to place polygon vertices")
+            self.manual_status_label.setText("Click on image to place polygon vertices")
             self.manual_status_label.setStyleSheet("color: #888888; font-style: italic;")
 
     def reset_cellpose_tab(self):
@@ -9115,6 +9118,7 @@ class MicroLiveGUI(QMainWindow):
 
     def plot_photobleaching(self):
         self.figure_photobleaching.clear()
+        self.figure_photobleaching.patch.set_facecolor('black')
         if not self.photobleaching_calculated:
             ax = self.figure_photobleaching.add_subplot(111)
             ax.set_facecolor('black')
@@ -9287,6 +9291,17 @@ class MicroLiveGUI(QMainWindow):
         
         # Main figure for photobleaching
         self.figure_photobleaching = Figure()
+        self.figure_photobleaching.patch.set_facecolor('black')
+        ax_pb = self.figure_photobleaching.add_subplot(111)
+        ax_pb.set_facecolor('black')
+        ax_pb.axis('off')
+        ax_pb.text(
+            0.5, 0.5, 'No photobleaching correction applied.',
+            horizontalalignment='center',
+            verticalalignment='center',
+            fontsize=12, color='white',
+            transform=ax_pb.transAxes
+        )
         self.canvas_photobleaching = FigureCanvas(self.figure_photobleaching)
         photobleaching_layout.addWidget(self.canvas_photobleaching)
         
@@ -9305,6 +9320,7 @@ class MicroLiveGUI(QMainWindow):
 
     def reset_photobleaching_tab(self):
         self.figure_photobleaching.clear()
+        self.figure_photobleaching.patch.set_facecolor('black')
         self.ax_photobleaching = self.figure_photobleaching.add_subplot(111)
         self.ax_photobleaching.set_facecolor('black')
         self.ax_photobleaching.axis('off')
@@ -11565,7 +11581,7 @@ class MicroLiveGUI(QMainWindow):
         
         z_label_top_tracking = QLabel("Z")
         z_label_top_tracking.setAlignment(Qt.AlignCenter)
-        z_label_top_tracking.setStyleSheet("color: white; font-weight: bold; font-size: 10px;")
+        z_label_top_tracking.setStyleSheet("font-weight: bold; font-size: 10px;")
         z_slider_layout_tracking.addWidget(z_label_top_tracking)
         
         # Initialize vertical Z-plane slider for tracking visualization
@@ -11817,16 +11833,18 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_threshold_hist.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.canvas_threshold_hist.setMaximumHeight(160)
         self.canvas_threshold_hist.setMinimumHeight(116)
-        # Initialize threshold histogram as blank black panel
+        # Initialize threshold histogram as blank dark panel
         self.figure_threshold_hist.clear()
+        self.figure_threshold_hist.patch.set_facecolor('#15161b')
         self.ax_threshold_hist = self.figure_threshold_hist.add_subplot(111)
-        self.ax_threshold_hist.set_facecolor('black')
+        self.ax_threshold_hist.set_facecolor('#1c1d24')
         self.ax_threshold_hist.axis('off')
         self.canvas_threshold_hist.draw()
         threshold_layout.addWidget(self.canvas_threshold_hist)
         
         # Instructional label with threshold value
         slider_instruction_container = QWidget()
+        slider_instruction_container.setObjectName("transparentContainer")
         slider_instruction_layout = QHBoxLayout(slider_instruction_container)
         slider_instruction_layout.setContentsMargins(0, 4, 0, 2)
         slider_instruction_layout.setSpacing(6)
@@ -12035,6 +12053,7 @@ class MicroLiveGUI(QMainWindow):
         
         # List widget to show tracked channels
         self.tracked_channels_list = QListWidget()
+        self.tracked_channels_list.setObjectName("trackedChannelsList")
         self.tracked_channels_list.setMaximumHeight(100)
         self.tracked_channels_list.setStyleSheet("""
             QListWidget {
@@ -13926,6 +13945,7 @@ class MicroLiveGUI(QMainWindow):
         # Tracking channel filter (first/prominent - single channel only)
         tracking_ch_label = QLabel("Tracking Ch:")
         self.time_course_tracking_channel_combo = QComboBox()
+        self.time_course_tracking_channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         # Will be populated on tab switch with tracked channels (no "All" option for multi-cell)
         controls_layout.addWidget(tracking_ch_label)
         controls_layout.addWidget(self.time_course_tracking_channel_combo)
@@ -14038,12 +14058,20 @@ class MicroLiveGUI(QMainWindow):
         self.ax_time_course.xaxis.label.set_color('white')
         self.ax_time_course.yaxis.label.set_color('white')
         self.ax_time_course.title.set_color('white')
+        self.ax_time_course.set_title('Intensity of Spots', fontsize=10, color='white')
+        self.ax_time_course.set_xlabel('Time (s)', color='white')
+        self.ax_time_course.set_ylabel('Intensity (au)', color='white')
         self.ax_time_course.grid(True, which='both', color='gray', linestyle='--', linewidth=0.1)
         self.figure_time_course.tight_layout()
 
     def reset_time_course_tab(self):
+        self.figure_time_course.patch.set_facecolor('black')
         self.ax_time_course.clear()
         self.ax_time_course.set_facecolor('black')
+        self.ax_time_course.tick_params(colors='white', which='both')
+        for spine in self.ax_time_course.spines.values():
+            spine.set_color('white')
+        self.ax_time_course.grid(True, which='both', color='gray', linestyle='--', linewidth=0.1)
         self.ax_time_course.set_title('Intensity of Spots', fontsize=10, color='white')
         self.ax_time_course.set_xlabel('Time (s)', color='white')
         self.ax_time_course.set_ylabel('Intensity (au)', color='white')
@@ -14053,6 +14081,7 @@ class MicroLiveGUI(QMainWindow):
             fontsize=12, color='white',
             transform=self.ax_time_course.transAxes
         )
+        self.figure_time_course.tight_layout()
         self.canvas_time_course.draw()
 
     def plot_intensity_time_course(self):
@@ -16238,6 +16267,7 @@ class MicroLiveGUI(QMainWindow):
         # === Reset Visual (ML/Intensity) sub-tab ===
         if hasattr(self, 'figure_colocalization'):
             self.figure_colocalization.clear()
+            self.figure_colocalization.patch.set_facecolor('black')
             ax = self.figure_colocalization.add_subplot(111)
             ax.set_facecolor('black')
             ax.axis('off')
@@ -16475,6 +16505,7 @@ class MicroLiveGUI(QMainWindow):
                 pass
         self.ax_inset = None
         self.figure_colocalization.clear()
+        self.figure_colocalization.patch.set_facecolor('black')
         if self.colocalization_results:
             self.display_colocalization_results(
                 self.colocalization_results['mean_crop_filtered'],
@@ -16606,6 +16637,7 @@ class MicroLiveGUI(QMainWindow):
         trackingChannelGroup = QGroupBox("Tracking Channel")
         trackingChLayout = QHBoxLayout(trackingChannelGroup)
         self.colocalization_tracking_channel_combo = QComboBox()
+        self.colocalization_tracking_channel_combo.setMinimumWidth(150)
         # Will be populated on tab switch with tracked channels
         trackingChLayout.addWidget(self.colocalization_tracking_channel_combo)
         top_row_layout.addWidget(trackingChannelGroup)
@@ -16712,7 +16744,16 @@ class MicroLiveGUI(QMainWindow):
         percell_layout.addWidget(self.coloc_percell_table)
         layout.addWidget(self.coloc_percell_group)
         
-        self.figure_colocalization = Figure()
+        self.figure_colocalization = Figure(facecolor='black')
+        self.figure_colocalization.patch.set_facecolor('black')
+        ax_coloc = self.figure_colocalization.add_subplot(111)
+        ax_coloc.set_facecolor('black')
+        ax_coloc.axis('off')
+        ax_coloc.text(
+            0.5, 0.5, 'No colocalization data available.',
+            horizontalalignment='center', verticalalignment='center',
+            fontsize=12, color='white', transform=ax_coloc.transAxes
+        )
         self.canvas_colocalization = FigureCanvas(self.figure_colocalization)
         self.canvas_colocalization.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_colocalization.setMinimumSize(0, 0)
@@ -16755,11 +16796,11 @@ class MicroLiveGUI(QMainWindow):
         ch_layout.setContentsMargins(5, 5, 5, 5)
         ch_layout.addWidget(QLabel("Reference:"))
         self.dist_channel_0_combo = QComboBox()
-        self.dist_channel_0_combo.setMinimumWidth(80)
+        self.dist_channel_0_combo.setMinimumWidth(145)
         ch_layout.addWidget(self.dist_channel_0_combo)
         ch_layout.addWidget(QLabel("Colocalize:"))
         self.dist_channel_1_combo = QComboBox()
-        self.dist_channel_1_combo.setMinimumWidth(80)
+        self.dist_channel_1_combo.setMinimumWidth(145)
         ch_layout.addWidget(self.dist_channel_1_combo)
         controls.addWidget(ch_group)
         
@@ -16883,7 +16924,7 @@ class MicroLiveGUI(QMainWindow):
         
         z_label_top = QLabel("Z")
         z_label_top.setAlignment(Qt.AlignCenter)
-        z_label_top.setStyleSheet("color: white; font-weight: bold; font-size: 10px;")
+        z_label_top.setStyleSheet("font-weight: bold; font-size: 10px;")
         z_slider_layout.addWidget(z_label_top)
         
         # Initialize vertical Z-plane slider for distance colocalization visualization
@@ -21183,6 +21224,7 @@ class CompactCanvasToolbar(QFrame):
         layout.setSpacing(2)
 
         visible_actions = []
+        self.tool_buttons = []
         for action_name, label, tooltip in (
             ("Home", "Reset", "Reset the plot view"),
             ("Pan", "Pan", "Pan the plot"),
@@ -21196,6 +21238,7 @@ class CompactCanvasToolbar(QFrame):
             button = QToolButton(self)
             button.setObjectName("compactCanvasTool")
             button.setText(label)
+            button._source_icon = QIcon(action.icon())
             button.setIcon(action.icon())
             button.setToolTip(tooltip)
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -21206,6 +21249,7 @@ class CompactCanvasToolbar(QFrame):
             button.clicked.connect(action.trigger)
             if action.isCheckable():
                 action.toggled.connect(button.setChecked)
+            self.tool_buttons.append(button)
             layout.addWidget(button)
 
         overflow_actions = [
@@ -21215,7 +21259,7 @@ class CompactCanvasToolbar(QFrame):
         if overflow_actions:
             more_button = QToolButton(self)
             more_button.setObjectName("compactCanvasMore")
-            more_button.setText("⋯")
+            more_button.setText("…")
             more_button.setToolTip("More plot tools")
             more_button.setPopupMode(QToolButton.InstantPopup)
             more_button.setCursor(Qt.PointingHandCursor)
@@ -21236,6 +21280,25 @@ class CompactCanvasToolbar(QFrame):
             coordinate_label.show()
             layout.addWidget(coordinate_label, 1)
             self.coordinate_label = coordinate_label
+
+    def apply_icon_color(self, color: QColor):
+        """Tint toolbar icons to remain legible in both Dark and Light themes."""
+        for button in self.tool_buttons:
+            source_icon = getattr(button, "_source_icon", None)
+            if source_icon is None or source_icon.isNull():
+                continue
+            pixmap = source_icon.pixmap(32, 32)
+            if pixmap.isNull():
+                continue
+            tinted = QPixmap(pixmap.size())
+            tinted.fill(Qt.transparent)
+            painter = QPainter(tinted)
+            painter.drawPixmap(0, 0, pixmap)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            painter.fillRect(tinted.rect(), color)
+            painter.end()
+            tinted.setDevicePixelRatio(pixmap.devicePixelRatio())
+            button.setIcon(QIcon(tinted))
 
     def _find_action(self, action_name):
         """Return a native toolbar action by its stable Matplotlib text label."""
@@ -21631,7 +21694,7 @@ class AuroraGUI(MicroLiveGUI):
         header.setObjectName("auroraHeader")
         header.setFixedHeight(_aurora_metric(48, 54))
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(10, 4, 11, 4)
+        header_layout.setContentsMargins(10, 4, 14, 4)
         header_layout.setSpacing(8)
 
         logo = QLabel(header)
@@ -21776,13 +21839,42 @@ class AuroraGUI(MicroLiveGUI):
 
     def applyTheme(self, useDarkTheme: bool):
         """Apply Aurora's neutral graphite and violet visual system."""
+        self._aurora_dark = bool(useDarkTheme)
         app = QApplication.instance()
         if app is not None:
+            palette = QPalette()
+            if useDarkTheme:
+                palette.setColor(QPalette.Window, QColor("#15161b"))
+                palette.setColor(QPalette.WindowText, QColor("#f3f4f7"))
+                palette.setColor(QPalette.Base, QColor("#191b21"))
+                palette.setColor(QPalette.AlternateBase, QColor("#1c1d24"))
+                palette.setColor(QPalette.Text, QColor("#f3f4f7"))
+                palette.setColor(QPalette.Button, QColor("#24262f"))
+                palette.setColor(QPalette.ButtonText, QColor("#f3f4f7"))
+                palette.setColor(QPalette.Highlight, QColor("#9b8cff"))
+                palette.setColor(QPalette.HighlightedText, Qt.white)
+            else:
+                palette.setColor(QPalette.Window, QColor("#f2f2f5"))
+                palette.setColor(QPalette.WindowText, QColor("#22242b"))
+                palette.setColor(QPalette.Base, QColor("#ffffff"))
+                palette.setColor(QPalette.AlternateBase, QColor("#fbfbfd"))
+                palette.setColor(QPalette.Text, QColor("#22242b"))
+                palette.setColor(QPalette.Button, QColor("#ffffff"))
+                palette.setColor(QPalette.ButtonText, QColor("#22242b"))
+                palette.setColor(QPalette.Highlight, QColor("#7162db"))
+                palette.setColor(QPalette.HighlightedText, Qt.white)
+            app.setPalette(palette)
             app.setStyleSheet(self._stylesheet(useDarkTheme))
         if hasattr(self, "themeToggle"):
             self.themeToggle.setStyleSheet("")
         if hasattr(self, "channelControlsTabs"):
             self.channelControlsTabs.setStyleSheet("")
+        if hasattr(self, "tracked_channels_list"):
+            self.tracked_channels_list.setStyleSheet("")
+        icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
+        for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
+            if hasattr(toolbar, "apply_icon_color"):
+                toolbar.apply_icon_color(icon_color)
 
     @staticmethod
     def _stylesheet(dark: bool) -> str:
@@ -21809,6 +21901,8 @@ class AuroraGUI(MicroLiveGUI):
             }
         return f"""
             QMainWindow, QWidget {{ background: {c['base']}; color: {c['text']}; font-size: {base_font}; }}
+            QLabel, QCheckBox, QRadioButton, QWidget#transparentContainer {{ background: transparent; }}
+            QListWidget#trackedChannelsList {{ background: {c['field']}; color: {'#00d4aa' if dark else '#00796b'}; border: 1px solid {c['border']}; border-radius: 5px; font-size: {small_font}; }}
             QFrame#auroraHeader {{ background: {c['surface']}; border-bottom: 1px solid {c['border']}; }}
             QLabel#auroraLogo {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; }}
             QFrame#auroraDivider {{ color: {c['border_hi']}; }}
@@ -21816,7 +21910,7 @@ class AuroraGUI(MicroLiveGUI):
             QToolButton#auroraTab {{ background: transparent; color: {c['muted']}; border: none; border-bottom: 3px solid transparent; border-radius: 5px; padding: 8px 5px 6px; font-size: {small_font}; font-weight: 600; }}
             QToolButton#auroraTab:hover:!checked {{ background: {c['raised']}; color: {c['text']}; }}
             QToolButton#auroraTab:checked {{ color: {c['accent']}; border-bottom-color: {c['accent']}; background: {c['accent_soft']}; }}
-            QCheckBox#themeToggle {{ color: {c['muted']}; spacing: 5px; font-size: {small_font}; font-weight: 600; }}
+            QCheckBox#themeToggle {{ color: {c['muted']}; spacing: 5px; padding-right: 6px; min-width: 68px; font-size: {small_font}; font-weight: 600; }}
             QCheckBox#themeToggle::indicator {{ width: 28px; height: 16px; border: 1px solid {c['border_hi']}; border-radius: 8px; background: {c['raised']}; }}
             QCheckBox#themeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
             QLabel#trackingModeLabel {{ color: {c['muted']}; font-size: {small_font}; font-weight: 600; }}
@@ -22168,12 +22262,17 @@ class GUI(AuroraV4GUI):
         # a holder schedules the old checkbox for deletion, so build fresh widgets
         # and update export_items_map to the live replacements.
         for row, (key, old_checkbox) in enumerate(list(self.export_items_map.items())):
+            old_checked = old_checkbox.isChecked()
+            old_checkbox.hide()
+            old_checkbox.setParent(None)
+            old_checkbox.deleteLater()
             checkbox_holder = QWidget(export_table)
+            checkbox_holder.setObjectName("exportCheckboxHolder")
             checkbox_layout = QHBoxLayout(checkbox_holder)
             checkbox_layout.setContentsMargins(0, 0, 0, 0)
             checkbox_layout.setAlignment(Qt.AlignCenter)
             checkbox = QCheckBox(checkbox_holder)
-            checkbox.setChecked(old_checkbox.isChecked())
+            checkbox.setChecked(old_checked)
             checkbox.stateChanged.connect(self._update_export_selection_summary)
             checkbox_layout.addWidget(checkbox)
             export_table.setCellWidget(row, 1, checkbox_holder)
@@ -22334,6 +22433,7 @@ class GUI(AuroraV4GUI):
             }}
             QTableWidget#exportTable::item {{ padding: 5px 8px; }}
             QTableWidget#exportTable::item:selected {{ background-color: {accent_soft}; color: {text}; }}
+            QTableWidget#exportTable QWidget#exportCheckboxHolder {{ background: transparent; }}
             QTableWidget#exportTable QCheckBox {{ padding: 0; spacing: 0; }}
             QTableWidget#exportTable QCheckBox::indicator {{ width: 16px; height: 16px; }}
             QPushButton#exportPrimaryButton {{
