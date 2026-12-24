@@ -4966,7 +4966,7 @@ class MicroLiveGUI(QMainWindow):
             roi_w = x_max - x_min
             roi_h = y_max - y_min
             self.roi_status_label.setText(f"ROI: {roi_w} x {roi_h} px")
-            self.roi_status_label.setStyleSheet("color: #00cc66; font-size: 11px; font-weight: bold;")
+            self.roi_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-size: 11px; font-weight: bold;")
         
         # Update display
         self.plot_registration_panels()
@@ -5144,7 +5144,7 @@ class MicroLiveGUI(QMainWindow):
             # Update registration status label
             if hasattr(self, 'registration_status_label'):
                 self.registration_status_label.setText(f"✅ Registered ({self.registration_mode})")
-                self.registration_status_label.setStyleSheet("color: #00cc66; font-size: 10px; font-weight: bold;")
+                self.registration_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-size: 10px; font-weight: bold;")
         except Exception as e:
             QMessageBox.critical(self, "Registration Error", str(e))
         finally:
@@ -5424,7 +5424,7 @@ class MicroLiveGUI(QMainWindow):
             if self.segmentation_mask is not None and n_points == 0:
                 n_pixels = np.sum(self.segmentation_mask > 0)
                 self.manual_status_label.setText(f"✓ Mask active: {n_pixels:,} pixels")
-                self.manual_status_label.setStyleSheet("color: #00cc66; font-weight: bold;")
+                self.manual_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-weight: bold;")
             elif n_points == 0:
                 self.manual_status_label.setText("Click on image to place polygon vertices")
                 self.manual_status_label.setStyleSheet("color: #888888; font-style: italic;")
@@ -5500,7 +5500,7 @@ class MicroLiveGUI(QMainWindow):
         # Update status
         if hasattr(self, 'manual_status_label'):
             self.manual_status_label.setText(f"✓ Mask created: {n_pixels:,} pixels")
-            self.manual_status_label.setStyleSheet("color: #00cc66; font-weight: bold;")
+            self.manual_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-weight: bold;")
         
         # Disable finish button
         if hasattr(self, 'btn_finish_polygon'):
@@ -16923,7 +16923,7 @@ class MicroLiveGUI(QMainWindow):
         trackingChannelGroup = QGroupBox("Tracking Channel")
         trackingChLayout = QHBoxLayout(trackingChannelGroup)
         self.colocalization_tracking_channel_combo = QComboBox()
-        self.colocalization_tracking_channel_combo.setMinimumWidth(160)
+        self.colocalization_tracking_channel_combo.setMinimumWidth(185)
         # Will be populated on tab switch with tracked channels
         trackingChLayout.addWidget(self.colocalization_tracking_channel_combo)
         top_row_layout.addWidget(trackingChannelGroup)
