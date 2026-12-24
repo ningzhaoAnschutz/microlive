@@ -499,25 +499,26 @@ class Plots:
                                     [slope * start_lag_time + intercept, 0.0],
                                     dtype=float,
                                 )
-                                fit_label = f'{label_prefix} Linear Fit' if label_prefix else 'Linear Fit'
-                                ax.plot(proj_lags, proj_vals, 'r-', label=fit_label)
-                                base_amp = (
-                                    autocorrelations[0]
-                                    if (autocorrelations.size > 0 and np.isfinite(autocorrelations[0]))
-                                    else np.nanmax(selected_autocorrelations)
-                                )
-                                max_value = float(base_amp) * 0.8
-                                if np.isfinite(max_value):
-                                    fit_end_idx = min(
-                                        len(lags_arr) - 1,
-                                        max(start_lag, start_lag + index_max_lag_for_fit),
+                                if label_prefix:
+                                    fit_label = f'{label_prefix} Fit (Dwell={dwell_time:.1f}s)'
+                                    ax.plot(proj_lags, proj_vals, 'r-', label=fit_label)
+                                else:
+                                    ax.plot(proj_lags, proj_vals, 'r-', label='Linear Fit')
+                                    base_amp = (
+                                        autocorrelations[0]
+                                        if (autocorrelations.size > 0 and np.isfinite(autocorrelations[0]))
+                                        else np.nanmax(selected_autocorrelations)
                                     )
-                                    text_x = 0.5 * (start_lag_time + float(lags_arr[fit_end_idx]))
-                                    existing_boxes = len(ax.texts)
-                                    y_offset = max_value * (1.0 - 0.14 * existing_boxes)
-                                    text_str = f"{label_prefix} Dwell Time: {dwell_time:.1f} s" if label_prefix else f"Dwell Time: {dwell_time:.1f} s"
-                                    props = dict(boxstyle='round', facecolor='white', alpha=0.9)
-                                    ax.text(text_x, y_offset, s=text_str, color='black', bbox=props, fontsize=9)
+                                    max_value = float(base_amp) * 0.8
+                                    if np.isfinite(max_value):
+                                        fit_end_idx = min(
+                                            len(lags_arr) - 1,
+                                            max(start_lag, start_lag + index_max_lag_for_fit),
+                                        )
+                                        text_x = 0.5 * (start_lag_time + float(lags_arr[fit_end_idx]))
+                                        text_str = f"Dwell Time: {dwell_time:.1f} s"
+                                        props = dict(boxstyle='round', facecolor='white', alpha=0.9)
+                                        ax.text(text_x, max_value, s=text_str, color='black', bbox=props, fontsize=9)
                             else:
                                 logging.debug(
                                     f"Skipping linear dwell-time projection: dwell_time={dwell_time} <= first_fit_lag={first_fit_lag}"
@@ -1491,7 +1492,8 @@ class MicroLiveGUI(QMainWindow):
 
         if hasattr(self, "roi_status_label"):
             txt = self.roi_status_label.text()
-            role = "success" if ("Selected" in txt and "Not Selected" not in txt) else "warn"
+            is_active = ("Selected" in txt and "Not Selected" not in txt) or ("x" in txt and "px" in txt)
+            role = "success" if is_active else "warn"
             self.roi_status_label.setStyleSheet(f"color: {self._semantic_color(role)}; font-size: 11px; font-weight: bold;")
         if hasattr(self, "registration_status_label"):
             txt = self.registration_status_label.text()
@@ -3750,8 +3752,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'z_slider_display') and hasattr(self, 'z_label_display'):
             max_val = self.z_slider_display.maximum()
             if value == max_val:
-                self.z_label_display.setText("Max")
-                self.z_label_display.setStyleSheet("color: cyan; font-weight: bold;")
+                self._style_z_label(self.z_label_display, "Max")
             else:
                 self._style_z_label(self.z_label_display, f"Z={value}")
         # No need to sync other sliders; just refresh the display
@@ -6115,7 +6116,7 @@ class MicroLiveGUI(QMainWindow):
                     self.label_cyto_mask_status.setText(f"✓ Loaded: TYX ({mask_data.shape[0]} frames, {num_cells} cells)")
                 else:
                     self.label_cyto_mask_status.setText(f"✓ Loaded: YX ({num_cells} cells)")
-                self.label_cyto_mask_status.setStyleSheet("color: limegreen;")
+                self.label_cyto_mask_status.setStyleSheet(f"color: {self._semantic_color('success')};")
                 
             elif mask_type == 'nucleus':
                 if is_tyx:
@@ -6138,7 +6139,7 @@ class MicroLiveGUI(QMainWindow):
                     self.label_nuc_mask_status.setText(f"✓ Loaded: TYX ({mask_data.shape[0]} frames, {num_cells} cells)")
                 else:
                     self.label_nuc_mask_status.setText(f"✓ Loaded: YX ({num_cells} cells)")
-                self.label_nuc_mask_status.setStyleSheet("color: limegreen;")
+                self.label_nuc_mask_status.setStyleSheet(f"color: {self._semantic_color('success')};")
             
             # Plot the results
             self.plot_cellpose_results()
@@ -9173,9 +9174,6 @@ class MicroLiveGUI(QMainWindow):
                 mask_2d = np.max(src_mask, axis=0) if src_mask.ndim == 3 else src_mask
                 mask_GUI = (mask_2d > 0).astype(int)
                 mask_GUI.setflags(write=1)
-        elif has_cellpose_mask and mode != 'entire_image':
-            mode = 'entire_image'
-            self.statusBar().showMessage("Cellpose detected: using entire image for photobleaching calculation.", 5000)
 
         self.photobleaching_mode = mode
         radius = self.radius_slider.value()
@@ -12653,6 +12651,7 @@ class MicroLiveGUI(QMainWindow):
         # loaded. The combo's default is an analysis-neutral plot choice.
         self.tracking_msd_display_model = 'both'
         self.tracking_msd_normal_offset_um2 = None
+        self.reset_msd_tab()
         self.tracking_msd_normal_r_squared = None
         self.tracking_msd_normal_fit_equation = None
         self.tracking_msd_anomalous_fit_equation = None
@@ -13686,7 +13685,7 @@ class MicroLiveGUI(QMainWindow):
             fit_x = np.linspace(float(fit_times[0]), float(fit_times[-1]), 100)
             self.ax_msd.axvspan(
                 float(fit_times[0]), float(fit_times[-1]),
-                color='gray', alpha=0.10, label='Fit interval'
+                facecolor='#888888', edgecolor='#aaaaaa', alpha=0.25, label='Fit interval'
             )
             if display_model in ('both', 'normal') and normal_fit is not None and normal_fit.success:
                 normal_y = evaluate_fit(normal_fit, fit_x)
@@ -14909,7 +14908,7 @@ class MicroLiveGUI(QMainWindow):
             if col1 not in df_for_correlation.columns or col2 not in df_for_correlation.columns:
                 QMessageBox.warning(self, "No Data", f"Selected channels ({ch1}, {ch2}) are missing from tracking data.")
                 return
-            arr_a_raw, arr_b_raw, _ = mi.Utilities().df_fields_to_arrays_aligned(
+            arr_a_raw, arr_b_raw, ids_ab = mi.Utilities().df_fields_to_arrays_aligned(
                 dataframe=df_for_correlation,
                 selected_field_a=col1,
                 selected_field_b=col2,
@@ -14918,6 +14917,25 @@ class MicroLiveGUI(QMainWindow):
             )
             if arr_a_raw.shape[0] == 0:
                 QMessageBox.warning(self, "No Data", "No paired trajectories remain for cross-correlation.")
+                return
+            if threshold > 0:
+                snr_ch = tracking_ch if (tracking_ch is not None and f"snr_ch_{tracking_ch}" in df_for_correlation.columns) else (
+                    ch1 if f"snr_ch_{ch1}" in df_for_correlation.columns else (
+                        ch2 if f"snr_ch_{ch2}" in df_for_correlation.columns else None
+                    )
+                )
+                if snr_ch is not None:
+                    snr_col = f"snr_ch_{snr_ch}"
+                    uid_series = mi.Utilities()._build_unique_particle_series(df_for_correlation)
+                    mean_snr_by_id = df_for_correlation[snr_col].groupby(uid_series).mean()
+                    keep_rows = np.array([
+                        float(mean_snr_by_id.get(pid, np.nan)) >= threshold
+                        for pid in ids_ab
+                    ], dtype=bool)
+                    arr_a_raw = arr_a_raw[keep_rows]
+                    arr_b_raw = arr_b_raw[keep_rows]
+            if arr_a_raw.shape[0] == 0:
+                QMessageBox.warning(self, "No Data", "No paired trajectories pass the current SNR and length filters.")
                 return
             try:
                 d1, d2 = mi.Utilities().shift_trajectories(
@@ -14928,31 +14946,6 @@ class MicroLiveGUI(QMainWindow):
             except ValueError as e:
                 QMessageBox.warning(self, "Correlation Error", str(e))
                 return
-            if threshold > 0 and d1.shape[0] > 0:
-                snr_ch = tracking_ch if (tracking_ch is not None and f"snr_ch_{tracking_ch}" in df_for_correlation.columns) else (
-                    ch1 if f"snr_ch_{ch1}" in df_for_correlation.columns else (
-                        ch2 if f"snr_ch_{ch2}" in df_for_correlation.columns else None
-                    )
-                )
-                if snr_ch is not None:
-                    _, arr_snr_raw, _ = mi.Utilities().df_fields_to_arrays_aligned(
-                        dataframe=df_for_correlation,
-                        selected_field_a=col1,
-                        selected_field_b=f"snr_ch_{snr_ch}",
-                        total_frames=self.total_frames,
-                        require_both_non_nan=True,
-                    )
-                    if arr_snr_raw.shape[0] == arr_a_raw.shape[0]:
-                        _, _, snr_aligned = mi.Utilities().shift_trajectories(
-                            arr_a_raw,
-                            arr_b_raw,
-                            arr_snr_raw,
-                            min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory,
-                        )
-                        mean_snr = np.nanmean(snr_aligned, axis=1)
-                        valid_idx = np.where(mean_snr >= threshold)[0]
-                        d1 = d1[valid_idx]
-                        d2 = d2[valid_idx]
             if d1.shape[0] == 0 or d2.shape[0] == 0:
                 QMessageBox.warning(self, "No Data", "No paired trajectories pass the current SNR and length filters.")
                 return
@@ -15483,7 +15476,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Update X-axis slider range
         max_lag_avail = max(1, total_frames - 1)
-        min_lag_slider = min(10, max_lag_avail)
+        min_lag_slider = 1 if max_lag_avail <= 10 else 10
         if hasattr(self, 'x_max_lag_slider'):
             self.x_max_lag_slider.setRange(min_lag_slider, max_lag_avail)
             current_val = max(min_lag_slider, min(self.x_max_lag_slider.value(), max_lag_avail))
@@ -15587,9 +15580,9 @@ class MicroLiveGUI(QMainWindow):
         # Reset decorrelation threshold slider
         if hasattr(self, 'decorr_threshold_slider'):
             self.decorr_threshold_slider.blockSignals(True)
-            self.decorr_threshold_slider.setValue(1)  # 0.01
+            self.decorr_threshold_slider.setValue(10)  # 0.010
             self.decorr_threshold_slider.blockSignals(False)
-            self.decorr_value_label.setText("0.01")
+            self.decorr_value_label.setText("0.010")
             self.de_correlation_threshold = 0.01
         
         # Reset X-axis (max lag) slider
@@ -16821,6 +16814,12 @@ class MicroLiveGUI(QMainWindow):
         x_main, y_main = event.xdata, event.ydata
         im = ax_main.images[0].get_array()
         height, width = im.shape[:2]
+        cy = int(np.clip(y_main, 0, height - 1))
+        cx = int(np.clip(x_main, 0, width - 1))
+        center_val = im[cy, cx]
+        if not np.isfinite(np.nanmax(center_val)) or float(np.nanmax(center_val)) <= 0.0:
+            self.on_colocalization_leave(event)
+            return
         side = max(8, min(width, height, max(12, int(min(width, height) * 0.25))))
         region_w = side
         region_h = side
@@ -16924,7 +16923,7 @@ class MicroLiveGUI(QMainWindow):
         trackingChannelGroup = QGroupBox("Tracking Channel")
         trackingChLayout = QHBoxLayout(trackingChannelGroup)
         self.colocalization_tracking_channel_combo = QComboBox()
-        self.colocalization_tracking_channel_combo.setMinimumWidth(115)
+        self.colocalization_tracking_channel_combo.setMinimumWidth(160)
         # Will be populated on tab switch with tracked channels
         trackingChLayout.addWidget(self.colocalization_tracking_channel_combo)
         top_row_layout.addWidget(trackingChannelGroup)
@@ -17081,11 +17080,11 @@ class MicroLiveGUI(QMainWindow):
         ch_group = QGroupBox("Channels")
         ch_layout = QHBoxLayout(ch_group)
         ch_layout.setContentsMargins(5, 5, 5, 5)
-        ch_layout.addWidget(QLabel("Reference:"))
+        ch_layout.addWidget(QLabel("Ref:"))
         self.dist_channel_0_combo = QComboBox()
         self.dist_channel_0_combo.setMinimumWidth(100)
         ch_layout.addWidget(self.dist_channel_0_combo)
-        ch_layout.addWidget(QLabel("Colocalize:"))
+        ch_layout.addWidget(QLabel("Coloc:"))
         self.dist_channel_1_combo = QComboBox()
         self.dist_channel_1_combo.setMinimumWidth(100)
         ch_layout.addWidget(self.dist_channel_1_combo)
@@ -19419,7 +19418,7 @@ class MicroLiveGUI(QMainWindow):
         # 3D profile subgrid (only create if enabled)
         axes_3d = []
         if show_3d_profile:
-            gs3 = gs[0, 2].subgridspec(C, 1, hspace=0.15)
+            gs3 = gs[0, 2].subgridspec(C, 1, hspace=0.35)
             axes_3d = [fig.add_subplot(gs3[i, 0], projection='3d') for i in range(C)]        
         # remove background if requested
         if hasattr(self, 'checkbox_remove_bg') and self.checkbox_remove_bg.isChecked():
@@ -19540,7 +19539,7 @@ class MicroLiveGUI(QMainWindow):
                 ax3d.grid(True, alpha=0.3, color='gray')
                 
                 # Add channel label
-                ax3d.set_title(f'Ch{ci}', fontsize=8, color='white', pad=-5)
+                ax3d.set_title(f'Ch{ci}', fontsize=8, color='white', pad=2)
                 
                 # Set viewing angle for nice perspective
                 ax3d.view_init(elev=25, azim=-45)
@@ -22396,8 +22395,12 @@ class AuroraGUI(MicroLiveGUI):
             QSlider::groove:horizontal {{ height: 4px; background: {c['border']}; border-radius: 2px; }}
             QSlider::sub-page:horizontal {{ background: {c['accent']}; border-radius: 2px; }}
             QSlider::handle:horizontal {{ background: {c['raised']}; border: 2px solid {c['accent']}; width: 13px; margin: -6px 0; border-radius: 7px; }}
+            QSlider::groove:horizontal:disabled {{ background: {c['border']}; }}
+            QSlider::sub-page:horizontal:disabled {{ background: {c['disabled']}; }}
+            QSlider::handle:horizontal:disabled {{ background: {c['surface']}; border: 2px solid {c['disabled']}; }}
             QSlider::groove:vertical {{ width: 4px; background: {c['border']}; border-radius: 2px; }}
             QSlider::handle:vertical {{ background: {c['raised']}; border: 2px solid {c['accent']}; height: 13px; margin: 0 -6px; border-radius: 7px; }}
+            QLabel:disabled {{ color: {c['disabled']}; }}
 
             QCheckBox, QRadioButton {{ color: {c['muted']}; spacing: 6px; }}
             QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; border: 1px solid {c['border_hi']}; background: {c['field']}; }}

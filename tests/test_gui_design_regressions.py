@@ -2043,6 +2043,49 @@ def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
         win._reset_threshold_for_new_channel()
         assert win.threshold_value_label.text() == "Value: Auto"
         assert win.tracking_button.text() == "Tracking"
+
+        # 9. Pass-2 polish regressions
+        win.applyTheme(False)
+        qapp.processEvents()
+        win.image_stack = np.zeros((4, 3, 16, 16, 2), dtype=np.uint16)
+        win.z_slider_display.setRange(0, 3)
+        win.update_z(3)
+        assert "cyan" not in win.z_label_display.styleSheet().lower()
+        assert "Calculate MSD Fits" in "".join(t.get_text() for t in win.ax_msd.texts)
+        assert win.colocalization_tracking_channel_combo.minimumWidth() >= 150
+        win.reset_correlation_tab()
+        assert win.decorr_value_label.text() == "0.010"
+
+        # 10. Cross-correlation with SNR threshold > 0 does not crash on shift_trajectories
+        win.total_frames = 12
+        win.time_interval_value = 1.0
+        win.has_tracked = True
+        win.number_color_channels = 2
+        win.create_correlation_channel_checkboxes()
+        win.correlation_tracking_channel_combo.clear()
+        win.correlation_tracking_channel_combo.addItem("Ch 0", 0)
+        win.cross_corr_radio.setChecked(True)
+        for cb in win.channel_checkboxes:
+            cb.setChecked(True)
+        win.snr_threshold_for_acf_value = 0.1
+        rows = []
+        for pid in (0, 1):
+            for f in range(12):
+                rows.append({
+                    "particle": pid,
+                    "unique_particle": pid,
+                    "cell_id": 0,
+                    "spot_type": 0,
+                    "frame": f,
+                    "spot_int_ch_0": 100.0 + 10.0 * np.sin(f * 0.5 + pid),
+                    "spot_int_ch_1": 80.0 + 8.0 * np.sin(f * 0.5 + pid + 0.3),
+                    "snr_ch_0": 3.0,
+                    "snr_ch_1": 2.5,
+                })
+        win.df_tracking = pd.DataFrame(rows)
+        win.compute_correlations()
+        assert len(win.correlation_results) == 1
+        assert win.correlation_results[0]["type"] == "crosscorrelation"
     finally:
         win.close()
         win.deleteLater()
