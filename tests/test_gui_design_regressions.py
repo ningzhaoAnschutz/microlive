@@ -1781,3 +1781,59 @@ def test_gui_close_event_closes_pyplot_figures(qapp):
     qapp.processEvents()
     remaining = set(plt.get_fignums())
     assert all(num not in remaining for num in tracked_nums)
+
+
+def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch):
+    """Windows must use consistent spot scale, 100ms playback, balanced legend icons, and in-place frame updates."""
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert design_window.scale_spots() == 1
+
+    stack = np.zeros((3, 1, 64, 64, 1), dtype=np.uint16)
+    stack[0, 0, 20:25, 20:25, 0] = 1000
+    stack[1, 0, 30:35, 30:35, 0] = 1000
+    stack[2, 0, 40:45, 40:45, 0] = 1000
+    _setup_parity_window(design_window, stack)
+    design_window.onChannelParamsChanged(0, {
+        "min_percentile": 0.0,
+        "max_percentile": 100.0,
+        "sigma": 0.0,
+        "low_sigma": 0.0,
+    })
+
+    design_window.playing_display = False
+    design_window.play_pause_display()
+    try:
+        assert design_window.timer_display.interval() == 100
+    finally:
+        design_window.play_pause_display()
+
+    design_window.current_frame = 0
+    design_window.plot_image()
+    first_artist = design_window.ax_display.images[0]
+    first_arr = np.asarray(first_artist.get_array(), dtype=np.float32).copy()
+
+    design_window.current_frame = 1
+    design_window.plot_image()
+    assert design_window.ax_display.images[0] is first_artist
+    second_arr = np.asarray(design_window.ax_display.images[0].get_array(), dtype=np.float32)
+    assert not np.allclose(first_arr, second_arr)
+    assert float(second_arr[32, 32]) > 0.9
+
+    design_window.current_frame = 0
+    design_window.df_tracking = pd.DataFrame([
+        {"frame": 0, "x": 22.0, "y": 22.0, "spot_type": 0, "cluster_size": 1, "particle": 0},
+        {"frame": 0, "x": 42.0, "y": 42.0, "spot_type": 0, "cluster_size": 2, "particle": 1},
+    ])
+    design_window.tracked_channels = [0]
+    design_window.plot_tracking()
+    legend = design_window.ax_tracking.get_legend()
+    assert legend is not None
+    handles_by_label = {t.get_text(): h for t, h in zip(legend.get_texts(), legend.legend_handles)}
+    assert "Spots: 1" in handles_by_label and "Clusters: 1" in handles_by_label
+    assert float(handles_by_label["Spots: 1"].get_sizes()[0]) == pytest.approx(36.0)
+    assert float(handles_by_label["Clusters: 1"].get_sizes()[0]) == pytest.approx(36.0)
+    non_empty_collections = [c for c in design_window.ax_tracking.collections if len(c.get_offsets()) > 0]
+    assert non_empty_collections
+    assert all(float(c.get_linewidths()[0]) >= 1.1 for c in non_empty_collections)

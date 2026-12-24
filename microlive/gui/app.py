@@ -2086,6 +2086,35 @@ class MicroLiveGUI(QMainWindow):
                 idx = min(frame_index, len(self.cellpose_masks_nuc_tyx) - 1)
                 self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
 
+    @staticmethod
+    def _maybe_tight_layout(fig, content_shape=None):
+        """Run tight_layout() only when figure dimensions, DPI, or image shape change."""
+        if fig is None:
+            return
+        key = (
+            round(float(fig.get_figwidth()), 3),
+            round(float(fig.get_figheight()), 3),
+            round(float(fig.get_dpi()), 1),
+            tuple(content_shape) if content_shape is not None else None,
+        )
+        if getattr(fig, "_cached_tight_layout_key", None) != key:
+            try:
+                fig.tight_layout()
+                fig._cached_tight_layout_key = key
+            except Exception:
+                pass
+
+    def _flush_playback_canvas(self, canvas):
+        """Synchronously rasterize and paint a frame during playback so Win32 timers never starve WM_PAINT."""
+        if canvas is None:
+            return
+        try:
+            canvas.draw()
+            if hasattr(canvas, "repaint"):
+                canvas.repaint()
+        except Exception:
+            canvas.draw_idle()
+
     def _toggle_tab_playback(self, timer, playing_attr, button_attr):
         """Toggle timer playback and Play/Pause button label for a tab."""
         button = getattr(self, button_attr, None)
@@ -2095,7 +2124,11 @@ class MicroLiveGUI(QMainWindow):
             if button is not None:
                 button.setText("Play")
         else:
-            interval = 16 if sys.platform.startswith('win') else 100
+            interval = 100
+            if timer is getattr(self, 'timer_tracking_vis', None) and hasattr(self, 'playback_speed_combo'):
+                speed = self.playback_speed_combo.currentData() or 1.0
+                interval = max(25, int(100 / float(speed)))
+            timer.setTimerType(Qt.CoarseTimer)
             timer.start(interval)
             setattr(self, playing_attr, True)
             if button is not None:
@@ -3402,7 +3435,89 @@ class MicroLiveGUI(QMainWindow):
         ax_valid = (hasattr(self, 'ax_display') and 
                    self.ax_display is not None and 
                    self.ax_display in self.figure_display.axes)
-        
+        display_stack = self._get_display_tab_image_source()
+        if display_stack is not None:
+            # Guard against a stale channel index after loading a single-channel image.
+            channel_count = display_stack.shape[-1]
+            if channel_count <= 0:
+                return
+            self.current_channel = min(max(int(self.current_channel), 0), channel_count - 1)
+            # Determine Z dimension size
+            _, Z, _, _, _ = display_stack.shape  # shape is [T, Z, Y, X, C]
+            z_val = self.z_slider_display.value() if hasattr(self, 'z_slider_display') else Z
+            img_to_show = None
+            cmap_imagej = None
+            if self.merged_mode:
+                if z_val == Z:
+                    merged_img = self.compute_merged_image()
+                    if merged_img is not None:
+                        img_to_show = merged_img
+                        if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
+                            mask = (self.active_mask > 0).astype(float)
+                            img_to_show = img_to_show * mask[..., None]
+                else:
+                    plane_idx = int(z_val)
+                    frame_image = display_stack[self.current_frame]
+                    plane_img = frame_image[plane_idx]
+                    Y, X, channels = plane_img.shape if plane_img.ndim == 3 else (*plane_img.shape, 1)
+                    if channels < 2:
+                        img_to_show = plane_img.astype(float)
+                    else:
+                        img_to_show = self._merge_rgb_channels_2d(plane_img, use_brightness_slider=False)
+                    if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
+                        mask = (self.active_mask > 0).astype(float)
+                        img_to_show = img_to_show * (mask[..., None] if img_to_show.ndim == 3 else mask)
+            else:
+                image_channel = display_stack[self.current_frame, :, :, :, self.current_channel]  # shape: (Z, Y, X)
+                if z_val == Z:
+                    data_img = np.max(image_channel, axis=0)
+                else:
+                    plane_idx = int(z_val)
+                    data_img = image_channel[plane_idx]
+                img_to_show = self._normalize_2d_slice_for_display(
+                    data_img,
+                    self.current_channel,
+                    quantize_after_filter=False,
+                    dtype=np.float32,
+                )
+                if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
+                    mask = (self.active_mask > 0).astype(float)
+                    img_to_show = img_to_show * mask
+                cmap_imagej = cmap_list_imagej[self.current_channel % len(cmap_list_imagej)]
+
+            has_scalebar = bool(
+                getattr(self, 'voxel_yx_nm', None) is not None
+                and np.isfinite(self.voxel_yx_nm)
+                and self.voxel_yx_nm > 0
+            )
+            show_time = bool(self.display_time_text_checkbox.isChecked())
+            fast_key = (
+                img_to_show.shape if img_to_show is not None else None,
+                bool(self.merged_mode),
+                None if self.merged_mode else int(self.current_channel),
+                show_time,
+                round(float(self.voxel_yx_nm), 3) if has_scalebar else None,
+                self.display_zoom_roi,
+                round(float(self.figure_display.get_figwidth()), 3),
+                round(float(self.figure_display.get_figheight()), 3),
+                round(float(self.figure_display.get_dpi()), 1),
+            )
+            cached_im = getattr(self, '_display_im_artist', None)
+            if (
+                ax_valid
+                and img_to_show is not None
+                and getattr(self, '_display_fast_key', None) == fast_key
+                and cached_im is not None
+                and cached_im in self.ax_display.images
+            ):
+                cached_im.set_data(img_to_show)
+                if show_time and getattr(self, '_display_time_artist', None) is not None:
+                    current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
+                    time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
+                    self._display_time_artist.set_text(time_str)
+                self.canvas_display.draw_idle()
+                return
+
         if ax_valid:
             # Clear axes content instead of entire figure to preserve RectangleSelector
             self.ax_display.clear()
@@ -3424,68 +3539,29 @@ class MicroLiveGUI(QMainWindow):
         
         self.ax_display.set_facecolor('black')
         self.ax_display.axis('off')
-        display_stack = self._get_display_tab_image_source()
+        self._display_im_artist = None
+        self._display_time_artist = None
+        self._display_fast_key = None
         if display_stack is not None:
-            # Guard against a stale channel index after loading a single-channel image.
-            channel_count = display_stack.shape[-1]
-            if channel_count <= 0:
-                return
-            self.current_channel = min(max(int(self.current_channel), 0), channel_count - 1)
-            # Determine Z dimension size
-            _, Z, _, _, _ = display_stack.shape  # shape is [T, Z, Y, X, C]
-            z_val = self.z_slider_display.value() if hasattr(self, 'z_slider_display') else Z
-            locked = getattr(self, '_video_export_locked_contrast', None)
-            if self.merged_mode:
-                if z_val == Z:
-                    merged_img = self.compute_merged_image()
-                    if merged_img is not None:
-                        img_to_show = merged_img
-                        if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                            mask = (self.active_mask > 0).astype(float)
-                            img_to_show = img_to_show * mask[..., None] 
-                        self.ax_display.imshow(img_to_show, vmin=0, vmax=1)
-                    else:
-                        self.ax_display.text(0.5, 0.5, 'Merged image not available.',
-                                            horizontalalignment='center', verticalalignment='center',
-                                            fontsize=12, color='white', transform=self.ax_display.transAxes)
+            if img_to_show is not None:
+                if cmap_imagej is not None:
+                    self._display_im_artist = self.ax_display.imshow(img_to_show, cmap=cmap_imagej, vmin=0, vmax=1)
                 else:
-                    plane_idx = int(z_val)
-                    frame_image = display_stack[self.current_frame] 
-                    plane_img = frame_image[plane_idx]                 
-                    Y, X, channels = plane_img.shape if plane_img.ndim == 3 else (*plane_img.shape, 1)
-                    if channels < 2:
-                        img_to_show = plane_img.astype(float)
-                    else:
-                        img_to_show = self._merge_rgb_channels_2d(plane_img, use_brightness_slider=False)
-                    if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                        mask = (self.active_mask > 0).astype(float)
-                        img_to_show = img_to_show * (mask[..., None] if img_to_show.ndim == 3 else mask)
-                    self.ax_display.imshow(img_to_show, vmin=0, vmax=1)
+                    self._display_im_artist = self.ax_display.imshow(img_to_show, vmin=0, vmax=1)
+                self._display_fast_key = fast_key
             else:
-                image_channel = display_stack[self.current_frame, :, :, :, self.current_channel]  # shape: (Z, Y, X)
-                if z_val == Z:
-                    data_img = np.max(image_channel, axis=0)
-                else:
-                    plane_idx = int(z_val)
-                    data_img = image_channel[plane_idx]
-                img_to_show = self._normalize_2d_slice_for_display(
-                    data_img,
-                    self.current_channel,
-                    quantize_after_filter=False,
-                    dtype=np.float32,
-                )
-                if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                    mask = (self.active_mask > 0).astype(float)
-                    img_to_show = img_to_show * mask
-                cmap_imagej = cmap_list_imagej[self.current_channel % len(cmap_list_imagej)]
-                self.ax_display.imshow(img_to_show, cmap=cmap_imagej, vmin=0, vmax=1)
-            if self.display_time_text_checkbox.isChecked():
+                self.ax_display.text(0.5, 0.5, 'Merged image not available.',
+                                    horizontalalignment='center', verticalalignment='center',
+                                    fontsize=12, color='white', transform=self.ax_display.transAxes)
+            if show_time:
                 current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
                 time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
-                self.ax_display.text(0.05, 0.95, time_str, transform=self.ax_display.transAxes,
-                                    verticalalignment='top', color='white', fontsize=12,
-                                    bbox=dict(facecolor='black', alpha=0.5, pad=2))
-            if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
+                self._display_time_artist = self.ax_display.text(
+                    0.05, 0.95, time_str, transform=self.ax_display.transAxes,
+                    verticalalignment='top', color='white', fontsize=12,
+                    bbox=dict(facecolor='black', alpha=0.5, pad=2)
+                )
+            if has_scalebar:
                 microns_per_pixel = self.voxel_yx_nm / 1000.0
                 scalebar = ScaleBar(microns_per_pixel, units='um', length_fraction=0.2,
                                     location='lower right', box_color='black', color='white', font_properties={'size': 10})
@@ -3497,11 +3573,8 @@ class MicroLiveGUI(QMainWindow):
                                             edgecolor='#555555', facecolor='none', linestyle='-')
             self.ax_display.add_patch(img_border)
             
-            # Use tight_layout for proper spacing
-            try:
-                self.figure_display.tight_layout()
-            except Exception:
-                pass  # Ignore layout errors
+            # Run tight_layout only when figure geometry or image shape changes
+            self._maybe_tight_layout(self.figure_display, display_stack.shape[2:4])
             
             # Apply zoom AFTER tight_layout to ensure limits are not reset
             if self.display_zoom_roi is not None:
@@ -3534,6 +3607,9 @@ class MicroLiveGUI(QMainWindow):
         self.active_frame_range = None
         self.data_folder_path = None
         self.lif_reader = None
+        self._display_fast_key = None
+        self._display_im_artist = None
+        self._display_time_artist = None
         self.colocalization_results = None
         self.current_total_plots = None
 
@@ -4101,11 +4177,21 @@ class MicroLiveGUI(QMainWindow):
 
     def next_frame_display(self):
         """Advance to next frame for Import (Display) tab only."""
-        if not self._advance_shared_playback_frame('frame_label_display', 'time_slider_display'):
+        if getattr(self, '_in_playback_tick', False):
             return
-        self.plot_image()
+        self._in_playback_tick = True
+        try:
+            if not self._advance_shared_playback_frame('frame_label_display', 'time_slider_display'):
+                return
+            self.plot_image()
+            self._flush_playback_canvas(self.canvas_display)
+        finally:
+            self._in_playback_tick = False
 
     def reset_display_tab(self):
+        self._display_fast_key = None
+        self._display_im_artist = None
+        self._display_time_artist = None
         self.figure_display.clear()
         self.ax_display = self.figure_display.add_subplot(111)
         self.ax_display.set_facecolor('black')
@@ -5283,33 +5369,39 @@ class MicroLiveGUI(QMainWindow):
         For Cellpose: visualizes TYX masks frame by frame if available.
         For Manual/Watershed: advances through frames for reference viewing.
         """
+        if getattr(self, '_in_playback_tick', False):
+            return
         if getattr(self, 'total_frames', 0) == 0:
             return
-        
-        # Advance frame
-        self.segmentation_current_frame = (self.segmentation_current_frame + 1) % self.total_frames
-        
-        # Update frame slider
-        if hasattr(self, 'segmentation_time_slider'):
-            self.segmentation_time_slider.blockSignals(True)
-            self.segmentation_time_slider.setValue(self.segmentation_current_frame)
-            self.segmentation_time_slider.blockSignals(False)
-        
-        # Update frame label
-        if hasattr(self, 'frame_label_segmentation'):
-            self.frame_label_segmentation.setText(f"{self.segmentation_current_frame}/{self.total_frames - 1}")
-        
-        # Sync TYX masks if active before plotting
-        self._sync_tyx_masks_for_frame(self.segmentation_current_frame)
-        
-        # Plot based on active sub-tab
-        if hasattr(self, 'segmentation_method_tabs'):
-            current_subtab = self.segmentation_method_tabs.currentIndex()
-            if current_subtab == 1 or current_subtab == 3:  # Cellpose or Import sub-tab
-                self.plot_cellpose_results()
-            else:
-                # Manual or Watershed - just update the image display
-                self.plot_segmentation()
+        self._in_playback_tick = True
+        try:
+            # Advance frame
+            self.segmentation_current_frame = (self.segmentation_current_frame + 1) % self.total_frames
+            
+            # Update frame slider
+            if hasattr(self, 'segmentation_time_slider'):
+                self.segmentation_time_slider.blockSignals(True)
+                self.segmentation_time_slider.setValue(self.segmentation_current_frame)
+                self.segmentation_time_slider.blockSignals(False)
+            
+            # Update frame label
+            if hasattr(self, 'frame_label_segmentation'):
+                self.frame_label_segmentation.setText(f"{self.segmentation_current_frame}/{self.total_frames - 1}")
+            
+            # Sync TYX masks if active before plotting
+            self._sync_tyx_masks_for_frame(self.segmentation_current_frame)
+            
+            # Plot based on active sub-tab
+            if hasattr(self, 'segmentation_method_tabs'):
+                current_subtab = self.segmentation_method_tabs.currentIndex()
+                if current_subtab == 1 or current_subtab == 3:  # Cellpose or Import sub-tab
+                    self.plot_cellpose_results()
+                else:
+                    # Manual or Watershed - just update the image display
+                    self.plot_segmentation()
+            self._flush_playback_canvas(getattr(self, 'canvas_segmentation', None))
+        finally:
+            self._in_playback_tick = False
 
     def _on_num_masks_slider_changed(self, value):
         """Update the value label and adjust min_frames_slider max range."""
@@ -9251,30 +9343,25 @@ class MicroLiveGUI(QMainWindow):
 
     def next_frame_tracking(self):
         """Advance to next frame for Tracking tab only."""
-        if not self._advance_shared_playback_frame('frame_label_tracking', 'time_slider_tracking'):
+        if getattr(self, '_in_playback_tick', False):
             return
-        # Sync TYX masks if active before plotting tracking
-        self._sync_tyx_masks_for_frame(self.current_frame)
-        self.plot_tracking()
+        self._in_playback_tick = True
+        try:
+            if not self._advance_shared_playback_frame('frame_label_tracking', 'time_slider_tracking'):
+                return
+            # Sync TYX masks if active before plotting tracking
+            self._sync_tyx_masks_for_frame(self.current_frame)
+            self.plot_tracking()
+            self._flush_playback_canvas(self.canvas_tracking)
+        finally:
+            self._in_playback_tick = False
 
     def _sync_tracking_channel(self):
         self.channels_spots = [self.current_channel]
 
     def scale_spots(self):
-        """
-        Determine the scale for displaying spots based on the platform.
-        This method sets the SCALE_SPOTS class variable to different values
-        depending on whether the code is running on Windows, macOS, or Linux.
-        """
-        if sys.platform.startswith('win'):
-            SCALE_SPOTS = 6
-        elif sys.platform.startswith('darwin'):
-            SCALE_SPOTS = 1
-        elif sys.platform.startswith('linux'):
-            SCALE_SPOTS = 1
-        else:
-            SCALE_SPOTS = 1
-        return SCALE_SPOTS
+        """Return consistent spot marker scale across platforms under HiDPI scaling."""
+        return 1
 
     def track_particles(self, corrected_image, masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei, parameters, use_maximum_projection):
         """
@@ -10351,24 +10438,28 @@ class MicroLiveGUI(QMainWindow):
         
         # Apply zoom immediately after imshow to prevent other elements from resetting limits
         zoom_scale = 1.0  # Default: no zoom adjustment
-        REFERENCE_IMAGE_SIZE = 512  # Circle sizes are calibrated for 512×512 images
+        REFERENCE_IMAGE_SIZE = 512  # Reference size for trajectory line scaling
         if self.tracking_zoom_roi is not None:
             x_min, x_max, y_min, y_max = self.tracking_zoom_roi
             self.ax_tracking.set_xlim(x_min, x_max)
             self.ax_tracking.set_ylim(y_max, y_min)  # Inverted for image coordinates
-            # Scale circles based on visible ROI width vs reference size
-            visible_width = x_max - x_min
+            visible_width = x_max - x_min if (x_max - x_min) > 0 else max(normalized_image.shape[1], normalized_image.shape[0])
             if visible_width > 0:
                 zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / visible_width)
         else:
-            # Full view: scale down circles for images larger than reference
-            full_width = max(normalized_image.shape[1], normalized_image.shape[0])
-            zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / full_width)
-        
-        dpi = self.figure_tracking.get_dpi()
-        marker_scale = dpi / 100.0
-        # Apply zoom-aware line width (thinner at full view, thicker when zoomed)
-        spot_linewidth = max(0.3, 1.0 * zoom_scale)
+            visible_width = max(normalized_image.shape[1], normalized_image.shape[0])
+            zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / visible_width)
+
+        # Compute crisp, DPI-independent spot rings in typographic points (1/72 inch)
+        ax_pos = self.ax_tracking.get_position()
+        ax_width_pts = max(120.0, float(self.figure_tracking.get_figwidth()) * float(ax_pos.width) * 72.0)
+        pts_per_data_px = ax_width_pts / max(float(visible_width), 1.0)
+        spot_diameter_pts = float(
+            np.clip((float(self.yx_spot_size_in_px) + 2.0) * pts_per_data_px, 4.8, 22.0)
+        )
+        spot_marker_s = (spot_diameter_pts ** 2) * SCALE_SPOTS
+        spot_linewidth = float(np.clip(1.25 * (spot_diameter_pts / 7.5), 1.1, 1.9))
+        legend_marker_s = 36.0
         
         # Get tracking data for current frame
         # Priority: 1) Multi-channel tracking data for this frame (filtered by channel if needed)
@@ -10468,7 +10559,7 @@ class MicroLiveGUI(QMainWindow):
                     if not single_spots.empty:
                         self.ax_tracking.scatter(
                             single_spots['x'], single_spots['y'],
-                            s=self.yx_spot_size_in_px * 6 * marker_scale * SCALE_SPOTS * zoom_scale,
+                            s=spot_marker_s,
                             marker='o', linewidth=spot_linewidth,
                             edgecolors=edge_color, facecolors='none'
                         )
@@ -10476,7 +10567,7 @@ class MicroLiveGUI(QMainWindow):
                     if not cluster_spots.empty:
                         self.ax_tracking.scatter(
                             cluster_spots['x'], cluster_spots['y'],
-                            s=self.yx_spot_size_in_px * 6 * marker_scale * SCALE_SPOTS * zoom_scale,
+                            s=spot_marker_s,
                             marker='s', linewidth=spot_linewidth,
                             edgecolors=edge_color, facecolors='none'
                         )
@@ -10484,8 +10575,8 @@ class MicroLiveGUI(QMainWindow):
                     # Add legend entry for this channel
                     total_count = len(df_ch)
                     ch_legend = self.ax_tracking.scatter([], [],
-                                                         s=self.yx_spot_size_in_px * 5 * marker_scale,
-                                                         marker='o', linewidth=spot_linewidth,
+                                                         s=legend_marker_s,
+                                                         marker='o', linewidth=1.2,
                                                          edgecolors=edge_color, facecolors='none')
                     legend_handles.append(ch_legend)
                     legend_labels.append(f"Ch {int(spot_type)}: {total_count}")
@@ -10504,40 +10595,40 @@ class MicroLiveGUI(QMainWindow):
                 if not single_spots.empty:
                     self.ax_tracking.scatter(
                         single_spots['x'], single_spots['y'],
-                        s=self.yx_spot_size_in_px * 6 * marker_scale * SCALE_SPOTS * zoom_scale,
+                        s=spot_marker_s,
                         marker='o', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
                     )
                     count_spots = single_spots.shape[0]
                     spot_legend = self.ax_tracking.scatter([], [],
-                                                           s=self.yx_spot_size_in_px * 5 * marker_scale,
-                                                           marker='o', linewidth=spot_linewidth,
+                                                           s=legend_marker_s,
+                                                           marker='o', linewidth=1.2,
                                                            edgecolors=edge_color, facecolors='none')
                     legend_handles.append(spot_legend)
                     legend_labels.append(f"Spots: {count_spots}")
                 else:
                     self.ax_tracking.scatter(
                         [], [],
-                        s=self.yx_spot_size_in_px * 6 * marker_scale * SCALE_SPOTS * zoom_scale,
+                        s=spot_marker_s,
                         marker='o', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
                     )
                     legend_labels.append(f"Spots: 0")
                     legend_handles.append(self.ax_tracking.scatter([], [],
-                                                                   s=self.yx_spot_size_in_px * 5 * marker_scale,
-                                                                   marker='o', linewidth=spot_linewidth,
+                                                                   s=legend_marker_s,
+                                                                   marker='o', linewidth=1.2,
                                                                    edgecolors=edge_color, facecolors='none'))
                 if not cluster_spots.empty:
                     self.ax_tracking.scatter(
                         cluster_spots['x'], cluster_spots['y'],
-                        s=self.yx_spot_size_in_px * 6 * marker_scale * SCALE_SPOTS * zoom_scale,
+                        s=spot_marker_s,
                         marker='s', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
                     )
                     count_clusters = cluster_spots.shape[0]
                     cluster_legend = self.ax_tracking.scatter([], [],
-                                                              s=self.yx_spot_size_in_px * 5 * marker_scale * SCALE_SPOTS,
-                                                              marker='s', linewidth=spot_linewidth,
+                                                              s=legend_marker_s,
+                                                              marker='s', linewidth=1.2,
                                                               edgecolors=edge_color, facecolors='none')
                     legend_handles.append(cluster_legend)
                     legend_labels.append(f"Clusters: {count_clusters}")
@@ -10720,11 +10811,8 @@ class MicroLiveGUI(QMainWindow):
                                             edgecolor='#555555', facecolor='none', linestyle='-')
             self.ax_tracking.add_patch(img_border)
         
-        # Use tight_layout for proper spacing
-        try:
-            self.figure_tracking.tight_layout()
-        except Exception:
-            pass  # Ignore layout errors
+        # Run tight_layout only when figure geometry or image shape changes
+        self._maybe_tight_layout(self.figure_tracking, normalized_image.shape[:2])
         
         # Apply zoom AFTER tight_layout to ensure limits are not reset
         if self.tracking_zoom_roi is not None:
@@ -17775,12 +17863,9 @@ class MicroLiveGUI(QMainWindow):
             image_scale = min(1.0, max(0.3, (W / 2048.0) ** 0.5))
             zoom_scale = image_scale
         
-        # Plot markers - dynamic size like tracking tab (unfilled circles/squares)
-        dpi = fig.get_dpi()
-        marker_scale = dpi / 100.0
-        base_marker_size = 20  # Base size in points^2
-        marker_size = base_marker_size * marker_scale * zoom_scale
-        linewidth = max(0.3, 1.0 * zoom_scale)  # Thinner at full view, thicker when zoomed
+        # Plot markers - DPI-safe sizing (unfilled circles/squares)
+        marker_size = max(22.0, 38.0 * zoom_scale)
+        linewidth = max(1.1, 1.25 * zoom_scale)
         
         if spots_ch0_only:
             xs, ys = zip(*spots_ch0_only)
@@ -18465,10 +18550,17 @@ class MicroLiveGUI(QMainWindow):
 
     def next_frame_tracking_vis(self):
         """Advance to next frame for Tracking Visualization tab only."""
-        if not self._advance_shared_playback_frame('frame_label_tracking_vis', 'time_slider_tracking_vis'):
+        if getattr(self, '_in_playback_tick', False):
             return
-        if getattr(self, 'has_tracked', False) and not self.df_tracking.empty:
-            self.display_tracking_visualization()
+        self._in_playback_tick = True
+        try:
+            if not self._advance_shared_playback_frame('frame_label_tracking_vis', 'time_slider_tracking_vis'):
+                return
+            if getattr(self, 'has_tracked', False) and not self.df_tracking.empty:
+                self.display_tracking_visualization()
+                self._flush_playback_canvas(getattr(self, 'canvas_tracking_vis', None))
+        finally:
+            self._in_playback_tick = False
 
     def select_tracking_vis_channel(self, channel_idx):
         """Handle channel button click in Tracking Visualization tab (single-channel mode)."""
