@@ -38,17 +38,30 @@ def preprocess_crop(crop) -> np.ndarray:
     """Convert a variable-size crop into a canonical (2, 11, 11) float32 tensor array.
 
     Handles PIL Images or NumPy arrays of any integer/float range (`[0, 1]` or `[0, 255]`),
-    sanitizes non-finite values, center-crops axes > 11 px, edge-pads axes < 11 px, and
-    returns `[local_minmax, clipped_robust_annular_z]`.
+    imputes non-finite values using finite crop statistics, center-crops axes > 11 px,
+    edge-pads axes < 11 px, and returns `[local_minmax, clipped_robust_annular_z]`.
     """
-    arr = np.nan_to_num(np.asarray(crop, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    if arr.ndim == 3:
-        arr = arr[:, :, 0]
-    if arr.ndim != 2:
-        raise ValueError(f"Expected a 2D grayscale crop, got shape {arr.shape}.")
+    raw = np.asarray(crop, dtype=np.float32)
+    if raw.ndim == 3:
+        raw = raw[:, :, 0]
+    if raw.ndim != 2:
+        raise ValueError(f"Expected a 2D grayscale crop, got shape {raw.shape}.")
 
     target = CANONICAL_CROP_SIZE
-    h, w = arr.shape
+    h, w = raw.shape
+    if h == 0 or w == 0:
+        return np.zeros((2, target, target), dtype=np.float32)
+
+    if not np.all(np.isfinite(raw)):
+        finite_vals = raw[np.isfinite(raw)]
+        if finite_vals.size == 0:
+            return np.zeros((2, target, target), dtype=np.float32)
+        arr = raw.copy()
+        arr[np.isnan(arr)] = float(np.median(finite_vals))
+        arr[np.isposinf(arr)] = float(np.max(finite_vals))
+        arr[np.isneginf(arr)] = float(np.min(finite_vals))
+    else:
+        arr = raw
     if h > target:
         sy = (h - target) // 2
         arr = arr[sy:sy + target, :]

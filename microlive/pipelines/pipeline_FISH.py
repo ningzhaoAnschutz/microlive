@@ -39,6 +39,8 @@ License:
     GPL v3
 """
 from microlive.imports import *
+from scipy.ndimage import center_of_mass
+from skimage.segmentation import find_boundaries
 
 # =============================================================================
 # Constants
@@ -104,7 +106,8 @@ def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
     if data_path.is_dir():
         all_suffixes = TIFF_SUFFIXES | LIF_SUFFIXES | CZI_SUFFIXES
         file_paths = sorted([p for p in data_path.iterdir()
-                             if p.suffix.lower() in all_suffixes])
+                             if p.is_file() and not p.name.startswith('.')
+                             and p.suffix.lower() in all_suffixes])
         if not file_paths:
             raise FileNotFoundError(
                 f"No TIFF/LIF/CZI files found in directory: {data_path}"
@@ -173,10 +176,18 @@ def load_bioio(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
 
 
 def load_single_tiff(tiff_path, input_axis_order):
-    """Read a single TIFF and reshape to [T, Z, Y, X, C] via ConvertFormat."""
+    """Read a single TIFF and reshape to [T, Z, Y, X, C]."""
+    if input_axis_order is None:
+        try:
+            arr, _ = mi.ReadTif(
+                tiff_path, show_metadata=False, format='TZYXC'
+            ).read_tiff(allow_unmapped_axes=False)
+            return arr
+        except ValueError:
+            pass
     raw = tifffile.imread(str(tiff_path))
     if input_axis_order is None:
-        # Best-effort fallback for common ZYXC layout with a warning
+        # Best-effort fallback for bare unannotated ZYXC/TZYXC layouts with a warning
         if raw.ndim == 4:
             warnings.warn(
                 f"input_axis_order not provided for {tiff_path.name}; "
@@ -491,10 +502,20 @@ def compute_kneedle_threshold(
         object_radius_px=spot_radius_px, ndim=3,
     )
 
-    image_single = image_TZYXC[0, :, :, :, channel]
+    image_single = np.asarray(image_TZYXC[0, :, :, :, channel])
+    if image_single.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
+        image_single = image_single.astype(np.float32)
+    if np.issubdtype(image_single.dtype, np.floating) and not np.all(np.isfinite(image_single)):
+        fv = image_single[np.isfinite(image_single)]
+        fill = float(np.median(fv)) if fv.size > 0 else 0.0
+        image_single = np.where(np.isfinite(image_single), image_single, fill)
+    if image_single.size == 0 or float(np.max(image_single)) <= float(np.min(image_single)):
+        return float(np.max(image_single)) + 1.0 if image_single.size > 0 else 1.0
     thresholds, count_spots, _ = detection.get_elbow_values(
         image_single, voxel_size=voxel_size, spot_radius=spot_radius_nm,
     )
+    if len(thresholds) < 2 or len(count_spots) < 2:
+        return float(np.max(image_single)) + 1.0
 
     # log1p-compress counts so the near-vertical noise-floor drop doesn't
     # skew the kneedle diagonal. Smooth, then normalize both axes to [0,1].
@@ -518,21 +539,23 @@ def compute_kneedle_threshold(
 
     if save_path is not None:
         fig, axes = plt.subplots(1, 2, figsize=(8, 3))
-        axes[0].plot(thresholds, count_spots, color='gray', linewidth=2)
-        axes[0].plot(thresholds[idx_knee], count_spots[idx_knee],
-                     'o', color='green', markersize=10,
-                     label=f'knee (raw thr={raw_threshold:.1f})')
-        axes[0].set_yscale('log')
-        axes[0].set_title(f'Number Spots (log) - Channel {channel}')
-        axes[0].legend()
-        axes[1].plot(thresholds[:search_end], distances[:search_end],
-                     color='dodgerblue', linewidth=2)
-        axes[1].axvline(thresholds[idx_knee], color='green', ls='--', lw=1.5)
-        axes[1].set_title(f'Kneedle distance - Channel {channel}')
-        axes[1].set_ylabel('Distance from diagonal')
-        plt.tight_layout()
-        plt.savefig(str(save_path), dpi=100, bbox_inches='tight')
-        plt.close(fig)
+        try:
+            axes[0].plot(thresholds, count_spots, color='gray', linewidth=2)
+            axes[0].plot(thresholds[idx_knee], count_spots[idx_knee],
+                         'o', color='green', markersize=10,
+                         label=f'knee (raw thr={raw_threshold:.1f})')
+            axes[0].set_yscale('log')
+            axes[0].set_title(f'Number Spots (log) - Channel {channel}')
+            axes[0].legend()
+            axes[1].plot(thresholds[:search_end], distances[:search_end],
+                         color='dodgerblue', linewidth=2)
+            axes[1].axvline(thresholds[idx_knee], color='green', ls='--', lw=1.5)
+            axes[1].set_title(f'Kneedle distance - Channel {channel}')
+            axes[1].set_ylabel('Distance from diagonal')
+            plt.tight_layout()
+            plt.savefig(str(save_path), dpi=100, bbox_inches='tight')
+        finally:
+            plt.close(fig)
 
     return raw_threshold
 
@@ -692,93 +715,112 @@ def detect_and_quantify(
 
 def build_cell_summary(df_spots, mask_cytosol, mask_nucleus, channels_spots):
     """Count spots and clusters per cell, split by compartment and channel."""
-    rows = []
     if mask_cytosol is None or np.max(mask_cytosol) == 0:
         return pd.DataFrame()
 
-    cell_ids = [v for v in np.unique(mask_cytosol) if v != 0]
+    cyto_counts = np.bincount(mask_cytosol.ravel())
+    cell_ids = np.flatnonzero(cyto_counts[1:]) + 1
+    if len(cell_ids) == 0:
+        return pd.DataFrame()
 
-    def spots_for_cell(mask_label):
-        """Return df_spots rows for the given mask label (0-indexed cell_id)."""
-        if df_spots.empty:
-            return df_spots
-        return df_spots[df_spots['cell_id'] == mask_label - 1]
+    nuc_counts = np.bincount(mask_nucleus.ravel()) if mask_nucleus is not None else None
+    n_cells = len(cell_ids)
+    cell_id_zero = (cell_ids - 1).astype(int)
 
-    for mask_label in cell_ids:
-        cell_area = int(np.sum(mask_cytosol == mask_label))
-        nuc_area = (int(np.sum(mask_nucleus == mask_label))
-                    if mask_nucleus is not None else 0)
-        # Clamp: synchronize_masks aligns labels but not geometry, so a nucleus
-        # can have pixels outside its cytosol label (protrusion/border).
-        cyto_area = max(0, cell_area - nuc_area)
-        sub = spots_for_cell(mask_label)
+    cell_areas = cyto_counts[cell_ids].astype(int)
+    if nuc_counts is not None:
+        nuc_areas = np.array(
+            [int(nuc_counts[lbl]) if lbl < len(nuc_counts) else 0 for lbl in cell_ids],
+            dtype=int,
+        )
+    else:
+        nuc_areas = np.zeros(n_cells, dtype=int)
+    # Clamp: synchronize_masks aligns labels but not geometry, so a nucleus
+    # can have pixels outside its cytosol label (protrusion/border).
+    cyto_areas = np.maximum(0, cell_areas - nuc_areas)
 
-        row = {
-            'cell_id': int(mask_label - 1),
-            'cell_area_px': cell_area,
-            'nuc_area_px': nuc_area,
-            'cyto_area_px': cyto_area,
-        }
+    data = {
+        'cell_id': cell_id_zero,
+        'cell_area_px': cell_areas,
+        'nuc_area_px': nuc_areas,
+        'cyto_area_px': cyto_areas,
+    }
 
-        has_nuc_col = 'is_nuc' in sub.columns
-        has_cluster_col = 'is_cluster' in sub.columns
-        has_size_col = 'cluster_size' in sub.columns
+    has_spots = not df_spots.empty
+    has_nuc_col = has_spots and 'is_nuc' in df_spots.columns
+    has_cluster_col = has_spots and 'is_cluster' in df_spots.columns
+    has_size_col = has_spots and 'cluster_size' in df_spots.columns
+    has_type_col = has_spots and 'spot_type' in df_spots.columns
 
-        total_spots_all_ch = 0
-        total_clusters_all_ch = 0
-        total_mrna_all_ch = 0
+    total_spots_all_ch = np.zeros(n_cells, dtype=int)
+    total_clusters_all_ch = np.zeros(n_cells, dtype=int)
+    total_mrna_all_ch = np.zeros(n_cells, dtype=int)
+    idx = pd.Index(cell_id_zero)
 
-        for ch in channels_spots:
-            ch_sub = sub[sub['spot_type'] == ch] if 'spot_type' in sub.columns else sub
-            if has_cluster_col:
-                singles = ch_sub[ch_sub['is_cluster'] == 0]
-                clusters = ch_sub[ch_sub['is_cluster'] == 1]
-            else:
-                singles = ch_sub
-                clusters = ch_sub.iloc[0:0]
-            if has_nuc_col:
-                n_s_nuc = int((singles['is_nuc'] == 1).sum())
-                n_s_cyto = int((singles['is_nuc'] == 0).sum())
-                n_c_nuc = int((clusters['is_nuc'] == 1).sum())
-                n_c_cyto = int((clusters['is_nuc'] == 0).sum())
-                rna_in_cl_nuc = (int(clusters.loc[clusters['is_nuc'] == 1,
-                                                  'cluster_size'].sum())
-                                 if has_size_col else 0)
-                rna_in_cl_cyto = (int(clusters.loc[clusters['is_nuc'] == 0,
-                                                   'cluster_size'].sum())
-                                  if has_size_col else 0)
-            else:
-                n_s_nuc, n_s_cyto = 0, len(singles)
-                n_c_nuc, n_c_cyto = 0, len(clusters)
-                rna_in_cl_nuc = 0
-                rna_in_cl_cyto = (int(clusters['cluster_size'].sum())
-                                  if has_size_col else 0)
+    def _agg_counts(sub_df, value_col=None):
+        if sub_df.empty:
+            return np.zeros(n_cells, dtype=int)
+        if value_col is None:
+            s = sub_df.groupby('cell_id', sort=False).size()
+        else:
+            s = sub_df.groupby('cell_id', sort=False)[value_col].sum()
+        return s.reindex(idx, fill_value=0).to_numpy(dtype=int)
 
-            # Total mRNA = single-molecule spots + sum of cluster_size over
-            # clusters (the engine reports how many mRNA live inside each
-            # cluster). Without this, a cluster of 50 would be counted as 0.
-            mrna_nuc = n_s_nuc + rna_in_cl_nuc
-            mrna_cyto = n_s_cyto + rna_in_cl_cyto
+    for ch in channels_spots:
+        if not has_spots:
+            ch_sub = df_spots
+        elif has_type_col:
+            ch_sub = df_spots[df_spots['spot_type'] == ch]
+        else:
+            ch_sub = df_spots
 
-            row[f'spots_in_nuc_ch_{ch}'] = n_s_nuc
-            row[f'spots_in_cyto_ch_{ch}'] = n_s_cyto
-            row[f'clusters_in_nuc_ch_{ch}'] = n_c_nuc
-            row[f'clusters_in_cyto_ch_{ch}'] = n_c_cyto
-            row[f'total_spots_ch_{ch}'] = n_s_nuc + n_s_cyto
-            row[f'total_clusters_ch_{ch}'] = n_c_nuc + n_c_cyto
-            row[f'mrna_in_nuc_ch_{ch}'] = mrna_nuc
-            row[f'mrna_in_cyto_ch_{ch}'] = mrna_cyto
-            row[f'total_mrna_ch_{ch}'] = mrna_nuc + mrna_cyto
-            total_spots_all_ch += n_s_nuc + n_s_cyto
-            total_clusters_all_ch += n_c_nuc + n_c_cyto
-            total_mrna_all_ch += mrna_nuc + mrna_cyto
+        if has_cluster_col and not ch_sub.empty:
+            singles = ch_sub[ch_sub['is_cluster'] == 0]
+            clusters = ch_sub[ch_sub['is_cluster'] == 1]
+        else:
+            singles = ch_sub
+            clusters = ch_sub.iloc[0:0]
 
-        row['total_spots'] = total_spots_all_ch
-        row['total_clusters'] = total_clusters_all_ch
-        row['total_mrna'] = total_mrna_all_ch
-        rows.append(row)
+        if has_nuc_col and not ch_sub.empty:
+            n_s_nuc = _agg_counts(singles[singles['is_nuc'] == 1])
+            n_s_cyto = _agg_counts(singles[singles['is_nuc'] == 0])
+            c_nuc = clusters[clusters['is_nuc'] == 1]
+            c_cyto = clusters[clusters['is_nuc'] == 0]
+            n_c_nuc = _agg_counts(c_nuc)
+            n_c_cyto = _agg_counts(c_cyto)
+            rna_in_cl_nuc = _agg_counts(c_nuc, 'cluster_size') if has_size_col else np.zeros(n_cells, dtype=int)
+            rna_in_cl_cyto = _agg_counts(c_cyto, 'cluster_size') if has_size_col else np.zeros(n_cells, dtype=int)
+        else:
+            n_s_nuc = np.zeros(n_cells, dtype=int)
+            n_s_cyto = _agg_counts(singles)
+            n_c_nuc = np.zeros(n_cells, dtype=int)
+            n_c_cyto = _agg_counts(clusters)
+            rna_in_cl_nuc = np.zeros(n_cells, dtype=int)
+            rna_in_cl_cyto = _agg_counts(clusters, 'cluster_size') if has_size_col else np.zeros(n_cells, dtype=int)
 
-    return pd.DataFrame(rows)
+        # Total mRNA = single-molecule spots + sum of cluster_size over
+        # clusters (the engine reports how many mRNA live inside each
+        # cluster). Without this, a cluster of 50 would be counted as 0.
+        mrna_nuc = n_s_nuc + rna_in_cl_nuc
+        mrna_cyto = n_s_cyto + rna_in_cl_cyto
+
+        data[f'spots_in_nuc_ch_{ch}'] = n_s_nuc
+        data[f'spots_in_cyto_ch_{ch}'] = n_s_cyto
+        data[f'clusters_in_nuc_ch_{ch}'] = n_c_nuc
+        data[f'clusters_in_cyto_ch_{ch}'] = n_c_cyto
+        data[f'total_spots_ch_{ch}'] = n_s_nuc + n_s_cyto
+        data[f'total_clusters_ch_{ch}'] = n_c_nuc + n_c_cyto
+        data[f'mrna_in_nuc_ch_{ch}'] = mrna_nuc
+        data[f'mrna_in_cyto_ch_{ch}'] = mrna_cyto
+        data[f'total_mrna_ch_{ch}'] = mrna_nuc + mrna_cyto
+        total_spots_all_ch += n_s_nuc + n_s_cyto
+        total_clusters_all_ch += n_c_nuc + n_c_cyto
+        total_mrna_all_ch += mrna_nuc + mrna_cyto
+
+    data['total_spots'] = total_spots_all_ch
+    data['total_clusters'] = total_clusters_all_ch
+    data['total_mrna'] = total_mrna_all_ch
+    return pd.DataFrame(data)
 
 
 # =============================================================================
@@ -797,33 +839,35 @@ def render_raw_channels(image_TZYXC, channel_names, save_path, z_index=None):
     vmaxes = [np.percentile(img_slice[:, :, i], 99.5) for i in range(n_ch)]
 
     fig, axes = plt.subplots(1, n_ch + 1, figsize=(4 * (n_ch + 1), 4))
-    if n_ch + 1 == 1:
-        axes = np.array([axes])
-    for i in range(n_ch):
-        name = names[i] if names and i < len(names) else f'Channel {i}'
-        axes[i].imshow(img_slice[:, :, i], cmap=cmaps[i],
-                       vmin=0, vmax=vmaxes[i] if vmaxes[i] > 0 else 1)
-        axes[i].set_title(str(name), fontsize=10, fontweight='bold')
-        axes[i].axis('off')
+    try:
+        if n_ch + 1 == 1:
+            axes = np.array([axes])
+        for i in range(n_ch):
+            name = names[i] if names and i < len(names) else f'Channel {i}'
+            axes[i].imshow(img_slice[:, :, i], cmap=cmaps[i],
+                           vmin=0, vmax=vmaxes[i] if vmaxes[i] > 0 else 1)
+            axes[i].set_title(str(name), fontsize=10, fontweight='bold')
+            axes[i].axis('off')
 
-    # Standard fluorescence-merge convention: ch0 → Blue (DAPI-like short
-    # wavelength), ch1 → Green, last channel → Red (long wavelength, typically
-    # the smFISH / Cy5 channel in multichannel setups).
-    merged = np.zeros((*img_slice.shape[:2], 3), dtype=np.float32)
-    if n_ch >= 1:
-        merged[:, :, 2] = img_slice[:, :, 0] / max(vmaxes[0], 1)
-    if n_ch >= 2:
-        merged[:, :, 1] = img_slice[:, :, 1] / max(vmaxes[1], 1)
-    if n_ch >= 3:
-        r_idx = n_ch - 1
-        merged[:, :, 0] = img_slice[:, :, r_idx] / max(vmaxes[r_idx], 1)
-    merged = np.clip(merged, 0, 1)
-    axes[-1].imshow(merged)
-    axes[-1].set_title('Merged', fontsize=10, fontweight='bold')
-    axes[-1].axis('off')
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=100, bbox_inches='tight')
-    plt.close(fig)
+        # Standard fluorescence-merge convention: ch0 → Blue (DAPI-like short
+        # wavelength), ch1 → Green, last channel → Red (long wavelength, typically
+        # the smFISH / Cy5 channel in multichannel setups).
+        merged = np.zeros((*img_slice.shape[:2], 3), dtype=np.float32)
+        if n_ch >= 1:
+            merged[:, :, 2] = img_slice[:, :, 0] / max(vmaxes[0], 1)
+        if n_ch >= 2:
+            merged[:, :, 1] = img_slice[:, :, 1] / max(vmaxes[1], 1)
+        if n_ch >= 3:
+            r_idx = n_ch - 1
+            merged[:, :, 0] = img_slice[:, :, r_idx] / max(vmaxes[r_idx], 1)
+        merged = np.clip(merged, 0, 1)
+        axes[-1].imshow(merged)
+        axes[-1].set_title('Merged', fontsize=10, fontweight='bold')
+        axes[-1].axis('off')
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=100, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
 def render_segmentation(image_TZYXC, mask_cytosol, mask_nucleus,
@@ -833,43 +877,47 @@ def render_segmentation(image_TZYXC, mask_cytosol, mask_nucleus,
     z_mid = image_TZYXC.shape[1] // 2
     if channel_cytosol is not None:
         cyto_bg = np.max(image_TZYXC[0, :, :, :, channel_cytosol], axis=0)
-    else:
+    elif channel_nucleus is not None:
         cyto_bg = np.max(image_TZYXC[0, :, :, :, channel_nucleus], axis=0)
+    else:
+        cyto_bg = np.max(image_TZYXC[0, :, :, :, 0], axis=0)
     if channel_nucleus is not None:
         nuc_bg = image_TZYXC[0, z_mid, :, :, channel_nucleus]
     else:
         nuc_bg = cyto_bg
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    n_cyto = int(np.max(mask_cytosol)) if mask_cytosol is not None else 0
-    n_nuc = int(np.max(mask_nucleus)) if mask_nucleus is not None else 0
-    n_cno = int(np.max(mask_cytosol_no_nuclei)) if mask_cytosol_no_nuclei is not None else 0
+    try:
+        n_cyto = int(np.max(mask_cytosol)) if mask_cytosol is not None else 0
+        n_nuc = int(np.max(mask_nucleus)) if mask_nucleus is not None else 0
+        n_cno = int(np.max(mask_cytosol_no_nuclei)) if mask_cytosol_no_nuclei is not None else 0
 
-    axes[0].imshow(cyto_bg, cmap='gray')
-    if mask_cytosol is not None and n_cyto > 0:
-        axes[0].imshow(np.ma.masked_where(mask_cytosol == 0, mask_cytosol),
-                       cmap='tab10', alpha=0.4)
-    axes[0].set_title(f'Cytosol ({n_cyto} cells)')
-    axes[0].axis('off')
+        axes[0].imshow(cyto_bg, cmap='gray')
+        if mask_cytosol is not None and n_cyto > 0:
+            axes[0].imshow(np.ma.masked_where(mask_cytosol == 0, mask_cytosol),
+                           cmap='tab10', alpha=0.4)
+        axes[0].set_title(f'Cytosol ({n_cyto} cells)')
+        axes[0].axis('off')
 
-    axes[1].imshow(nuc_bg, cmap='gray')
-    if mask_nucleus is not None and n_nuc > 0:
-        axes[1].imshow(np.ma.masked_where(mask_nucleus == 0, mask_nucleus),
-                       cmap='tab10', alpha=0.4)
-    axes[1].set_title(f'Nucleus ({n_nuc} nuclei)')
-    axes[1].axis('off')
+        axes[1].imshow(nuc_bg, cmap='gray')
+        if mask_nucleus is not None and n_nuc > 0:
+            axes[1].imshow(np.ma.masked_where(mask_nucleus == 0, mask_nucleus),
+                           cmap='tab10', alpha=0.4)
+        axes[1].set_title(f'Nucleus ({n_nuc} nuclei)')
+        axes[1].axis('off')
 
-    axes[2].imshow(cyto_bg, cmap='gray')
-    if mask_cytosol_no_nuclei is not None and n_cno > 0:
-        axes[2].imshow(np.ma.masked_where(mask_cytosol_no_nuclei == 0,
-                                          mask_cytosol_no_nuclei),
-                       cmap='tab10', alpha=0.4)
-    axes[2].set_title(f'Cytosol (no nuclei) ({n_cno} regions)')
-    axes[2].axis('off')
+        axes[2].imshow(cyto_bg, cmap='gray')
+        if mask_cytosol_no_nuclei is not None and n_cno > 0:
+            axes[2].imshow(np.ma.masked_where(mask_cytosol_no_nuclei == 0,
+                                              mask_cytosol_no_nuclei),
+                           cmap='tab10', alpha=0.4)
+        axes[2].set_title(f'Cytosol (no nuclei) ({n_cno} regions)')
+        axes[2].axis('off')
 
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150, bbox_inches='tight')
-    plt.close(fig)
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
 def render_spots_overlay(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
@@ -879,68 +927,94 @@ def render_spots_overlay(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
     use_mip = visualization_z_slice is None
     n_ch = len(channels_spots)
     fig, axes = plt.subplots(1, n_ch, figsize=(8 * n_ch, 8), squeeze=False)
-    axes = axes[0]
+    try:
+        axes = axes[0]
+        cyto_labels = np.unique(mask_cytosol) if mask_cytosol is not None else np.array([], dtype=int)
+        cyto_labels = cyto_labels[cyto_labels != 0]
+        use_vector_contours = len(cyto_labels) > 25
+        cyto_rgba = None
+        nuc_rgba = None
+        cyto_centers = None
+        if mask_cytosol is not None and len(cyto_labels) > 0:
+            if use_vector_contours:
+                cb = find_boundaries(mask_cytosol, mode='inner', background=0)
+                cyto_rgba = np.zeros((*mask_cytosol.shape, 4), dtype=np.float32)
+                cyto_rgba[cb] = (0.0, 1.0, 0.0, 0.7)
+                if mask_nucleus is not None and np.any(mask_nucleus > 0):
+                    nb = find_boundaries(mask_nucleus, mode='inner', background=0)
+                    nuc_rgba = np.zeros((*mask_nucleus.shape, 4), dtype=np.float32)
+                    nuc_rgba[nb] = (0.0, 0.0, 1.0, 0.7)
+                cyto_centers = center_of_mass(mask_cytosol > 0, labels=mask_cytosol, index=cyto_labels)
+            else:
+                cyto_props = regionprops(mask_cytosol)
+                cyto_centers = [p.centroid for p in cyto_props]
+                cyto_labels = np.array([p.label for p in cyto_props], dtype=int)
 
-    for i, ch in enumerate(channels_spots):
-        ax = axes[i]
-        if use_mip:
-            bg = np.max(image_TZYXC[0, :, :, :, ch], axis=0)
-            title = f'Ch {ch} - Max projection'
-            spots_to_plot = df_spots if not df_spots.empty else df_spots
-        else:
-            # Clamp so batches containing mixed Z depths don't IndexError
-            max_z = image_TZYXC.shape[1] - 1
-            z = min(max(int(visualization_z_slice), 0), max_z)
-            bg = image_TZYXC[0, z, :, :, ch]
-            title = f'Ch {ch} - Z = {z}'
-            spots_to_plot = df_spots[df_spots['z'] == z] if not df_spots.empty else df_spots
-        if not df_spots.empty and 'spot_type' in df_spots.columns:
-            spots_to_plot = spots_to_plot[spots_to_plot['spot_type'] == ch]
+        for i, ch in enumerate(channels_spots):
+            ax = axes[i]
+            if use_mip:
+                bg = np.max(image_TZYXC[0, :, :, :, ch], axis=0)
+                title = f'Ch {ch} - Max projection'
+                spots_to_plot = df_spots if not df_spots.empty else df_spots
+            else:
+                # Clamp so batches containing mixed Z depths don't IndexError
+                max_z = image_TZYXC.shape[1] - 1
+                z = min(max(int(visualization_z_slice), 0), max_z)
+                bg = image_TZYXC[0, z, :, :, ch]
+                title = f'Ch {ch} - Z = {z}'
+                spots_to_plot = df_spots[df_spots['z'] == z] if not df_spots.empty else df_spots
+            if not df_spots.empty and 'spot_type' in df_spots.columns:
+                spots_to_plot = spots_to_plot[spots_to_plot['spot_type'] == ch]
 
-        vmax = np.percentile(bg, 99.5)
-        ax.imshow(bg, cmap='gray', vmin=0, vmax=vmax if vmax > 0 else 1)
+            vmax = np.percentile(bg, 99.5)
+            ax.imshow(bg, cmap='gray', vmin=0, vmax=vmax if vmax > 0 else 1)
 
-        if not spots_to_plot.empty:
-            singles = spots_to_plot[spots_to_plot.get('is_cluster', 0) == 0] \
-                if 'is_cluster' in spots_to_plot.columns else spots_to_plot
-            clusters = spots_to_plot[spots_to_plot.get('is_cluster', 0) == 1] \
-                if 'is_cluster' in spots_to_plot.columns else spots_to_plot.iloc[0:0]
-            if not singles.empty:
-                ax.scatter(singles['x'], singles['y'], s=marker_size,
-                           facecolors='none', edgecolors='red',
-                           marker='s', linewidth=1, label='Spots')
-            if not clusters.empty:
-                ax.scatter(clusters['x'], clusters['y'], s=marker_size * 1.8,
-                           facecolors='none', edgecolors='cyan',
-                           marker='s', linewidth=1.5, label='Clusters')
+            if not spots_to_plot.empty:
+                singles = spots_to_plot[spots_to_plot.get('is_cluster', 0) == 0] \
+                    if 'is_cluster' in spots_to_plot.columns else spots_to_plot
+                clusters = spots_to_plot[spots_to_plot.get('is_cluster', 0) == 1] \
+                    if 'is_cluster' in spots_to_plot.columns else spots_to_plot.iloc[0:0]
+                if not singles.empty:
+                    ax.scatter(singles['x'], singles['y'], s=marker_size,
+                               facecolors='none', edgecolors='red',
+                               marker='s', linewidth=1, label='Spots')
+                if not clusters.empty:
+                    ax.scatter(clusters['x'], clusters['y'], s=marker_size * 1.8,
+                               facecolors='none', edgecolors='cyan',
+                               marker='s', linewidth=1.5, label='Clusters')
 
-        if mask_cytosol is not None:
-            for lbl in np.unique(mask_cytosol):
-                if lbl == 0:
-                    continue
-                ax.contour(mask_cytosol == lbl, levels=[0.5],
-                           colors='lime', linewidths=1, alpha=0.7)
-                if mask_nucleus is not None and np.any(mask_nucleus == lbl):
-                    ax.contour(mask_nucleus == lbl, levels=[0.5],
-                               colors='blue', linewidths=1, alpha=0.7)
-            for prop in regionprops(mask_cytosol):
-                y, x = prop.centroid
-                ax.text(x, y, str(int(prop.label - 1)), color='lime',
-                        fontsize=11, fontweight='bold', ha='center', va='center',
-                        bbox=dict(facecolor='black', alpha=0.5,
-                                  edgecolor='none', pad=1))
+            if mask_cytosol is not None and len(cyto_labels) > 0:
+                if use_vector_contours:
+                    ax.imshow(cyto_rgba)
+                    if nuc_rgba is not None:
+                        ax.imshow(nuc_rgba)
+                else:
+                    for lbl in cyto_labels:
+                        ax.contour(mask_cytosol == lbl, levels=[0.5],
+                                   colors='lime', linewidths=1, alpha=0.7)
+                        if mask_nucleus is not None and np.any(mask_nucleus == lbl):
+                            ax.contour(mask_nucleus == lbl, levels=[0.5],
+                                       colors='blue', linewidths=1, alpha=0.7)
+                for lbl, (y, x) in zip(cyto_labels, cyto_centers):
+                    if not (np.isfinite(y) and np.isfinite(x)):
+                        continue
+                    ax.text(x, y, str(int(lbl - 1)), color='lime',
+                            fontsize=11, fontweight='bold', ha='center', va='center',
+                            bbox=dict(facecolor='black', alpha=0.5,
+                                      edgecolor='none', pad=1))
 
-        handles, labels = ax.get_legend_handles_labels()
-        handles.extend([Line2D([0], [0], color='lime', lw=2),
-                        Line2D([0], [0], color='blue', lw=2)])
-        labels.extend(['Cytosol mask', 'Nucleus mask'])
-        ax.legend(handles, labels, loc='upper right', fontsize=8)
-        ax.set_title(title, fontsize=12)
-        ax.axis('off')
+            handles, labels = ax.get_legend_handles_labels()
+            handles.extend([Line2D([0], [0], color='lime', lw=2),
+                            Line2D([0], [0], color='blue', lw=2)])
+            labels.extend(['Cytosol mask', 'Nucleus mask'])
+            ax.legend(handles, labels, loc='upper right', fontsize=8)
+            ax.set_title(title, fontsize=12)
+            ax.axis('off')
 
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=100, bbox_inches='tight')
-    plt.close(fig)
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=100, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
 def render_per_cell_crops(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
@@ -998,85 +1072,87 @@ def render_per_cell_crops(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
         n_panels = n_ch + 1
         fig, axes = plt.subplots(1, n_panels, figsize=(4 * n_panels, 4),
                                  squeeze=False)
-        axes = axes[0]
+        try:
+            axes = axes[0]
 
-        # Grayscale per-channel panels with spots + contours + legend
-        for i, (ch, crop) in enumerate(zip(channels_spots, crop_by_ch)):
-            vmax = np.percentile(crop, 99.5) if crop.size else 1
-            axes[i].imshow(crop, cmap='gray', vmin=0,
-                           vmax=vmax if vmax > 0 else 1)
+            # Grayscale per-channel panels with spots + contours + legend
+            for i, (ch, crop) in enumerate(zip(channels_spots, crop_by_ch)):
+                vmax = np.percentile(crop, 99.5) if crop.size else 1
+                axes[i].imshow(crop, cmap='gray', vmin=0,
+                               vmax=vmax if vmax > 0 else 1)
 
-            if not cell_spots.empty:
-                ch_spots = cell_spots[cell_spots['spot_type'] == ch] \
-                    if 'spot_type' in cell_spots.columns else cell_spots
-                if not ch_spots.empty:
-                    xs = ch_spots['x'].values - min_x
-                    ys = ch_spots['y'].values - min_y
-                    is_cluster = (ch_spots['is_cluster'].values
-                                  if 'is_cluster' in ch_spots.columns
-                                  else np.zeros(len(ch_spots), dtype=int))
-                    singles_x = xs[is_cluster == 0]
-                    singles_y = ys[is_cluster == 0]
-                    clusters_x = xs[is_cluster == 1]
-                    clusters_y = ys[is_cluster == 1]
-                    n_singles = int(len(singles_x))
-                    n_clusters = int(len(clusters_x))
-                    if n_singles > 0:
-                        axes[i].scatter(
-                            singles_x, singles_y, s=30,
-                            facecolors='none', edgecolors='red',
-                            marker='o', linewidth=1,
-                            label=f'Spots: {n_singles}')
-                    if n_clusters > 0:
-                        axes[i].scatter(
-                            clusters_x, clusters_y, s=60,
-                            facecolors='none', edgecolors='cyan',
-                            marker='o', linewidth=1.5,
-                            label=f'Clusters: {n_clusters}')
-                    if n_singles > 0 or n_clusters > 0:
-                        legend = axes[i].legend(
-                            loc='upper right', fontsize=7,
-                            facecolor='white', framealpha=0.8)
+                if not cell_spots.empty:
+                    ch_spots = cell_spots[cell_spots['spot_type'] == ch] \
+                        if 'spot_type' in cell_spots.columns else cell_spots
+                    if not ch_spots.empty:
+                        xs = ch_spots['x'].values - min_x
+                        ys = ch_spots['y'].values - min_y
+                        is_cluster = (ch_spots['is_cluster'].values
+                                      if 'is_cluster' in ch_spots.columns
+                                      else np.zeros(len(ch_spots), dtype=int))
+                        singles_x = xs[is_cluster == 0]
+                        singles_y = ys[is_cluster == 0]
+                        clusters_x = xs[is_cluster == 1]
+                        clusters_y = ys[is_cluster == 1]
+                        n_singles = int(len(singles_x))
+                        n_clusters = int(len(clusters_x))
+                        if n_singles > 0:
+                            axes[i].scatter(
+                                singles_x, singles_y, s=30,
+                                facecolors='none', edgecolors='red',
+                                marker='o', linewidth=1,
+                                label=f'Spots: {n_singles}')
+                        if n_clusters > 0:
+                            axes[i].scatter(
+                                clusters_x, clusters_y, s=60,
+                                facecolors='none', edgecolors='cyan',
+                                marker='o', linewidth=1.5,
+                                label=f'Clusters: {n_clusters}')
+                        if n_singles > 0 or n_clusters > 0:
+                            legend = axes[i].legend(
+                                loc='upper right', fontsize=7,
+                                facecolor='white', framealpha=0.8)
 
-            if mask_cytosol is not None:
-                m_cyto = (mask_cytosol[min_y:max_y, min_x:max_x] == prop.label)
-                axes[i].contour(m_cyto, levels=[0.5], colors='magenta',
-                                linewidths=1)
-            if mask_nucleus is not None:
-                m_nuc = (mask_nucleus[min_y:max_y, min_x:max_x] == prop.label)
-                axes[i].contour(m_nuc, levels=[0.5], colors='blue',
-                                linewidths=1)
+                if mask_cytosol is not None:
+                    m_cyto = (mask_cytosol[min_y:max_y, min_x:max_x] == prop.label)
+                    axes[i].contour(m_cyto, levels=[0.5], colors='magenta',
+                                    linewidths=1)
+                if mask_nucleus is not None:
+                    m_nuc = (mask_nucleus[min_y:max_y, min_x:max_x] == prop.label)
+                    axes[i].contour(m_nuc, levels=[0.5], colors='blue',
+                                    linewidths=1)
 
-            if pixel_size_um is not None and ScaleBar is not None:
-                sb = ScaleBar(pixel_size_um, units='um',
-                              length_fraction=0.25, location='lower right',
-                              box_color='k', color='w')
-                axes[i].add_artist(sb)
+                if pixel_size_um is not None and ScaleBar is not None:
+                    sb = ScaleBar(pixel_size_um, units='um',
+                                  length_fraction=0.25, location='lower right',
+                                  box_color='k', color='w')
+                    axes[i].add_artist(sb)
 
-            axes[i].set_title(f'Cell {cell_id} - Ch {ch}', fontsize=10)
-            axes[i].axis('off')
+                axes[i].set_title(f'Cell {cell_id} - Ch {ch}', fontsize=10)
+                axes[i].axis('off')
 
-        # RGB composite panel
-        rgb_shape = crop_by_ch[0].shape
-        rgb = np.zeros((*rgb_shape, 3), dtype=np.float64)
-        color_map = [(0, 1, 0), (0, 0, 1), (1, 0, 0)]  # Green, Blue, Red
-        for ch_idx, crop in enumerate(crop_by_ch):
-            vmax = np.percentile(crop, 99.5) if crop.size else 1
-            vmax = max(vmax, 1)
-            normalized = crop.astype(np.float64) / vmax
-            color = color_map[ch_idx % len(color_map)]
-            for c_dim in range(3):
-                rgb[:, :, c_dim] += normalized * color[c_dim]
-        rgb = np.clip(rgb, 0, 1)
-        axes[-1].imshow(rgb)
-        axes[-1].set_title(f'Cell {cell_id} - RGB', fontsize=10)
-        axes[-1].axis('off')
+            # RGB composite panel
+            rgb_shape = crop_by_ch[0].shape
+            rgb = np.zeros((*rgb_shape, 3), dtype=np.float64)
+            color_map = [(0, 1, 0), (0, 0, 1), (1, 0, 0)]  # Green, Blue, Red
+            for ch_idx, crop in enumerate(crop_by_ch):
+                vmax = np.percentile(crop, 99.5) if crop.size else 1
+                vmax = max(vmax, 1)
+                normalized = crop.astype(np.float64) / vmax
+                color = color_map[ch_idx % len(color_map)]
+                for c_dim in range(3):
+                    rgb[:, :, c_dim] += normalized * color[c_dim]
+            rgb = np.clip(rgb, 0, 1)
+            axes[-1].imshow(rgb)
+            axes[-1].set_title(f'Cell {cell_id} - RGB', fontsize=10)
+            axes[-1].axis('off')
 
-        plt.tight_layout()
-        out = save_dir / f'cell_{cell_id:03d}.png'
-        plt.savefig(out, dpi=200, bbox_inches='tight')
-        plt.close(fig)
-        saved.append(out)
+            plt.tight_layout()
+            out = save_dir / f'cell_{cell_id:03d}.png'
+            plt.savefig(out, dpi=200, bbox_inches='tight')
+            saved.append(out)
+        finally:
+            plt.close(fig)
 
     return saved
 
@@ -1143,99 +1219,100 @@ def render_all_cells_gallery(
             n_rows, SUBPLOT_COLS, figsize=(fig_w, fig_h),
             squeeze=False,
         )
+        try:
+            # Clear all axes
+            for ax_row in axes:
+                for ax in ax_row:
+                    ax.axis('off')
 
-        # Clear all axes
-        for ax_row in axes:
-            for ax in ax_row:
-                ax.axis('off')
+            for cell_idx, prop in enumerate(page_props):
+                cell_id = int(prop.label - 1)
+                row = cell_idx // PAIRS_PER_ROW
+                pair_col = cell_idx % PAIRS_PER_ROW
+                col_orig = pair_col * 2       # left  panel
+                col_det  = pair_col * 2 + 1   # right panel
 
-        for cell_idx, prop in enumerate(page_props):
-            cell_id = int(prop.label - 1)
-            row = cell_idx // PAIRS_PER_ROW
-            pair_col = cell_idx % PAIRS_PER_ROW
-            col_orig = pair_col * 2       # left  panel
-            col_det  = pair_col * 2 + 1   # right panel
+                min_y, min_x, max_y, max_x = prop.bbox
+                min_y = max(0, min_y - crop_padding_px)
+                min_x = max(0, min_x - crop_padding_px)
+                max_y = min(image_TZYXC.shape[2], max_y + crop_padding_px)
+                max_x = min(image_TZYXC.shape[3], max_x + crop_padding_px)
 
-            min_y, min_x, max_y, max_x = prop.bbox
-            min_y = max(0, min_y - crop_padding_px)
-            min_x = max(0, min_x - crop_padding_px)
-            max_y = min(image_TZYXC.shape[2], max_y + crop_padding_px)
-            max_x = min(image_TZYXC.shape[3], max_x + crop_padding_px)
+                if crop_mode == 'z_slice':
+                    z = image_TZYXC.shape[1] // 2
+                    crop = image_TZYXC[0, z, min_y:max_y, min_x:max_x, display_ch]
+                else:
+                    crop = np.max(image_TZYXC[0, :, min_y:max_y, min_x:max_x,
+                                              display_ch], axis=0)
 
-            if crop_mode == 'z_slice':
-                z = image_TZYXC.shape[1] // 2
-                crop = image_TZYXC[0, z, min_y:max_y, min_x:max_x, display_ch]
-            else:
-                crop = np.max(image_TZYXC[0, :, min_y:max_y, min_x:max_x,
-                                          display_ch], axis=0)
+                vmax = np.percentile(crop, 99.5) if crop.size else 1
+                vmax = max(vmax, 1)
 
-            vmax = np.percentile(crop, 99.5) if crop.size else 1
-            vmax = max(vmax, 1)
+                # --- Left: original image ---
+                ax_img = axes[row, col_orig]
+                ax_img.imshow(crop, cmap='gray', vmin=0, vmax=vmax)
+                ax_img.set_title(f'Cell {cell_id}', fontsize=5, fontweight='bold')
+                if pixel_size_um is not None and ScaleBar is not None:
+                    sb = ScaleBar(pixel_size_um, units='um',
+                                  length_fraction=0.25, location='lower right',
+                                  box_color='k', color='w',
+                                  font_properties={'size': 3})
+                    ax_img.add_artist(sb)
 
-            # --- Left: original image ---
-            ax_img = axes[row, col_orig]
-            ax_img.imshow(crop, cmap='gray', vmin=0, vmax=vmax)
-            ax_img.set_title(f'Cell {cell_id}', fontsize=5, fontweight='bold')
-            if pixel_size_um is not None and ScaleBar is not None:
-                sb = ScaleBar(pixel_size_um, units='um',
-                              length_fraction=0.25, location='lower right',
-                              box_color='k', color='w',
-                              font_properties={'size': 3})
-                ax_img.add_artist(sb)
+                # --- Right: detection overlay ---
+                ax_det = axes[row, col_det]
+                ax_det.imshow(crop, cmap='gray', vmin=0, vmax=vmax)
+                ax_det.set_title(f'Cell {cell_id} \u2014 det', fontsize=5)
 
-            # --- Right: detection overlay ---
-            ax_det = axes[row, col_det]
-            ax_det.imshow(crop, cmap='gray', vmin=0, vmax=vmax)
-            ax_det.set_title(f'Cell {cell_id} \u2014 det', fontsize=5)
+                # Spots for this cell
+                cell_spots = df_spots[df_spots['cell_id'] == cell_id] \
+                    if not df_spots.empty else df_spots
+                if crop_mode == 'z_slice' and not cell_spots.empty \
+                        and 'z' in cell_spots.columns:
+                    cell_spots = cell_spots[cell_spots['z'] == z]
+                if not cell_spots.empty and 'spot_type' in cell_spots.columns:
+                    cell_spots = cell_spots[cell_spots['spot_type'] == display_ch]
 
-            # Spots for this cell
-            cell_spots = df_spots[df_spots['cell_id'] == cell_id] \
-                if not df_spots.empty else df_spots
-            if crop_mode == 'z_slice' and not cell_spots.empty \
-                    and 'z' in cell_spots.columns:
-                cell_spots = cell_spots[cell_spots['z'] == z]
-            if not cell_spots.empty and 'spot_type' in cell_spots.columns:
-                cell_spots = cell_spots[cell_spots['spot_type'] == display_ch]
+                if not cell_spots.empty:
+                    xs = cell_spots['x'].values - min_x
+                    ys = cell_spots['y'].values - min_y
+                    is_cluster = (cell_spots['is_cluster'].values
+                                  if 'is_cluster' in cell_spots.columns
+                                  else np.zeros(len(cell_spots), dtype=int))
+                    singles_mask = is_cluster == 0
+                    clusters_mask = is_cluster == 1
+                    n_singles = int(singles_mask.sum())
+                    n_clusters = int(clusters_mask.sum())
 
-            if not cell_spots.empty:
-                xs = cell_spots['x'].values - min_x
-                ys = cell_spots['y'].values - min_y
-                is_cluster = (cell_spots['is_cluster'].values
-                              if 'is_cluster' in cell_spots.columns
-                              else np.zeros(len(cell_spots), dtype=int))
-                singles_mask = is_cluster == 0
-                clusters_mask = is_cluster == 1
-                n_singles = int(singles_mask.sum())
-                n_clusters = int(clusters_mask.sum())
+                    if n_singles > 0:
+                        ax_det.scatter(xs[singles_mask], ys[singles_mask], s=10,
+                                       facecolors='none', edgecolors='red',
+                                       marker='o', linewidth=0.4,
+                                       label=f'S:{n_singles}')
+                    if n_clusters > 0:
+                        ax_det.scatter(xs[clusters_mask], ys[clusters_mask], s=20,
+                                       facecolors='none', edgecolors='cyan',
+                                       marker='o', linewidth=0.6,
+                                       label=f'C:{n_clusters}')
+                    if n_singles > 0 or n_clusters > 0:
+                        ax_det.legend(loc='upper right', fontsize=3,
+                                      facecolor='white', framealpha=0.8)
 
-                if n_singles > 0:
-                    ax_det.scatter(xs[singles_mask], ys[singles_mask], s=10,
-                                   facecolors='none', edgecolors='red',
-                                   marker='o', linewidth=0.4,
-                                   label=f'S:{n_singles}')
-                if n_clusters > 0:
-                    ax_det.scatter(xs[clusters_mask], ys[clusters_mask], s=20,
-                                   facecolors='none', edgecolors='cyan',
-                                   marker='o', linewidth=0.6,
-                                   label=f'C:{n_clusters}')
-                if n_singles > 0 or n_clusters > 0:
-                    ax_det.legend(loc='upper right', fontsize=3,
-                                  facecolor='white', framealpha=0.8)
+                # Mask contours on detection panel
+                if mask_cytosol is not None:
+                    m_cyto = (mask_cytosol[min_y:max_y, min_x:max_x] == prop.label)
+                    ax_det.contour(m_cyto, levels=[0.5], colors='magenta',
+                                   linewidths=0.4)
+                if mask_nucleus is not None:
+                    m_nuc = (mask_nucleus[min_y:max_y, min_x:max_x] == prop.label)
+                    ax_det.contour(m_nuc, levels=[0.5], colors='blue',
+                                   linewidths=0.4)
 
-            # Mask contours on detection panel
-            if mask_cytosol is not None:
-                m_cyto = (mask_cytosol[min_y:max_y, min_x:max_x] == prop.label)
-                ax_det.contour(m_cyto, levels=[0.5], colors='magenta',
-                               linewidths=0.4)
-            if mask_nucleus is not None:
-                m_nuc = (mask_nucleus[min_y:max_y, min_x:max_x] == prop.label)
-                ax_det.contour(m_nuc, levels=[0.5], colors='blue',
-                               linewidths=0.4)
-
-        plt.tight_layout()
-        page_path = save_dir / f'gallery_page_{page_idx + 1}.png'
-        plt.savefig(str(page_path), dpi=100, bbox_inches='tight')
-        plt.close(fig)
+            plt.tight_layout()
+            page_path = save_dir / f'gallery_page_{page_idx + 1}.png'
+            plt.savefig(str(page_path), dpi=100, bbox_inches='tight')
+        finally:
+            plt.close(fig)
 
 
 def render_fov_overview(
@@ -1287,39 +1364,65 @@ def render_fov_overview(
     rgb = np.clip(rgb, 0, 1)
 
     fig, ax = plt.subplots(1, 1, figsize=(12, 12))
-    ax.imshow(rgb)
+    try:
+        ax.imshow(rgb)
 
-    # Draw mask contours and cell ID labels
-    if mask_cytosol is not None:
-        for prop in regionprops(mask_cytosol):
-            lbl = prop.label
-            ax.contour(mask_cytosol == lbl, levels=[0.5],
-                       colors='magenta', linewidths=0.6, alpha=0.7)
-    if mask_nucleus is not None:
-        for prop in regionprops(mask_nucleus):
-            lbl = prop.label
-            ax.contour(mask_nucleus == lbl, levels=[0.5],
-                       colors='blue', linewidths=0.6, alpha=0.7)
-            # Cell ID label at nucleus centroid
-            y, x = prop.centroid
-            cell_id = int(lbl - 1)
-            ax.text(x, y - 15, str(cell_id), color='white', fontsize=9,
-                    fontweight='bold', ha='center', va='center',
-                    bbox=dict(facecolor='black', alpha=0.5,
-                              edgecolor='none', pad=1))
+        # Draw mask contours and cell ID labels
+        if mask_cytosol is not None:
+            cyto_labels = np.unique(mask_cytosol)
+            cyto_labels = cyto_labels[cyto_labels != 0]
+            if len(cyto_labels) > 25:
+                cb = find_boundaries(mask_cytosol, mode='inner', background=0)
+                cyto_rgba = np.zeros((*mask_cytosol.shape, 4), dtype=np.float32)
+                cyto_rgba[cb] = (1.0, 0.0, 1.0, 0.7)
+                ax.imshow(cyto_rgba)
+            else:
+                for lbl in cyto_labels:
+                    ax.contour(mask_cytosol == lbl, levels=[0.5],
+                               colors='magenta', linewidths=0.6, alpha=0.7)
+        if mask_nucleus is not None:
+            nuc_labels = np.unique(mask_nucleus)
+            nuc_labels = nuc_labels[nuc_labels != 0]
+            if len(nuc_labels) > 25:
+                nb = find_boundaries(mask_nucleus, mode='inner', background=0)
+                nuc_rgba = np.zeros((*mask_nucleus.shape, 4), dtype=np.float32)
+                nuc_rgba[nb] = (0.0, 0.0, 1.0, 0.7)
+                ax.imshow(nuc_rgba)
+                centers = center_of_mass(mask_nucleus > 0, labels=mask_nucleus, index=nuc_labels)
+                for lbl, (y, x) in zip(nuc_labels, centers):
+                    if not (np.isfinite(y) and np.isfinite(x)):
+                        continue
+                    cell_id = int(lbl - 1)
+                    ax.text(x, y - 15, str(cell_id), color='white', fontsize=9,
+                            fontweight='bold', ha='center', va='center',
+                            bbox=dict(facecolor='black', alpha=0.5,
+                                      edgecolor='none', pad=1))
+            else:
+                for prop in regionprops(mask_nucleus):
+                    lbl = prop.label
+                    ax.contour(mask_nucleus == lbl, levels=[0.5],
+                               colors='blue', linewidths=0.6, alpha=0.7)
+                    # Cell ID label at nucleus centroid
+                    y, x = prop.centroid
+                    cell_id = int(lbl - 1)
+                    ax.text(x, y - 15, str(cell_id), color='white', fontsize=9,
+                            fontweight='bold', ha='center', va='center',
+                            bbox=dict(facecolor='black', alpha=0.5,
+                                      edgecolor='none', pad=1))
 
-    if pixel_size_um is not None and ScaleBar is not None:
-        sb = ScaleBar(pixel_size_um, units='um',
-                      length_fraction=0.15, location='lower right',
-                      box_color='k', color='w',
-                      font_properties={'size': 12})
-        ax.add_artist(sb)
+        if pixel_size_um is not None and ScaleBar is not None:
+            sb = ScaleBar(pixel_size_um, units='um',
+                          length_fraction=0.15, location='lower right',
+                          box_color='k', color='w',
+                          font_properties={'size': 12})
+            ax.add_artist(sb)
 
-    ax.set_title('Field of View - All Channels', fontsize=14)
-    ax.axis('off')
-    plt.tight_layout()
-    plt.savefig(str(save_path), dpi=200, bbox_inches='tight')
-    plt.close(fig)
+        ax.set_title('Field of View - All Channels', fontsize=14)
+        ax.axis('off')
+        plt.tight_layout()
+        plt.savefig(str(save_path), dpi=200, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
 def _render_per_image_channel_boxplot(
@@ -1342,61 +1445,63 @@ def _render_per_image_channel_boxplot(
     fig, axes = plt.subplots(1, len(channels_spots),
                              figsize=(fig_w * len(channels_spots), 6),
                              facecolor='white', squeeze=False)
-    axes = axes[0]
+    try:
+        axes = axes[0]
 
-    for i, ch in enumerate(channels_spots):
-        df_plot = value_extractor(df_all_cells, ch)
-        if df_plot is None:
-            continue
-
-        ax = axes[i]
-        ax.set_facecolor('white')
-
-        sns.boxplot(
-            x='Image', y=value_col, data=df_plot,
-            order=image_names, ax=ax,
-            showfliers=False, width=0.35, whis=[5, 95],
-            boxprops={'facecolor': 'white', 'edgecolor': 'black'},
-            medianprops={'color': 'red', 'linewidth': 2},
-            whiskerprops={'color': 'black', 'linewidth': 1.5},
-            capprops={'color': 'black', 'linewidth': 1.5},
-            linewidth=1.5,
-        )
-        sns.swarmplot(
-            x='Image', y=value_col, data=df_plot,
-            order=image_names, ax=ax,
-            color='black', size=4,
-        )
-
-        ax.set_title(f'Channel {ch} - {title_suffix}',
-                     fontsize=14, fontname='Arial', color='black')
-        ax.set_xlabel('Image', fontsize=14, fontname='Arial', color='black')
-        ax.set_ylabel(ylabel, fontsize=14, fontname='Arial', color='black')
-        ax.tick_params(axis='x', rotation=45, labelsize=12, colors='black',
-                       width=2, length=6)
-        ax.tick_params(axis='y', labelsize=12, colors='black', width=2, length=6)
-        for lbl in ax.get_xticklabels():
-            lbl.set_fontname('Arial')
-            lbl.set_ha('right')
-        for lbl in ax.get_yticklabels():
-            lbl.set_fontname('Arial')
-        for spine in ax.spines.values():
-            spine.set_linewidth(2.0)
-            spine.set_color('black')
-
-        # Print mean +/- SEM per image to stdout
-        print(f'\n  Channel {ch} {title_suffix}:')
-        for name in image_names:
-            vals = df_plot.loc[df_plot['Image'] == name, value_col].dropna().values
-            if len(vals) == 0:
+        for i, ch in enumerate(channels_spots):
+            df_plot = value_extractor(df_all_cells, ch)
+            if df_plot is None:
                 continue
-            mean = vals.mean()
-            sem = vals.std() / (len(vals) ** 0.5) if len(vals) > 1 else 0
-            print(f'    {name}: {mean:.1f} +/- {sem:.2f}  (n={len(vals)})')
 
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close(fig)
+            ax = axes[i]
+            ax.set_facecolor('white')
+
+            sns.boxplot(
+                x='Image', y=value_col, data=df_plot,
+                order=image_names, ax=ax,
+                showfliers=False, width=0.35, whis=[5, 95],
+                boxprops={'facecolor': 'white', 'edgecolor': 'black'},
+                medianprops={'color': 'red', 'linewidth': 2},
+                whiskerprops={'color': 'black', 'linewidth': 1.5},
+                capprops={'color': 'black', 'linewidth': 1.5},
+                linewidth=1.5,
+            )
+            sns.swarmplot(
+                x='Image', y=value_col, data=df_plot,
+                order=image_names, ax=ax,
+                color='black', size=4,
+            )
+
+            ax.set_title(f'Channel {ch} - {title_suffix}',
+                         fontsize=14, fontname='Arial', color='black')
+            ax.set_xlabel('Image', fontsize=14, fontname='Arial', color='black')
+            ax.set_ylabel(ylabel, fontsize=14, fontname='Arial', color='black')
+            ax.tick_params(axis='x', rotation=45, labelsize=12, colors='black',
+                           width=2, length=6)
+            ax.tick_params(axis='y', labelsize=12, colors='black', width=2, length=6)
+            for lbl in ax.get_xticklabels():
+                lbl.set_fontname('Arial')
+                lbl.set_ha('right')
+            for lbl in ax.get_yticklabels():
+                lbl.set_fontname('Arial')
+            for spine in ax.spines.values():
+                spine.set_linewidth(2.0)
+                spine.set_color('black')
+
+            # Print mean +/- SEM per image to stdout
+            print(f'\n  Channel {ch} {title_suffix}:')
+            for name in image_names:
+                vals = df_plot.loc[df_plot['Image'] == name, value_col].dropna().values
+                if len(vals) == 0:
+                    continue
+                mean = vals.mean()
+                sem = vals.std() / (len(vals) ** 0.5) if len(vals) > 1 else 0
+                print(f'    {name}: {mean:.1f} +/- {sem:.2f}  (n={len(vals)})')
+
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
 def render_spots_per_cell_boxplot(df_all_cells, channels_spots, save_path):
@@ -1451,32 +1556,49 @@ def render_batch_summary_plot(df_all_cells, channels_spots, save_path):
 
 def write_metadata(txt_path, json_path, params, processed, rejected,
                     thresholds_per_image):
-    """Write human-readable txt metadata and machine-readable json metadata."""
-    meta = {
+    """Write human-readable txt metadata and strict RFC 8259 JSON metadata."""
+    def _sanitize_json(val):
+        if isinstance(val, Path):
+            return str(val)
+        if isinstance(val, dict):
+            return {str(k): _sanitize_json(v) for k, v in val.items()}
+        if isinstance(val, (list, tuple)):
+            return [_sanitize_json(v) for v in val]
+        if isinstance(val, np.ndarray):
+            return _sanitize_json(val.tolist())
+        if isinstance(val, (np.bool_, bool)):
+            return bool(val)
+        if isinstance(val, np.integer):
+            return int(val)
+        if isinstance(val, (np.floating, float)):
+            fv = float(val)
+            return fv if math.isfinite(fv) else None
+        return val
+
+    meta = _sanitize_json({
         'computer_user_name': computer_user_name,
         'timestamp': str(pd.Timestamp.now().round('s')),
         'processed_images': [str(n) for n in processed],
-        'rejected_images': [{'name': str(r['name']), 'error': r['error']}
+        'rejected_images': [{'name': str(r['name']), 'error': str(r['error'])}
                             for r in rejected],
         'thresholds_used_per_image': thresholds_per_image,
-        'parameters': {k: (str(v) if isinstance(v, Path) else v)
-                       for k, v in params.items()},
-    }
-    with open(json_path, 'w') as f:
-        json.dump(meta, f, indent=2, default=str)
+        'parameters': dict(params),
+    })
+    with open(json_path, 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=2, allow_nan=False)
 
-    with open(txt_path, 'w') as f:
-        f.write(f"MicroLive multi-cell spot detection - metadata\n")
+    with open(txt_path, 'w', encoding='utf-8') as f:
+        f.write("MicroLive multi-cell spot detection - metadata\n")
         f.write(f"{'=' * 60}\n\n")
         f.write(f"User      : {meta['computer_user_name']}\n")
         f.write(f"Timestamp : {meta['timestamp']}\n\n")
         f.write("Parameters\n----------\n")
-        max_key = max(len(k) for k in meta['parameters'])
+        max_key = max((len(k) for k in meta['parameters']), default=0)
         for k, v in meta['parameters'].items():
             f.write(f"{k.ljust(max_key)} : {v}\n")
         f.write(f"\nProcessed images ({len(processed)})\n{'-' * 18}\n")
         for i, name in enumerate(processed, 1):
-            thr = thresholds_per_image.get(str(name), 'n/a')
+            thr = meta['thresholds_used_per_image'].get(str(name), 'n/a')
             f.write(f"{i:>3}. {name}   (thresholds: {thr})\n")
         if rejected:
             f.write(f"\nRejected images ({len(rejected)})\n{'-' * 17}\n")
@@ -1929,15 +2051,16 @@ def pipeline_multicell_spot_detection(
                 image_cell_dir = None
                 pixel_size_um = pixel_xy_nm / 1000.0
 
-                # Always render per-cell crops and galleries for the PDF
-                tmp_cell_dir = tmp_image_dir / 'per_cell'
-                render_per_cell_crops(
-                    image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                    channels_spots, tmp_cell_dir,
-                    crop_padding_px=crop_padding_px, crop_mode=crop_mode,
-                    pixel_size_um=pixel_size_um,
-                )
-                image_cell_dir = tmp_cell_dir
+                # Render per-cell crops only when explicitly requested
+                if save_per_cell_crops:
+                    disk_cell_dir = image_dir / 'per_cell'
+                    render_per_cell_crops(
+                        image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                        channels_spots, disk_cell_dir,
+                        crop_padding_px=crop_padding_px, crop_mode=crop_mode,
+                        pixel_size_um=pixel_size_um,
+                    )
+                    image_cell_dir = disk_cell_dir
 
                 gallery_path = tmp_image_dir / 'all_cells_gallery.png'
                 render_all_cells_gallery(
@@ -1966,12 +2089,6 @@ def pipeline_multicell_spot_detection(
                 threshold_pngs = sorted(tmp_image_dir.glob('threshold_*.png'))
                 for thr_png in threshold_pngs:
                     image_extra_pages.append(('Threshold selection', thr_png))
-
-                # Optionally copy per-cell crops to permanent disk location
-                if save_per_cell_crops:
-                    disk_cell_dir = image_dir / 'per_cell'
-                    shutil.copytree(tmp_cell_dir, disk_cell_dir,
-                                    dirs_exist_ok=True)
 
                 # Optionally copy all intermediate PNGs to permanent disk location
                 if save_individual_images:

@@ -11,6 +11,7 @@ and the Aurora presentation layer used by the final :class:`GUI` window.
 import sys
 import os
 import gc
+import html
 from joblib import cpu_count
 NUMBER_OF_CORES = cpu_count()
 
@@ -445,39 +446,47 @@ class Plots:
             else:
                 G_tau = normalized_correlation[start_lag:]
                 taus = lags[start_lag:]
-            G_tau = np.nan_to_num(G_tau)
-            tail_length = max(1, len(G_tau) // 10)
-            C_guess = np.mean(G_tau[-tail_length:])
-            G0 = G_tau[0]
-            A_guess = G0 - C_guess
-            target_value = C_guess + A_guess / np.e
-            idx_tau_c = np.argmin(np.abs(G_tau - target_value))
-            if idx_tau_c == 0:
-                tau_c_guess = 0.5 * taus[-1]  # fallback
+            finite_mask = np.isfinite(G_tau) & np.isfinite(taus)
+            G_tau = G_tau[finite_mask]
+            taus = taus[finite_mask]
+            if len(G_tau) < 3:
+                logging.debug("Skipping exponential dwell-time fit: fewer than 3 finite lag points.")
+                ax.axhline(y=de_correlation_threshold, color='r', linestyle='--', linewidth=1)
             else:
-                tau_c_guess = taus[idx_tau_c]
-            initial_guess = [A_guess, tau_c_guess, C_guess]
-            params, _ = curve_fit(single_exponential_decay, taus, G_tau, p0=initial_guess)
-            A_fitted, tau_c_fitted, C_fitted = params
-            G_fitted = single_exponential_decay(taus, *params)
-            G0_fitted = single_exponential_decay(0, A_fitted, tau_c_fitted, C_fitted)
-            if verbose:
-                logging.info(f"Fitted G(0): {G0_fitted}")
-            threshold_value = de_correlation_threshold
-            try:
-                dw_index = np.where(G_fitted < threshold_value)[0][0]
-                dwell_time = taus[dw_index]
-                ax.plot(taus, G_fitted, color='r', linestyle='-',
-                        label=f'Fit: tau_c={tau_c_fitted:.1f}, Decorr={dwell_time:.1f}')
-                ax.plot(dwell_time, G_fitted[dw_index], 'ro', markersize=10)
-                ax.axhline(y=G_fitted[dw_index], color='r', linestyle='--', linewidth=1)
-                if plot_title is None:
-                    plot_title = f'Exponential Fit (Signal {channel_label})'
-                ax.set_title(plot_title, fontsize=10)
-            except IndexError:
-                if verbose:
-                    logging.warning("Could not find a time where G(τ) falls below threshold.")
-                ax.axhline(y=threshold_value, color='r', linestyle='--', linewidth=1)
+                tail_length = max(1, len(G_tau) // 10)
+                C_guess = np.mean(G_tau[-tail_length:])
+                G0 = G_tau[0]
+                A_guess = G0 - C_guess
+                target_value = C_guess + A_guess / np.e
+                idx_tau_c = np.argmin(np.abs(G_tau - target_value))
+                tau_c_guess = 0.5 * taus[-1] if idx_tau_c == 0 else taus[idx_tau_c]
+                initial_guess = [A_guess, tau_c_guess, C_guess]
+                try:
+                    params, _ = curve_fit(single_exponential_decay, taus, G_tau, p0=initial_guess)
+                    A_fitted, tau_c_fitted, C_fitted = params
+                    G_fitted = single_exponential_decay(taus, *params)
+                    G0_fitted = single_exponential_decay(0, A_fitted, tau_c_fitted, C_fitted)
+                    if verbose:
+                        logging.info(f"Fitted G(0): {G0_fitted}")
+                    threshold_value = de_correlation_threshold
+                    dw_hits = np.where(G_fitted < threshold_value)[0]
+                    if dw_hits.size > 0:
+                        dw_index = dw_hits[0]
+                        dwell_time = taus[dw_index]
+                        ax.plot(taus, G_fitted, color='r', linestyle='-',
+                                label=f'Fit: tau_c={tau_c_fitted:.1f}, Decorr={dwell_time:.1f}')
+                        ax.plot(dwell_time, G_fitted[dw_index], 'ro', markersize=10)
+                        ax.axhline(y=G_fitted[dw_index], color='r', linestyle='--', linewidth=1)
+                        if plot_title is None:
+                            plot_title = f'Exponential Fit (Signal {channel_label})'
+                        ax.set_title(plot_title, fontsize=10)
+                    else:
+                        if verbose:
+                            logging.warning("Could not find a time where G(τ) falls below threshold.")
+                        ax.axhline(y=threshold_value, color='r', linestyle='--', linewidth=1)
+                except Exception as exc:
+                    logging.debug(f"Exponential fit failed: {exc}")
+                    ax.axhline(y=de_correlation_threshold, color='r', linestyle='--', linewidth=1)
         ax.set_xlabel(r"$\tau$(au)")
         if normalize_plot_with_g0:
             ax.set_ylabel(r"$G(\tau)/G(0)$")
@@ -529,7 +538,8 @@ class Plots:
             ax = fig.add_subplot(111)
         else:
             ax = axes
-        start_lag = np.where(lags == 0)[0][0]
+        zero_hits = np.where(lags == 0)[0]
+        start_lag = int(zero_hits[0]) if zero_hits.size > 0 else len(lags) // 2
         if max_lag_index is not None:
             max_lag_index = int(max_lag_index)
             left_idx = max(0, start_lag - max_lag_index)
@@ -582,10 +592,14 @@ class Plots:
         text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} au'
         props = dict(boxstyle='round', facecolor='white', alpha=0.9)
         
-        if mean_corr_slice.size > 0:
-            xlim = np.nanpercentile(mean_corr_slice, y_min_percentile)
-            ylim = np.nanpercentile(mean_corr_slice, y_max_percentile)
-            ax.set_ylim(xlim, ylim)
+        finite_cc = mean_corr_slice[np.isfinite(mean_corr_slice)]
+        if finite_cc.size > 0:
+            y_lo = float(np.percentile(finite_cc, y_min_percentile))
+            y_hi = float(np.percentile(finite_cc, y_max_percentile))
+            if np.isfinite(y_lo) and np.isfinite(y_hi) and y_hi > y_lo:
+                ax.set_ylim(y_lo, y_hi)
+            else:
+                ax.autoscale()
         else:
             ax.autoscale()
         # Safely retrieve axis limits for positioning the τₘₐₓ label
@@ -633,8 +647,11 @@ class Metadata:
         separator = '=' * line_width
         sub_separator = '-' * line_width
         
+        tmp_path = None
         try:
-            with open(self.file_path, 'w') as fd:
+            target_path = Path(self.file_path)
+            tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+            with open(tmp_path, 'w', encoding='utf-8') as fd:
                 # Helper functions
                 def write_section(title):
                     fd.write(f'\n{separator}\n')
@@ -678,7 +695,11 @@ class Metadata:
                 
                 # Selected Image
                 write_section('Selected Image')
-                if self.list_names and self.selected_image_index < len(self.list_names):
+                if (
+                    self.list_names
+                    and self.selected_image_index is not None
+                    and 0 <= self.selected_image_index < len(self.list_names)
+                ):
                     write_value('Image Name', str(self.list_names[self.selected_image_index]))
                 write_attr('Time Interval (s)', 'time_interval_value')
                 write_attr('Voxel Size YX (nm)', 'voxel_yx_nm')
@@ -750,7 +771,7 @@ class Metadata:
                     write_value('Time-Varying (TYX)', 'Yes' if use_tyx else 'No (static YX)')
                     
                     if has_cellpose_cyto:
-                        n_cells_cyto = int(self.cellpose_masks_cyto.max())
+                        n_cells_cyto = int(self.cellpose_masks_cyto.max()) if self.cellpose_masks_cyto.size > 0 else 0
                         cyto_tyx = getattr(self, 'cellpose_masks_cyto_tyx', None)
                         if use_tyx and cyto_tyx is not None:
                             write_value('Cytosol Mask', f'Yes ({n_cells_cyto} cells, {cyto_tyx.shape[0]} frames)')
@@ -760,7 +781,7 @@ class Metadata:
                         write_value('Cytosol Mask', 'No')
                     
                     if has_cellpose_nuc:
-                        n_cells_nuc = int(self.cellpose_masks_nuc.max())
+                        n_cells_nuc = int(self.cellpose_masks_nuc.max()) if self.cellpose_masks_nuc.size > 0 else 0
                         nuc_tyx = getattr(self, 'cellpose_masks_nuc_tyx', None)
                         if use_tyx and nuc_tyx is not None:
                             write_value('Nucleus Mask', f'Yes ({n_cells_nuc} cells, {nuc_tyx.shape[0]} frames)')
@@ -772,13 +793,13 @@ class Metadata:
                     write_subsection('Cellpose Segmentation')
                     
                     if has_cellpose_cyto:
-                        n_cells_cyto = int(self.cellpose_masks_cyto.max())
+                        n_cells_cyto = int(self.cellpose_masks_cyto.max()) if self.cellpose_masks_cyto.size > 0 else 0
                         write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells)')
                     else:
                         write_value('Cytosol Segmented', 'No')
                     
                     if has_cellpose_nuc:
-                        n_cells_nuc = int(self.cellpose_masks_nuc.max())
+                        n_cells_nuc = int(self.cellpose_masks_nuc.max()) if self.cellpose_masks_nuc.size > 0 else 0
                         write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells)')
                     else:
                         write_value('Nucleus Segmented', 'No')
@@ -796,8 +817,10 @@ class Metadata:
                         for ch in range(num_channels):
                             k_fit = decay_rates[2 * ch]
                             I0_fit = decay_rates[2 * ch + 1]
-                            write_value(f'Channel {ch} Decay Rate (k)', f'{k_fit:.6e}')
-                            write_value(f'Channel {ch} Initial Intensity (I0)', f'{I0_fit:.2f}')
+                            k_str = f'{float(k_fit):.6e}' if (k_fit is not None and np.isfinite(float(k_fit))) else 'N/A'
+                            i0_str = f'{float(I0_fit):.2f}' if (I0_fit is not None and np.isfinite(float(I0_fit))) else 'N/A'
+                            write_value(f'Channel {ch} Decay Rate (k)', k_str)
+                            write_value(f'Channel {ch} Initial Intensity (I0)', i0_str)
                 
                 # Tracking Parameters
                 write_section('Tracking Parameters')
@@ -1081,9 +1104,18 @@ class Metadata:
                 fd.write(f'\n{separator}\n')
                 fd.write('END OF METADATA\n')
                 fd.write(separator + '\n')
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            return True
 
         except Exception as e:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             print(f"Error writing metadata: {e}")
+            return False
 # =============================================================================
 # =============================================================================
 # MAIN APPLICATION WINDOW CLASS
@@ -2016,15 +2048,18 @@ class MicroLiveGUI(QMainWindow):
         dtype=np.float32,
     ):
         """Normalize a 2D slice using fixed (vmin, vmax) bounds and optional smoothing."""
-        plane = np.asarray(image_2d, dtype=np.float32)
-        if vmax > vmin:
-            norm = np.clip((plane - float(vmin)) / float(vmax - vmin), 0.0, 1.0)
+        raw = np.asarray(image_2d)
+        plane = raw.astype(np.float64 if raw.dtype == np.float64 else np.float32, copy=False)
+        vmin_f, vmax_f = float(vmin), float(vmax)
+        if np.isfinite(vmin_f) and np.isfinite(vmax_f) and vmax_f > vmin_f:
+            norm64 = (plane.astype(np.float64) - vmin_f) / (vmax_f - vmin_f)
+            norm64 = np.where(np.isnan(norm64), 0.0, np.where(np.isposinf(norm64), 1.0, np.where(np.isneginf(norm64), 0.0, norm64)))
+            norm = np.clip(norm64, 0.0, 1.0).astype(np.float32)
         else:
             norm = np.zeros(plane.shape, dtype=np.float32)
-        if low_sigma > 0:
-            norm = gaussian_filter(norm, sigma=low_sigma)
-        if sigma > 0:
-            norm = gaussian_filter(norm, sigma=sigma)
+        sigma_eff = float(np.hypot(low_sigma, sigma)) if (low_sigma > 0 or sigma > 0) else 0.0
+        if sigma_eff > 0:
+            norm = gaussian_filter(norm, sigma=sigma_eff)
         norm = np.clip(norm, 0.0, 1.0)
         return norm.astype(dtype, copy=False)
 
@@ -2104,9 +2139,11 @@ class MicroLiveGUI(QMainWindow):
                         mask_sub = mask_2d[y0:y1, x0:x1]
                         if np.any(mask_sub):
                             sub = sub[mask_sub]
-                if sub.size == 0 or np.max(sub) <= 0:
+                sub_arr = np.asarray(sub, dtype=np.float32)
+                finite_sub = sub_arr[np.isfinite(sub_arr)]
+                if finite_sub.size == 0 or (float(finite_sub.min()) == 0.0 and float(finite_sub.max()) == 0.0):
                     continue
-                p_lo, p_hi = np.percentile(sub, [min_p, max_p])
+                p_lo, p_hi = np.percentile(finite_sub, [min_p, max_p])
                 lo_vals.append(float(p_lo))
                 hi_vals.append(float(p_hi))
             if lo_vals and hi_vals:
@@ -2161,11 +2198,13 @@ class MicroLiveGUI(QMainWindow):
             if roi_data.size > 0:
                 sample = roi_data
 
-        if sample.size > 0 and float(np.max(sample)) > float(np.min(sample)):
-            vmin, vmax = np.percentile(sample, [min_p, max_p])
+        sub_sample = sample[::4, ::4] if (sample.ndim == 2 and sample.size > 1_048_576) else sample
+        finite_sample = sub_sample[np.isfinite(sub_sample)]
+        if finite_sample.size > 0 and float(np.max(finite_sample)) > float(np.min(finite_sample)):
+            vmin, vmax = np.percentile(finite_sample, [min_p, max_p])
             if vmax <= vmin:
-                vmin = float(np.min(sample))
-                vmax = float(np.max(sample))
+                vmin = float(np.min(finite_sample))
+                vmax = float(np.max(finite_sample))
         else:
             vmin, vmax = 0.0, 0.0
 
@@ -2214,6 +2253,7 @@ class MicroLiveGUI(QMainWindow):
         self.auto_threshold_per_channel = {}
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
+        self.tracking_channel = None
         
         # Reset display parameters
         self.display_min_percentile = 1.0
@@ -2379,8 +2419,9 @@ class MicroLiveGUI(QMainWindow):
             self.tracked_particles_list.clear()
             # Use unique_particle if available, otherwise fall back to particle
             particle_col = 'unique_particle' if 'unique_particle' in self.df_tracking.columns else 'particle'
-            for pid in sorted(self.df_tracking[particle_col].unique(), key=str):
-                count = int((self.df_tracking[particle_col] == pid).sum())
+            counts = self.df_tracking[particle_col].value_counts()
+            for pid in sorted(counts.index, key=str):
+                count = int(counts[pid])
                 # Display cell_id and particle number if using unique_particle
                 display_text = f"{pid}:{count}"
                 item = QListWidgetItem(display_text)
@@ -2444,6 +2485,12 @@ class MicroLiveGUI(QMainWindow):
                 QMessageBox.warning(dialog, "Mapping Error", 
                                      "Each file dimension can be assigned only once.")
                 # Do not close the dialog, allow user to adjust selections
+            elif len(selected_indices) != len(file_shape):
+                QMessageBox.warning(
+                    dialog,
+                    "Mapping Error",
+                    f"All {len(file_shape)} file dimensions must be assigned."
+                )
             else:
                 # Valid mapping: copy to `mapping` and accept the dialog
                 mapping[:] = current_mapping  # preserve the results
@@ -2646,12 +2693,30 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'play_button_display') and self.play_button_display is not None:
             self.play_button_display.setEnabled(enabled)
 
-    def convert_to_standard_format(self, image_stack):
+    def convert_to_standard_format(self, image_stack, axes_mapped=True):
         """
         Convert the loaded image_stack to standard 5D format [T, Z, Y, X, C].
-        If image does not have 5 dimensions, prompt user to map file dimensions to standard and indicate missing dimensions.
+        If image does not have 5 mapped dimensions, prompt user to map file dimensions to standard and indicate missing dimensions.
         """
-        if image_stack.ndim == 5:
+        if image_stack.ndim > 5:
+            # Squeeze singleton axes so e.g. (1, T, Z, Y, X, C) can be mapped cleanly
+            squeezed = image_stack
+            for ax in range(squeezed.ndim - 1, -1, -1):
+                if squeezed.ndim <= 5:
+                    break
+                if squeezed.shape[ax] == 1:
+                    squeezed = np.squeeze(squeezed, axis=ax)
+            if squeezed.ndim > 5:
+                QMessageBox.critical(
+                    self,
+                    "Unsupported Dimensions",
+                    f"Cannot map a {image_stack.ndim}D image with shape {image_stack.shape} "
+                    "to 5D [T, Z, Y, X, C]."
+                )
+                return None
+            image_stack = squeezed
+            axes_mapped = False
+        if image_stack.ndim == 5 and axes_mapped:
             return image_stack
         mapping = self.open_dimension_mapping_dialog(image_stack.shape)
         if mapping is None:
@@ -2703,10 +2768,14 @@ class MicroLiveGUI(QMainWindow):
         for path in file_paths:
             if path in self.loaded_lif_files:
                 continue
-            if path.lower().endswith('.lif'):
-                # Load LIF file
-                reader = mi.ReadLif(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
-                _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+            lower_path = path.lower()
+            if lower_path.endswith('.lif'):
+                try:
+                    reader = mi.ReadLif(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
+                    _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+                except Exception as exc:
+                    QMessageBox.critical(self, "Load Error", f"Failed to open LIF file:\n{path}\n\n{exc}")
+                    continue
                 self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
                 parent = QTreeWidgetItem(self.image_tree)
                 parent.setText(0, Path(path).name)
@@ -2715,10 +2784,13 @@ class MicroLiveGUI(QMainWindow):
                     child = QTreeWidgetItem(parent)
                     child.setText(0, nm)
                     child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
-            elif path.lower().endswith('.czi'):
-                # Load CZI file — same pattern as LIF
-                reader = mi.ReadCzi(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
-                _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+            elif lower_path.endswith('.czi'):
+                try:
+                    reader = mi.ReadCzi(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
+                    _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+                except Exception as exc:
+                    QMessageBox.critical(self, "Load Error", f"Failed to open CZI file:\n{path}\n\n{exc}")
+                    continue
                 self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
                 parent = QTreeWidgetItem(self.image_tree)
                 parent.setText(0, Path(path).name)
@@ -2727,20 +2799,28 @@ class MicroLiveGUI(QMainWindow):
                     child = QTreeWidgetItem(parent)
                     child.setText(0, nm)
                     child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
-            elif path.lower().endswith(('.tif', '.tiff', '.ome.tif')):
+            elif lower_path.endswith(('.tif', '.tiff', '.ome.tif')):
                 # Single-image TIFF: flag it to not show children
                 parent = QTreeWidgetItem(self.image_tree)
                 parent.setText(0, Path(path).name)
                 parent.setData(0, Qt.UserRole, {'file': path, 'tif': True})
-        self.image_tree.expandAll()
-        if file_paths:
-            first_path = file_paths[0]
-            first_item = self.image_tree.topLevelItem(0)
-            self.image_tree.setCurrentItem(first_item)
-            if first_path.lower().endswith(('.lif', '.czi')):
-                self.load_lif_image(first_path, 0)
             else:
-                pass
+                QMessageBox.warning(
+                    self,
+                    "Unsupported Format",
+                    f"Unsupported file format:\n{Path(path).name}\n\n"
+                    "Supported formats: .lif, .czi, .tif, .tiff, .ome.tif"
+                )
+        self.image_tree.expandAll()
+        if self.image_tree.topLevelItemCount() > 0:
+            first_item = self.image_tree.topLevelItem(0)
+            first_info = first_item.data(0, Qt.UserRole) or {}
+            first_file = str(first_info.get('file', ''))
+            if file_paths and first_file.lower().endswith(('.lif', '.czi')):
+                self.image_tree.setCurrentItem(first_item)
+                self.load_lif_image(first_file, 0)
+            elif file_paths and first_item.text(0) == Path(file_paths[0]).name:
+                self.image_tree.setCurrentItem(first_item)
         self.image_tree.expandAll()
 
     def on_tree_item_clicked(self, item, column):
@@ -2750,7 +2830,12 @@ class MicroLiveGUI(QMainWindow):
             # Load as single-scene TIFF
             if getattr(self, 'data_folder_path', None) == info['file']:
                 return
-            self.load_tif_image(info['file'])
+            ok = self.load_tif_image(info['file'])
+            if ok is False:
+                idx = self.image_tree.indexOfTopLevelItem(item)
+                if idx >= 0:
+                    self.image_tree.takeTopLevelItem(idx)
+                return
         elif info.get('index') is not None:
             # Load .lif scene by index
             self.load_lif_image(info['file'], info['index'])
@@ -2852,14 +2937,18 @@ class MicroLiveGUI(QMainWindow):
         # Note: Cellpose channel spinboxes removed - channel is now determined by left panel selection
         # Note: Crops channel buttons removed - Crops tab has been deprecated
         
-        # Setup channel visualization control tabs
-        self.channelControlsTabs.clear()
-        for ch in range(C):
-            init_params = self._get_channel_display_params(ch)
-            widget = self.create_channel_visualization_controls(ch, init_params)
-            self.channelControlsTabs.addTab(widget, f"Ch {ch}")
-        if C > 0:
-            self.channelControlsTabs.setCurrentIndex(0)
+        # Setup channel visualization control tabs (block signals so clear() doesn't emit -1)
+        prev_block = self.channelControlsTabs.blockSignals(True)
+        try:
+            self.channelControlsTabs.clear()
+            for ch in range(C):
+                init_params = self._get_channel_display_params(ch)
+                widget = self.create_channel_visualization_controls(ch, init_params)
+                self.channelControlsTabs.addTab(widget, f"Ch {ch}")
+            if C > 0:
+                self.channelControlsTabs.setCurrentIndex(0)
+        finally:
+            self.channelControlsTabs.blockSignals(prev_block)
         
         # Populate channel combo boxes
         self.intensity_channel_combo.clear()
@@ -2893,24 +2982,44 @@ class MicroLiveGUI(QMainWindow):
         Load a single-image TIFF (or OME-TIFF) file as a single scene,
         set up metadata, reset the GUI, and display the first frame.
         """
-        reader = mi.ReadTif(file_path, show_metadata=False, format="TZYXC")
-        raw, meta = reader.read_tiff(allow_unmapped_axes=True)
-        voxel_x_nm = meta["voxel_x_nm"]
-        voxel_z_nm = meta["voxel_z_nm"]
-        dt_seconds = meta["time_interval_s"]
+        try:
+            reader = mi.ReadTif(file_path, show_metadata=False, format="TZYXC")
+            raw, meta = reader.read_tiff(allow_unmapped_axes=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Error", f"Failed to load TIFF file:\n{file_path}\n\n{exc}")
+            return False
+
+        # Convert raw image data to standard internal format BEFORE mutating any
+        # active movie calibration state so a cancelled dialog leaves prior state intact.
+        converted = self.convert_to_standard_format(
+            raw, axes_mapped=meta.get("axes_mapped", True)
+        )
+        if converted is None:
+            return None
+
+        def _is_valid_pos(val):
+            try:
+                return val is not None and np.isfinite(float(val)) and float(val) > 0
+            except (TypeError, ValueError):
+                return False
+
+        T_new, Z_new = int(converted.shape[0]), int(converted.shape[1])
+        voxel_x_nm = meta["voxel_x_nm"] if _is_valid_pos(meta.get("voxel_x_nm")) else None
+        voxel_z_nm = meta["voxel_z_nm"] if _is_valid_pos(meta.get("voxel_z_nm")) else None
+        dt_seconds = meta["time_interval_s"] if _is_valid_pos(meta.get("time_interval_s")) else None
         detected_channel_names = meta["detected_channel_names"]
-        # If essential metadata is missing, prompt user only for what's missing
+
+        # Prompt only for missing/invalid calibration needed for this dimensionality
         missing = []
         if voxel_x_nm is None:
             missing.append("voxel size X (nm)")
-        if voxel_z_nm is None:
+        if voxel_z_nm is None and Z_new > 1:
             missing.append("voxel size Z (nm)")
-        if dt_seconds is None:
+        if dt_seconds is None and T_new > 1:
             missing.append("time increment (s)")
         if missing:
-            # Only prompt for what's actually missing, keep found values
             self.ask_for_metadata_from_user(missing)
-        # Set voxel sizes and time interval if available
+
         if voxel_x_nm is not None:
             self.voxel_yx_nm = voxel_x_nm
             self.voxel_size_x_nm = voxel_x_nm
@@ -2918,15 +3027,14 @@ class MicroLiveGUI(QMainWindow):
         if voxel_z_nm is not None:
             self.voxel_z_nm = voxel_z_nm
             self.voxel_size_z_nm = voxel_z_nm
-        
-        self.time_interval_value = dt_seconds if dt_seconds is not None else self.time_interval_value 
+        elif Z_new == 1:
+            self.voxel_z_nm = None
+            self.voxel_size_z_nm = None
+        if dt_seconds is not None:
+            self.time_interval_value = dt_seconds
+        elif T_new == 1:
+            self.time_interval_value = None
 
-        # Convert raw image data to standard internal format. Validate before installing
-        # so a cancelled/failed conversion leaves the prior movie and source state intact
-        # (never pairs a stale source_image_stack with image_stack=None).
-        converted = self.convert_to_standard_format(raw)
-        if converted is None:
-            return
         self.image_stack = converted
         # Update dimensions and channel count
         dims = self.image_stack.shape
@@ -2935,8 +3043,8 @@ class MicroLiveGUI(QMainWindow):
         self.total_frames = T
         self.max_lag = T - 1
         if hasattr(self, 'max_lag_input'):
-            self.max_lag_input.setMaximum(self.max_lag - 1)
-            self.max_lag_input.setValue(self.max_lag - 1)
+            self.max_lag_input.setMaximum(max(1, self.max_lag - 1))
+            self.max_lag_input.setValue(max(0, self.max_lag - 1))
         self.number_color_channels = C
         # A newly loaded image may have fewer channels than the previous image.
         self.current_channel = 0
@@ -2947,7 +3055,7 @@ class MicroLiveGUI(QMainWindow):
         # Populate various UI elements with image info
         p = Path(file_path)
         self.data_folder_path = p
-        self.selected_image_name = p.stem.split('.')[0]
+        self.selected_image_name = re.sub(r'\.ome$', '', p.stem, flags=re.IGNORECASE)
         self.list_names = [self.selected_image_name]
         self.list_time_intervals = [self.time_interval_value]
         self.bit_depth = meta["bit_depth"]
@@ -3176,7 +3284,8 @@ class MicroLiveGUI(QMainWindow):
         if current_tab_index == 0:  # Import tab
             self.plot_image()
         elif current_tab_index == 4:  # Tracking tab (was 5)
-            self.update_threshold_histogram()
+            if not getattr(self, 'use_fixed_threshold', False):
+                self.update_threshold_histogram()
             if (
                 self._should_auto_preview_tracking_frame()
                 and not (hasattr(self, 'time_slider_tracking') and self.time_slider_tracking.isSliderDown())
@@ -3279,7 +3388,7 @@ class MicroLiveGUI(QMainWindow):
                     data_img,
                     self.current_channel,
                     quantize_after_filter=False,
-                    dtype=float,
+                    dtype=np.float32,
                 )
                 if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
                     mask = (self.active_mask > 0).astype(float)
@@ -3292,7 +3401,7 @@ class MicroLiveGUI(QMainWindow):
                 self.ax_display.text(0.05, 0.95, time_str, transform=self.ax_display.transAxes,
                                     verticalalignment='top', color='white', fontsize=12,
                                     bbox=dict(facecolor='black', alpha=0.5, pad=2))
-            if hasattr(self, 'voxel_yx_nm') and self.voxel_yx_nm is not None:
+            if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
                 microns_per_pixel = self.voxel_yx_nm / 1000.0
                 scalebar = ScaleBar(microns_per_pixel, units='um', length_fraction=0.2,
                                     location='lower right', box_color='black', color='white', font_properties={'size': 10})
@@ -3358,7 +3467,11 @@ class MicroLiveGUI(QMainWindow):
                 getattr(self, lbl_name).setText("")
 
         if hasattr(self, 'channelControlsTabs'):
-            self.channelControlsTabs.clear()
+            prev_block = self.channelControlsTabs.blockSignals(True)
+            try:
+                self.channelControlsTabs.clear()
+            finally:
+                self.channelControlsTabs.blockSignals(prev_block)
 
         for btn_list in [getattr(self, 'channel_buttons_display', []),
                         getattr(self, 'channel_buttons_tracking', []),
@@ -3464,6 +3577,8 @@ class MicroLiveGUI(QMainWindow):
 
     def on_channel_tab_changed(self, index):
         """Handle channel tab selection and switch display or merge mode."""
+        if index < 0:
+            return
         if not self.merged_mode:
             self.current_channel = index
             self.plot_image()
@@ -3476,37 +3591,36 @@ class MicroLiveGUI(QMainWindow):
         """Merge a [Y, X, C] plane into a [Y, X, 3] RGB composite using green/magenta/yellow LUTs."""
         image_size_y, image_size_x, channels = plane_yxc.shape
         num_channels_to_merge = min(channels, 3)
-
-        def green_colormap(x):
-            return np.dstack((np.zeros_like(x), x, np.zeros_like(x)))
-
-        def magenta_colormap(x):
-            return np.dstack((x, np.zeros_like(x), x))
-
-        def yellow_colormap(x):
-            return np.dstack((x, x, np.zeros_like(x)))
-
-        cmap_list = (
-            [green_colormap, magenta_colormap]
-            if num_channels_to_merge == 2
-            else [green_colormap, magenta_colormap, yellow_colormap]
-        )
         combined_image = np.zeros((image_size_y, image_size_x, 3), dtype=np.float32)
         locked = getattr(self, '_video_export_locked_contrast', None)
         for i in range(num_channels_to_merge):
-            channel_img = plane_yxc[:, :, i]
+            channel_img = np.asarray(plane_yxc[:, :, i], dtype=np.float32)
             params = self._get_channel_display_params(i)
             if locked is not None and i in locked:
                 min_val, max_val = locked[i]
             else:
-                min_val = np.percentile(channel_img, params['min_percentile'])
-                max_val = np.percentile(channel_img, params['max_percentile'])
-            norm_channel = (np.clip(channel_img, min_val, max_val) - min_val) / (max_val - min_val + 1e-8)
-            if params['low_sigma'] > 0:
-                norm_channel = gaussian_filter(norm_channel, sigma=params['low_sigma'])
-            if params['sigma'] > 0:
-                norm_channel = gaussian_filter(norm_channel, sigma=params['sigma'])
-            combined_image += cmap_list[i](norm_channel)
+                sample = channel_img[::4, ::4] if channel_img.size > 1_048_576 else channel_img
+                finite_sample = sample[np.isfinite(sample)]
+                if finite_sample.size > 0 and float(finite_sample.max()) > float(finite_sample.min()):
+                    min_val, max_val = np.percentile(finite_sample, [params['min_percentile'], params['max_percentile']])
+                else:
+                    min_val, max_val = 0.0, 0.0
+            norm_channel = self._normalize_2d_with_bounds(
+                channel_img,
+                min_val,
+                max_val,
+                low_sigma=params['low_sigma'],
+                sigma=params['sigma'],
+                dtype=np.float32,
+            )
+            if i == 0:  # Green
+                combined_image[:, :, 1] += norm_channel
+            elif i == 1:  # Magenta
+                combined_image[:, :, 0] += norm_channel
+                combined_image[:, :, 2] += norm_channel
+            else:  # Yellow
+                combined_image[:, :, 0] += norm_channel
+                combined_image[:, :, 1] += norm_channel
 
         # Import tab uses fixed 60%; Tracking Visualization tab uses slider
         brightness = 0.6
@@ -3515,7 +3629,7 @@ class MicroLiveGUI(QMainWindow):
             if hasattr(self, 'merge_brightness_label'):
                 self.merge_brightness_label.setText(f"{int(brightness * 100)}%")
         if brightness < 1.0:
-            combined_image = combined_image * brightness
+            combined_image *= brightness
         return np.clip(combined_image, 0, 1)
 
     def compute_merged_image(self, use_brightness_slider=False):
@@ -5190,38 +5304,21 @@ class MicroLiveGUI(QMainWindow):
         self._apply_cellpose_mask_size_adjustment('nuc', value)
 
     def _expand_labeled_mask(self, mask, expansion_pixels):
-        """Expand each label in a mask without overlaps (Voronoi-like)."""
+        """Expand each label in a mask without overlaps (single-pass Voronoi EDT)."""
         if mask is None:
             return None
-        
-        expanded = np.zeros_like(mask)
-        unique_labels = np.unique(mask)
-        unique_labels = unique_labels[unique_labels != 0]
-        
-        if len(unique_labels) == 0:
+
+        if not np.any(mask != 0):
             return mask.copy()
-        
-        # Compute distance from each cell for all pixels
-        all_distances = np.full((len(unique_labels),) + mask.shape, np.inf)
-        
-        for i, label_id in enumerate(unique_labels):
-            cell_mask = (mask == label_id)
-            all_distances[i] = distance_transform_edt(~cell_mask)
-        
-        min_distance_idx = np.argmin(all_distances, axis=0)
-        min_distances = np.min(all_distances, axis=0)
-        
-        for i, label_id in enumerate(unique_labels):
-            # Original cell pixels keep their label
-            expanded[mask == label_id] = label_id
-            # Expanded region: closest to this cell and within expansion distance
-            expansion_mask = (
-                (min_distance_idx == i) & 
-                (min_distances <= expansion_pixels) & 
-                (min_distances > 0)
-            )
-            expanded[expansion_mask] = label_id
-        
+
+        bg = (mask == 0)
+        if not np.any(bg):
+            return mask.copy()
+
+        distances, indices = distance_transform_edt(bg, return_indices=True)
+        expanded = mask.copy()
+        expand_region = bg & (distances <= expansion_pixels)
+        expanded[expand_region] = mask[indices[0, expand_region], indices[1, expand_region]]
         return expanded
 
     def _shrink_labeled_mask(self, mask, shrink_pixels):
@@ -6088,28 +6185,45 @@ class MicroLiveGUI(QMainWindow):
         
         # Overlay Cytosol Masks
         if self.cellpose_masks_cyto is not None:
-            # Draw contours
-            for label in np.unique(self.cellpose_masks_cyto):
-                if label == 0: continue
-                mask = self.cellpose_masks_cyto == label
-                self.ax_segmentation.contour(mask, levels=[0.5], colors='yellow', linewidths=1)
-                
-                # Add label ID
-                y, x = center_of_mass(mask)
-                self.ax_segmentation.text(x, y, str(label), color='yellow', fontsize=8, ha='center', va='center')
+            cyto_labels = np.unique(self.cellpose_masks_cyto)
+            cyto_labels = cyto_labels[cyto_labels != 0]
+            if len(cyto_labels) > 25:
+                cb = find_boundaries(self.cellpose_masks_cyto, mode='inner', background=0)
+                cyto_rgba = np.zeros((*self.cellpose_masks_cyto.shape, 4), dtype=np.float32)
+                cyto_rgba[cb] = (1.0, 1.0, 0.0, 0.85)
+                self.ax_segmentation.imshow(cyto_rgba)
+                centers = center_of_mass(self.cellpose_masks_cyto > 0, labels=self.cellpose_masks_cyto, index=cyto_labels)
+                for label, (y, x) in zip(cyto_labels, centers):
+                    if np.isfinite(y) and np.isfinite(x):
+                        self.ax_segmentation.text(x, y, str(label), color='yellow', fontsize=8, ha='center', va='center')
+            else:
+                for label in cyto_labels:
+                    mask = self.cellpose_masks_cyto == label
+                    self.ax_segmentation.contour(mask, levels=[0.5], colors='yellow', linewidths=1)
+                    y, x = center_of_mass(mask)
+                    self.ax_segmentation.text(x, y, str(label), color='yellow', fontsize=8, ha='center', va='center')
 
         # Overlay Nucleus Masks
         if self.cellpose_masks_nuc is not None:
-            # Draw contours
-            for label in np.unique(self.cellpose_masks_nuc):
-                if label == 0: continue
-                mask = self.cellpose_masks_nuc == label
-                self.ax_segmentation.contour(mask, levels=[0.5], colors='cyan', linewidths=1)
-                
-                # Add label ID (if not already added by cyto)
+            nuc_labels = np.unique(self.cellpose_masks_nuc)
+            nuc_labels = nuc_labels[nuc_labels != 0]
+            if len(nuc_labels) > 25:
+                nb = find_boundaries(self.cellpose_masks_nuc, mode='inner', background=0)
+                nuc_rgba = np.zeros((*self.cellpose_masks_nuc.shape, 4), dtype=np.float32)
+                nuc_rgba[nb] = (0.0, 1.0, 1.0, 0.85)
+                self.ax_segmentation.imshow(nuc_rgba)
                 if self.cellpose_masks_cyto is None:
-                    y, x = center_of_mass(mask)
-                    self.ax_segmentation.text(x, y, str(label), color='cyan', fontsize=8, ha='center', va='center')
+                    centers = center_of_mass(self.cellpose_masks_nuc > 0, labels=self.cellpose_masks_nuc, index=nuc_labels)
+                    for label, (y, x) in zip(nuc_labels, centers):
+                        if np.isfinite(y) and np.isfinite(x):
+                            self.ax_segmentation.text(x, y, str(label), color='cyan', fontsize=8, ha='center', va='center')
+            else:
+                for label in nuc_labels:
+                    mask = self.cellpose_masks_nuc == label
+                    self.ax_segmentation.contour(mask, levels=[0.5], colors='cyan', linewidths=1)
+                    if self.cellpose_masks_cyto is None:
+                        y, x = center_of_mass(mask)
+                        self.ax_segmentation.text(x, y, str(label), color='cyan', fontsize=8, ha='center', va='center')
 
         self.ax_segmentation.grid(False)
         
@@ -8453,46 +8567,46 @@ class MicroLiveGUI(QMainWindow):
             cut_path.append(end_ext)
         self.knife_points = cut_path
 
-        # Draw cut line along all segments
+        # Draw cut line along all segments and track only intersected cell labels
+        touched_labels = set()
         for i in range(len(self.knife_points) - 1):
             x0, y0 = self.knife_points[i]
             x1, y1 = self.knife_points[i + 1]
             rr, cc = skimage_draw_line(y0, x0, y1, x1)
-            
+
             # Apply cut along the line with thickness
             for r, c in zip(rr, cc):
                 for dr in range(-cut_thickness//2, cut_thickness//2 + 1):
                     for dc in range(-cut_thickness//2, cut_thickness//2 + 1):
                         nr, nc = r + dr, c + dc
                         if 0 <= nr < h and 0 <= nc < w:
+                            orig_lbl = int(mask[nr, nc])
+                            if orig_lbl != 0:
+                                touched_labels.add(orig_lbl)
                             mask[nr, nc] = 0
-        
-        # Find connected components after cutting
-        labeled_mask, num_features = ndimage_label(mask > 0)
-        
-        if num_features <= 1:
-            # Cut didn't split anything - still update mask (cut line is drawn)
+
+        # Split and keep largest piece strictly per intersected cell ID (untouched cells stay intact)
+        any_split = False
+        kept_total = 0
+        discarded_total = 0
+        for lbl in sorted(touched_labels):
+            comp, n_comp = ndimage_label(mask == lbl)
+            if n_comp > 1:
+                sizes = np.bincount(comp.ravel())[1:]
+                largest_comp = int(np.argmax(sizes)) + 1
+                mask[(mask == lbl) & (comp != largest_comp)] = 0
+                any_split = True
+                kept_size = int(sizes[largest_comp - 1])
+                kept_total += kept_size
+                discarded_total += int(sizes.sum() - kept_size)
+
+        if not any_split:
             self.edit_working_mask = mask
             self.edit_status_label.setText("Cut applied (no pieces separated)")
             self.edit_status_label.setStyleSheet("color: #ffcc00;")
         else:
-            # Get sizes of each component
-            component_sizes = []
-            for i in range(1, num_features + 1):
-                size = np.sum(labeled_mask == i)
-                component_sizes.append((i, size))
-            
-            # Sort by size (largest first)
-            component_sizes.sort(key=lambda x: x[1], reverse=True)
-            
-            # Always keep only the largest component
-            largest_label = component_sizes[0][0]
-            new_mask = np.where(labeled_mask == largest_label, 1, 0)
-            kept_size = component_sizes[0][1]
-            discarded_sizes = sum(s[1] for s in component_sizes[1:])
-            
-            self.edit_working_mask = new_mask.astype(self.edit_working_mask.dtype)
-            self.edit_status_label.setText(f"✂️ Kept largest ({kept_size:,} px), removed {discarded_sizes:,} px")
+            self.edit_working_mask = mask.astype(self.edit_working_mask.dtype)
+            self.edit_status_label.setText(f"✂️ Kept largest ({kept_total:,} px), removed {discarded_total:,} px")
             self.edit_status_label.setStyleSheet("color: #88ff88; font-weight: bold;")
         
         # Clear knife points and refresh display
@@ -8665,6 +8779,17 @@ class MicroLiveGUI(QMainWindow):
         """Compute and optionally apply photobleaching correction to the image stack."""
         if self.image_stack is None:
             QMessageBox.warning(self, "No Image Loaded", "Please load an image first.")
+            return
+        if self.image_stack.shape[0] < 2:
+            QMessageBox.warning(self, "Insufficient Frames", "Photobleaching analysis requires at least 2 time frames.")
+            return
+        dt_val = self.time_interval_value
+        if dt_val is None or not np.isfinite(float(dt_val)) or float(dt_val) <= 0:
+            QMessageBox.warning(
+                self,
+                "Invalid Time Interval",
+                "Photobleaching analysis requires a positive finite time interval (s)."
+            )
             return
         
         # Check if we have any mask (segmentation or Cellpose)
@@ -9232,8 +9357,8 @@ class MicroLiveGUI(QMainWindow):
         if not np.isfinite(upper_limit) or upper_limit <= 0:
             upper_limit = 1.0
 
-        unique_vals = np.unique(intensity_values)
-        bins_to_use = max(1, min(60, unique_vals.size))
+        unique_count = 60 if intensity_values.size > 100_000 else np.unique(intensity_values).size
+        bins_to_use = max(1, min(60, unique_count))
         threshold_value = None
         if threshold is not None:
             try:
@@ -9338,8 +9463,8 @@ class MicroLiveGUI(QMainWindow):
         else:
             mask_gui = np.ones(image_channel.shape[1:], dtype=image_channel.dtype)
         max_proj = np.max(image_channel, axis=0) * mask_gui
-        intensity_values = max_proj.ravel()
-        return intensity_values[intensity_values > 0]
+        intensity_values = np.asarray(max_proj, dtype=np.float32).ravel()
+        return intensity_values[np.isfinite(intensity_values) & (intensity_values > 0)]
 
     def update_threshold_histogram(self):
         if self.image_stack is None:
@@ -9350,29 +9475,51 @@ class MicroLiveGUI(QMainWindow):
             return
         intensity_values = self._get_threshold_histogram_intensities()
         if len(intensity_values) == 0:
+            self._threshold_slider_scale = 1.0
+            self.ax_threshold_hist.clear()
+            self.ax_threshold_hist.set_facecolor('black')
+            self.ax_threshold_hist.axis('off')
+            self.canvas_threshold_hist.draw_idle()
+            prev_block = self.threshold_slider.blockSignals(True)
+            self.threshold_slider.setMinimum(0)
+            self.threshold_slider.setMaximum(1)
+            self.threshold_slider.setValue(0)
+            self.threshold_slider.blockSignals(prev_block)
             return
         selected_threshold = getattr(self, "user_selected_threshold", None)
         upper_limit = self._render_threshold_histogram(
             intensity_values, threshold=selected_threshold
         )
         slider_min = 0
-        target_max = upper_limit * 1.1
+        target_max = float(upper_limit) * 1.1
         if selected_threshold is not None and np.isfinite(selected_threshold):
             target_max = max(target_max, float(selected_threshold) * 1.2)
-        slider_max = max(slider_min + 1, int(np.ceil(target_max)))
+        if target_max > 0 and (target_max < 10.0 or target_max > 2_000_000_000.0):
+            self._threshold_slider_scale = target_max / 1000.0
+            slider_max = 1000
+        else:
+            self._threshold_slider_scale = 1.0
+            slider_max = max(slider_min + 1, int(np.ceil(target_max)))
         prev_block = self.threshold_slider.blockSignals(True)
         self.threshold_slider.setMinimum(slider_min)
         self.threshold_slider.setMaximum(slider_max)
         if not hasattr(self, 'user_selected_threshold') or self.user_selected_threshold is None:
             self.threshold_slider.setValue(slider_min)
         else:
-            self.threshold_slider.setValue(int(round(float(self.user_selected_threshold))))
+            scale = self._threshold_slider_scale
+            raw_pos = float(self.user_selected_threshold) / scale if scale > 0 else 0.0
+            self.threshold_slider.setValue(int(np.clip(round(raw_pos), slider_min, slider_max)))
         self.threshold_slider.blockSignals(prev_block)
 
     def update_threshold_value(self, value):
+        scale = float(getattr(self, '_threshold_slider_scale', 1.0))
+        actual_val = float(value) if scale == 1.0 else float(value) * scale
         # Update the threshold value label
         if hasattr(self, 'threshold_value_label'):
-            self.threshold_value_label.setText(f"Value: {value}")
+            if scale == 1.0:
+                self.threshold_value_label.setText(f"Value: {value}")
+            else:
+                self.threshold_value_label.setText(f"Value: {actual_val:.4g}")
         
         if self.image_stack is None:
             self.ax_threshold_hist.clear()
@@ -9409,8 +9556,8 @@ class MicroLiveGUI(QMainWindow):
         # Clear detection preview
         self.detected_spots_frame = None
         
-        self.user_selected_threshold = value
-        self.threshold_spot_detection = float(value)
+        self.user_selected_threshold = actual_val
+        self.threshold_spot_detection = float(actual_val)
         image_to_use = self.get_tracking_image_source()
         intensity_values = self._get_threshold_histogram_intensities(image_to_use)
         if len(intensity_values) == 0:
@@ -9469,9 +9616,8 @@ class MicroLiveGUI(QMainWindow):
             # Determine if using 3D or 2D mode
             use_3d = not self.use_maximum_projection
             
-            # Get voxel sizes
-            voxel_yx = getattr(self, 'voxel_yx_nm', 130.0)
-            voxel_z = getattr(self, 'voxel_z_nm', 300.0)
+            # Get validated voxel sizes
+            voxel_z, voxel_yx = self._get_validated_voxels()
             
             # Get spot sizes
             yx_spot_size = getattr(self, 'yx_spot_size_in_px', 5)
@@ -10469,16 +10615,15 @@ class MicroLiveGUI(QMainWindow):
                                    bbox=dict(facecolor='black', alpha=0.5, pad=2))
         self.ax_tracking.axis('off')
         # show scale bar if voxel size is available
-        if hasattr(self, 'voxel_yx_nm') and self.voxel_yx_nm is not None:
+        if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
                 font_props = {'size': 10}
-                if getattr(self, 'voxel_yx_nm', None) is not None:
-                    microns_per_pixel = self.voxel_yx_nm / 1000.0
-                    scalebar = ScaleBar(
-                        microns_per_pixel, units='um', length_fraction=0.2,
-                        location='lower right', box_color='black', color='white',
-                        font_properties=font_props
-                    )
-                    self.ax_tracking.add_artist(scalebar)
+                microns_per_pixel = self.voxel_yx_nm / 1000.0
+                scalebar = ScaleBar(
+                    microns_per_pixel, units='um', length_fraction=0.2,
+                    location='lower right', box_color='black', color='white',
+                    font_properties=font_props
+                )
+                self.ax_tracking.add_artist(scalebar)
         
         # Add thin border to show image boundaries
         if self.image_stack is not None:
@@ -10796,6 +10941,7 @@ class MicroLiveGUI(QMainWindow):
                 
                 # Ensure spot_type is set to actual channel number
                 df_tracking['spot_type'] = tracking_channel
+                self.tracking_channel = tracking_channel
                 
                 # Check if there's existing detection-only data for other channels
                 # If so, warn user since we can't mix tracking with detection-only
@@ -11070,6 +11216,7 @@ class MicroLiveGUI(QMainWindow):
         self.auto_threshold_per_channel = {}
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
+        self.tracking_channel = None
         self.df_tracking = pd.DataFrame()
         self.has_tracked = False
         self.detected_spots_frame = None
@@ -11803,6 +11950,7 @@ class MicroLiveGUI(QMainWindow):
         self.auto_threshold_per_channel = {}
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
+        self.tracking_channel = None
         self.has_tracked = False
         
         # Update tracked channels list widget if available
@@ -13770,15 +13918,10 @@ class MicroLiveGUI(QMainWindow):
             # min_periods=1 ensures we get values from the start
             return s.rolling(window=win_size, min_periods=1).mean().values
 
-        # Helper to get color for channel
+        # Helper to get color for channel (distinct cycle for high-plex C >= 5)
         def get_channel_color(ch_idx):
-            # Match list_colors_default: 0=Green, 1=Magenta, 2=Yellow, 3=Red
-            if ch_idx == 0: return 'green'
-            if ch_idx == 1: return 'magenta'
-            if ch_idx == 2: return 'yellow'
-            if ch_idx == 3: return 'red'
-            # fallback for additional channels
-            return 'cyan'
+            palette = ['green', 'magenta', 'yellow', 'red', 'cyan', 'deepskyblue', 'orange', 'lime']
+            return palette[int(ch_idx) % len(palette)]
         
         # Color palette for cells (bright colors for dark background)
         cell_colors = ['cyan', 'magenta', 'lime', 'orange', 'yellow', 'red', 
@@ -14229,8 +14372,15 @@ class MicroLiveGUI(QMainWindow):
                 new_intensity_arrays[ch] = arr_int_aligned[valid_idx]
             intensity_arrays = new_intensity_arrays
 
-        step_size_in_sec = (float(self.list_time_intervals[self.selected_image_index])
-                            if getattr(self, 'list_time_intervals', None) else 1.0)
+        dt_raw = self.time_interval_value
+        if dt_raw is None or not np.isfinite(float(dt_raw)) or float(dt_raw) <= 0:
+            QMessageBox.warning(
+                self,
+                "Invalid Time Interval",
+                "Correlation analysis requires a positive finite time interval (s)."
+            )
+            return
+        step_size_in_sec = float(dt_raw)
         normalize_g0 = False # self.normalize_g0_checkbox.isChecked()
         start_lag = self.start_lag_input.value()
         index_max = self.index_max_lag_for_fit_input.value()
@@ -14323,19 +14473,23 @@ class MicroLiveGUI(QMainWindow):
             d2 = intensity_arrays.get(ch2)
             if d1 is None or d2 is None:
                 return
-            corr = mi.Correlation(
-                primary_data=d1,
-                secondary_data=d2,
-                nan_handling='ignore',
-                time_interval_between_frames_in_seconds=step_size_in_sec,
-                show_plot=False,
-                return_full=True,
-                de_correlation_threshold=self.de_correlation_threshold,
-                correct_baseline=self.correct_baseline,
-                fit_type=self.correlation_fit_type,
-                remove_outliers=self.remove_outliers,
-            )
-            mean_corr, std_corr, lags, correlations_array, _ = corr.run()
+            try:
+                corr = mi.Correlation(
+                    primary_data=d1,
+                    secondary_data=d2,
+                    nan_handling='ignore',
+                    time_interval_between_frames_in_seconds=step_size_in_sec,
+                    show_plot=False,
+                    return_full=True,
+                    de_correlation_threshold=self.de_correlation_threshold,
+                    correct_baseline=self.correct_baseline,
+                    fit_type=self.correlation_fit_type,
+                    remove_outliers=self.remove_outliers,
+                )
+                mean_corr, std_corr, lags, correlations_array, _ = corr.run()
+            except Exception as e:
+                QMessageBox.warning(self, "Correlation Error", f"Cross-correlation failed:\n{e}")
+                return
             if index_max >= len(lags):
                 QMessageBox.warning(
                     self, "Max-Lag Adjusted",
@@ -15101,9 +15255,13 @@ class MicroLiveGUI(QMainWindow):
                 )[r.get('start_lag', 0):]
                 for r in results
             ])
-            ymin = np.nanpercentile(all_vals, self.correlation_min_percentile_input.value())
-            ymax = np.nanpercentile(all_vals, self.correlation_max_percentile_input.value())
-            ax.set_ylim(ymin, ymax * 1.1)  # 10% padding on top for clarity
+            finite_vals = all_vals[np.isfinite(all_vals)]
+            if finite_vals.size > 0:
+                ymin = float(np.percentile(finite_vals, self.correlation_min_percentile_input.value()))
+                ymax = float(np.percentile(finite_vals, self.correlation_max_percentile_input.value()))
+                y_top = ymax * 1.1 if ymax != 0 else 0.1
+                if np.isfinite(ymin) and np.isfinite(y_top) and y_top > ymin:
+                    ax.set_ylim(ymin, y_top)
             ax.set_facecolor('black')
             ax.tick_params(colors='white', which='both')
             for spine in ax.spines.values():
@@ -15236,6 +15394,8 @@ class MicroLiveGUI(QMainWindow):
             self.channel_combo_box_1.addItem(label, idx)
             self.channel_combo_box_2.addItem(label, idx)
         ref_index = self.tracking_channel if hasattr(self, 'tracking_channel') and self.tracking_channel is not None else (self.current_channel if self.current_channel is not None else 0)
+        if not (0 <= ref_index < len(self.channel_names)):
+            ref_index = 0
         self.channel_combo_box_1.setCurrentIndex(ref_index)
         if len(self.channel_names) > 1:
             other_index = 1 if ref_index == 0 else 0
@@ -15324,10 +15484,10 @@ class MicroLiveGUI(QMainWindow):
                 QMessageBox.warning(self, "No Data", "No tracking data for selected channel.")
             return
         
-        # Require two distinct channels for colocalization
+        # Require two distinct valid channels for colocalization
         ch1 = self.channel_combo_box_1.currentIndex()
         ch2 = self.channel_combo_box_2.currentIndex()
-        if ch1 == ch2:
+        if ch1 < 0 or ch2 < 0 or ch1 == ch2:
             if invoked_by_run:
                 QMessageBox.warning(self, "Invalid Selection", "Select two different channels.")
             return
@@ -15339,9 +15499,7 @@ class MicroLiveGUI(QMainWindow):
             return
         
         if self.use_maximum_projection:
-            num_z = image.shape[1]
-            max_proj = np.max(image, axis=1, keepdims=True)
-            image = np.repeat(max_proj, num_z, axis=1)
+            image = np.max(image, axis=1, keepdims=True)
         crop_size = int(self.yx_spot_size_in_px) + 7
         if crop_size % 2 == 0:
             crop_size += 1
@@ -16034,26 +16192,34 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'coloc_subtabs'):
             self.coloc_subtabs.setCurrentIndex(0)
 
+    def _resolve_active_manual_colocalization_source(self):
+        """Return (source_kind, checkboxes) matching the active verification subtab."""
+        has_visual = hasattr(self, 'verify_visual_checkboxes') and len(self.verify_visual_checkboxes) > 0
+        has_distance = hasattr(self, 'verify_distance_checkboxes') and len(self.verify_distance_checkboxes) > 0
+        if not has_visual and not has_distance:
+            return None, None
+        current_tab = self.coloc_subtabs.currentIndex() if hasattr(self, 'coloc_subtabs') else -1
+        if current_tab == 1 and has_visual:
+            return 'visual', self.verify_visual_checkboxes
+        if current_tab == 3 and has_distance:
+            return 'distance', self.verify_distance_checkboxes
+        if has_visual:
+            return 'visual', self.verify_visual_checkboxes
+        return 'distance', self.verify_distance_checkboxes
+
     def extract_manual_colocalization_data(self, save_df=True):
         """Extract and optionally save manual colocalization data.
         
         Checks both Verify Visual and Verify Distance subtabs for data.
         """
-        # Check which verification subtab has data
-        has_visual = hasattr(self, 'verify_visual_checkboxes') and len(self.verify_visual_checkboxes) > 0
-        has_distance = hasattr(self, 'verify_distance_checkboxes') and len(self.verify_distance_checkboxes) > 0
-        
-        if not has_visual and not has_distance:
+        source_kind, checkboxes = self._resolve_active_manual_colocalization_source()
+        if source_kind is None:
             print("No manual colocalization data!")
             QMessageBox.warning(self, "No Data", "No manual colocalization selections available.\nUse Verify Visual or Verify Distance tabs first.")
             return
-        
-        # Prioritize the most recently active/populated subtab
-        current_tab = self.coloc_subtabs.currentIndex() if hasattr(self, 'coloc_subtabs') else -1
-        
-        if current_tab == 1 and has_visual:  # Verify Visual tab
+
+        if source_kind == 'visual':
             method_name = "Verify Visual"
-            checkboxes = self.verify_visual_checkboxes
             if hasattr(self, 'colocalization_results') and self.colocalization_results:
                 ch1 = self.colocalization_results.get('ch1_index', 0)
                 ch2 = self.colocalization_results.get('ch2_index', 1)
@@ -16062,9 +16228,8 @@ class MicroLiveGUI(QMainWindow):
                 method_name = f"Verify Visual ({orig_method})"
             else:
                 ch1, ch2, threshold_value = 0, 1, None
-        elif current_tab == 3 and has_distance:  # Verify Distance tab
+        else:
             method_name = "Verify Distance"
-            checkboxes = self.verify_distance_checkboxes
             if hasattr(self, 'distance_coloc_results') and self.distance_coloc_results:
                 results = self.distance_coloc_results
                 ch1 = results.get('channel_0', 0)
@@ -16074,14 +16239,6 @@ class MicroLiveGUI(QMainWindow):
                 method_name = f"Verify Distance {'3D' if use_3d else '2D'}"
             else:
                 ch1, ch2, threshold_value = 0, 1, None
-        elif has_visual:  # Default to Visual if available
-            method_name = "Verify Visual"
-            checkboxes = self.verify_visual_checkboxes
-            ch1, ch2, threshold_value = 0, 1, None
-        else:  # Default to Distance
-            method_name = "Verify Distance"
-            checkboxes = self.verify_distance_checkboxes
-            ch1, ch2, threshold_value = 0, 1, None
         
         # Summarize results
         total = len(checkboxes)
@@ -17591,9 +17748,7 @@ class MicroLiveGUI(QMainWindow):
             (1.0, 0.2, 1.0),   # Ch4: Magenta
             (0.2, 1.0, 1.0),   # Ch5: Cyan
         ]
-        if channel_idx < len(channel_colors):
-            return channel_colors[channel_idx]
-        return (0.7, 0.7, 0.7)  # Default gray
+        return channel_colors[int(channel_idx) % len(channel_colors)]
 
     def toggle_distance_playback(self):
         """Toggle play/pause for distance colocalization time-lapse."""
@@ -18757,7 +18912,7 @@ class MicroLiveGUI(QMainWindow):
          # Add scalebar if requested
         if hasattr(self, 'checkbox_scalebar') and self.checkbox_scalebar.isChecked():
             font_props = {'size': 10}
-            if getattr(self, 'voxel_yx_nm', None) is not None:
+            if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
                 microns_per_pixel = self.voxel_yx_nm / 1000.0
                 scalebar = ScaleBar(
                     microns_per_pixel, units='um', length_fraction=0.2,
@@ -18913,6 +19068,7 @@ class MicroLiveGUI(QMainWindow):
             self.tracked_particles_list.clear()
         self.has_tracked = False
         self.tracking_vis_merged = False
+        self.tracking_vis_channels = []
         self.figure_tracking_vis.clear()
         self.ax_tracking_vis = self.figure_tracking_vis.add_subplot(111)
         self.ax_tracking_vis.set_facecolor('black')
@@ -19271,8 +19427,8 @@ class MicroLiveGUI(QMainWindow):
             if checkbox_widget.isChecked():
                 # The user wants to export this item
                 if label_text == "Export Entire Image as OME-TIF":
-                    default_filename = self.get_default_export_filename(prefix=None, extension="ome.tif")
-                    self._export_ome_tif(results_folder)
+                    if self.image_stack is not None:
+                        self._export_ome_tif(results_folder)
 
                 elif label_text == "Export Displayed Image":
                     default_filename = self.get_default_export_filename(prefix="display", extension="png")
@@ -19453,59 +19609,81 @@ class MicroLiveGUI(QMainWindow):
             "OME-TIF Files (*.ome.tif);;All Files (*)")
         if not file_path:
             return
-        self._export_ome_tif(out_folder=None, out_path=Path(file_path))
-        QMessageBox.information(self, "Export Successful",
-                                f"OME-TIF exported to:\n{file_path}")
+        lower_fp = file_path.lower()
+        if not (lower_fp.endswith('.ome.tif') or lower_fp.endswith('.ome.tiff')):
+            if lower_fp.endswith('.tif'):
+                file_path = file_path[:-4] + '.ome.tif'
+            elif lower_fp.endswith('.tiff'):
+                file_path = file_path[:-5] + '.ome.tif'
+            else:
+                file_path = file_path + '.ome.tif'
+        if self._export_ome_tif(out_folder=None, out_path=Path(file_path)):
+            QMessageBox.information(self, "Export Successful",
+                                    f"OME-TIF exported to:\n{file_path}")
 
     def _export_ome_tif(self, out_folder: Path, out_path: Path = None):
-        """Export the entire image stack as OME-TIFF.
+        """Export the entire image stack as OME-TIFF preserving dtype and valid calibration.
 
-        Args:
-            out_folder: Directory to save into (filename auto-generated).
-                        Ignored when out_path is provided.
-            out_path: Optional. Full file path to write to. When provided,
-                      out_folder is ignored.
+        Returns:
+            bool: True if write succeeded, False otherwise.
         """
         if self.image_stack is None:
             QMessageBox.warning(self, "No Image", "No image to export.")
-            return
+            return False
         if out_path is None:
             default_filename = self.get_default_export_filename(prefix=None, extension=None)
             filename = f"{default_filename}.ome.tif"
             out_path = out_folder / filename
-        temp_image = np.moveaxis(self.image_stack, 4, 1)  # move last axis to second place => (T, C, Z, Y, X)
-        shape = temp_image.shape  # e.g. (T, C, Z, Y, X)
-        bit_depth = 16 if self.bit_depth is None else self.bit_depth
-        order = 'TCZYX'
-        imagej = False
-        time_interval = 1.0
-        if hasattr(self, 'time_interval_value') and self.time_interval_value is not None:
-            time_interval = float(self.time_interval_value)
-        # Convert nm to µm if needed
-        physical_size_x = float(self.voxel_yx_nm) / 1000.0 if self.voxel_yx_nm else 1.0
-        physical_size_z = float(self.voxel_z_nm) / 1000.0 if self.voxel_z_nm else 1.0
-        channel_metadata = {'Name': self.channel_names} if self.channel_names else {}
+        temp_image = np.moveaxis(self.image_stack, 4, 1)  # (T, C, Z, Y, X)
+        src_dtype = temp_image.dtype
+        if src_dtype == np.bool_:
+            arr_to_write = temp_image.astype(np.uint8)
+        elif src_dtype == np.float16:
+            arr_to_write = temp_image.astype(np.float32)
+        elif src_dtype in (
+            np.uint8, np.uint16, np.uint32,
+            np.int8, np.int16, np.int32,
+            np.float32, np.float64,
+        ):
+            arr_to_write = temp_image
+        else:
+            arr_to_write = temp_image.astype(np.float32)
+
+        ome_meta = {'axes': 'TCZYX'}
+        if self.voxel_yx_nm is not None and np.isfinite(float(self.voxel_yx_nm)) and float(self.voxel_yx_nm) > 0:
+            px_um = float(self.voxel_yx_nm) / 1000.0
+            ome_meta['PhysicalSizeX'] = px_um
+            ome_meta['PhysicalSizeY'] = px_um
+            ome_meta['PhysicalSizeXUnit'] = 'µm'
+            ome_meta['PhysicalSizeYUnit'] = 'µm'
+        if self.voxel_z_nm is not None and np.isfinite(float(self.voxel_z_nm)) and float(self.voxel_z_nm) > 0:
+            ome_meta['PhysicalSizeZ'] = float(self.voxel_z_nm) / 1000.0
+            ome_meta['PhysicalSizeZUnit'] = 'µm'
+        dt_val = getattr(self, 'time_interval_value', None)
+        if dt_val is not None and np.isfinite(float(dt_val)) and float(dt_val) > 0:
+            ome_meta['TimeIncrement'] = float(dt_val)
+            ome_meta['TimeIncrementUnit'] = 's'
+        if (
+            np.issubdtype(arr_to_write.dtype, np.integer)
+            and self.bit_depth is not None
+            and 0 < int(self.bit_depth) <= np.iinfo(arr_to_write.dtype).bits
+        ):
+            ome_meta['SignificantBits'] = int(self.bit_depth)
+        n_ch = int(arr_to_write.shape[1])
+        if self.channel_names and len(self.channel_names) == n_ch:
+            ome_meta['Channel'] = {'Name': [html.escape(str(c), quote=True) for c in self.channel_names]}
         # Save using tifffile
         try:
             tifffile.imwrite(
                 out_path,
-                temp_image.astype(np.uint16),
-                shape=shape,
-                dtype='uint16',
-                imagej=imagej,
-                metadata={
-                    'axes': order,
-                    'PhysicalSizeX': physical_size_x,
-                    'PhysicalSizeY': physical_size_x,  # XY voxels are isotropic
-                    'PhysicalSizeZ': physical_size_z,
-                    'TimeIncrement': time_interval,
-                    'TimeIncrementUnit': 's',
-                    'SignificantBits': bit_depth,
-                    'Channel': channel_metadata
-                }
+                arr_to_write,
+                imagej=False,
+                metadata=ome_meta,
             )
+            return True
         except Exception as e:
             QMessageBox.critical(self, "Export Failed", f"Error writing OME-TIFF:\n{str(e)}")
+            return False
 
     def _export_displayed_image(self, file_path):
         """Export the displayed image to a specified file path (without a dialog)."""
@@ -19517,6 +19695,13 @@ class MicroLiveGUI(QMainWindow):
             print(f"Failed to export displayed image: {e}")
 
     def _export_segmentation_image(self, file_path):
+        has_mask = (
+            self.segmentation_mask is not None
+            or getattr(self, 'cellpose_masks_cyto', None) is not None
+            or getattr(self, 'cellpose_masks_nuc', None) is not None
+        )
+        if self.image_stack is None or not has_mask:
+            return
         try:
             self.figure_segmentation.savefig(file_path, dpi=300)
         except Exception as e:
@@ -19533,7 +19718,7 @@ class MicroLiveGUI(QMainWindow):
             if mask_tyx is None and mask_yx is not None and getattr(mask_yx, 'ndim', 0) == 3:
                 mask_tyx = mask_yx
                 mask_yx = None
-            if context == "batch" and getattr(self, 'use_tyx_masks', False) and mask_tyx is not None:
+            if getattr(self, 'use_tyx_masks', False) and mask_tyx is not None:
                 return mask_tyx, True
             if mask_yx is not None:
                 return mask_yx, False
@@ -19544,11 +19729,12 @@ class MicroLiveGUI(QMainWindow):
             return None, False
 
         if resolved_source == 'segmentation' and self.segmentation_mask is not None:
+            is_multilabel = bool(self.segmentation_mask.size > 0 and int(np.max(self.segmentation_mask)) > 1)
             export_specs.append({
                 'suffix': 'mask',
                 'prefix': 'mask',
                 'array': self.segmentation_mask,
-                'preserve_labels': False,
+                'preserve_labels': is_multilabel,
             })
             return export_specs
 
@@ -19581,11 +19767,12 @@ class MicroLiveGUI(QMainWindow):
                 return export_specs
 
         if requested_source == "active" and self.segmentation_mask is not None:
+            is_multilabel = bool(self.segmentation_mask.size > 0 and int(np.max(self.segmentation_mask)) > 1)
             return [{
                 'suffix': 'mask',
                 'prefix': 'mask',
                 'array': self.segmentation_mask,
-                'preserve_labels': False,
+                'preserve_labels': is_multilabel,
             }]
 
         return []
@@ -19649,6 +19836,8 @@ class MicroLiveGUI(QMainWindow):
             print(f"Failed to export Cellpose masks: {e}")
 
     def _export_photobleaching_image(self, file_path):
+        if self.image_stack is None or not getattr(self, 'photobleaching_calculated', False):
+            return
         try:
             self.figure_photobleaching.savefig(file_path, dpi=300)
         except Exception as e:
@@ -19672,39 +19861,31 @@ class MicroLiveGUI(QMainWindow):
             print(f"Failed to export colocalization data: {e}")
 
     def _export_manual_colocalization_image(self, file_path):
-        # Check both verification subtabs for checkbox data
-        has_visual = hasattr(self, 'verify_visual_checkboxes') and len(self.verify_visual_checkboxes) > 0
-        has_distance = hasattr(self, 'verify_distance_checkboxes') and len(self.verify_distance_checkboxes) > 0
-        
-        if not has_visual and not has_distance:
+        source_kind, checkboxes = self._resolve_active_manual_colocalization_source()
+        if source_kind is None:
             return  # No manual selections to export
-        
+
         try:
-            # Use visual checkboxes if available, otherwise distance
-            if has_visual:
-                checkboxes = self.verify_visual_checkboxes
-                # Use sorted crops if available (they match checkbox order)
+            if source_kind == 'visual':
+                coloc_res = getattr(self, 'colocalization_results', None) or {}
                 sorted_crop = getattr(self, '_verify_visual_sorted_crop', None)
-                if sorted_crop is not None:
-                    mean_crop = sorted_crop
-                else:
-                    mean_crop = getattr(self, 'colocalization_results', {}).get('mean_crop_filtered')
-                crop_size = getattr(self, 'colocalization_results', {}).get('crop_size', 15)
+                mean_crop = sorted_crop if sorted_crop is not None else coloc_res.get('mean_crop_filtered')
+                crop_size = coloc_res.get('crop_size', 15)
+                ch1 = coloc_res.get('ch1_index', self.channel_combo_box_1.currentIndex() if hasattr(self, 'channel_combo_box_1') else 0)
+                ch2 = coloc_res.get('ch2_index', self.channel_combo_box_2.currentIndex() if hasattr(self, 'channel_combo_box_2') else 1)
             else:
-                checkboxes = self.verify_distance_checkboxes
+                dist_res = getattr(self, 'distance_coloc_results', None) or {}
                 mean_crop = getattr(self, 'verify_distance_mean_crop', None)
                 crop_size = getattr(self, 'verify_distance_crop_size', 15)
-            
+                ch1 = dist_res.get('channel_0', 0)
+                ch2 = dist_res.get('channel_1', 1)
+
             if mean_crop is None:
                 return
-            
-            # Prepare flag vector from checkboxes
+
             total = len(checkboxes)
             flags = [chk.isChecked() for chk in checkboxes]
             percent_marked = (sum(flags) / total * 100.0) if total > 0 else 0.0
-            # Determine channels to include (use same channels as selected in UI)
-            ch1 = self.channel_combo_box_1.currentIndex() if hasattr(self, 'channel_combo_box_1') else 0
-            ch2 = self.channel_combo_box_2.currentIndex() if hasattr(self, 'channel_combo_box_2') else 1
             selected_channels = (ch1, ch2)
             # Create a figure for the manual colocalization mosaic
             fig = Figure()
@@ -19722,6 +19903,9 @@ class MicroLiveGUI(QMainWindow):
             print(f"Failed to export manual colocalization image: {e}")
 
     def _export_manual_colocalization_data_to_csv(self, out_path: Path):
+        source_kind, _ = self._resolve_active_manual_colocalization_source()
+        if source_kind is not None:
+            self.extract_manual_colocalization_data(save_df=False)
         if not hasattr(self, 'df_manual_colocalization') or self.df_manual_colocalization is None or self.df_manual_colocalization.empty:
             return
         try:
@@ -19755,20 +19939,37 @@ class MicroLiveGUI(QMainWindow):
             print(f"Failed to export distance colocalization data: {e}")
 
     def _export_tracking_image(self, file_path):
+        if self.image_stack is None or (self.df_tracking.empty and self.detected_spots_frame is None):
+            return
         try:
             self.figure_tracking.savefig(file_path, dpi=300)
         except Exception as e:
             print(f"Failed to export tracking image: {e}")
 
     def _export_intensity_image(self, file_path):
+        if self.image_stack is None or self.df_tracking.empty:
+            return
         try:
             self.figure_distribution.savefig(file_path, dpi=300)
         except Exception as e:
             print(f"Failed to export intensity image: {e}")
 
     def _export_time_course_image(self, file_path):
+        if self.image_stack is None or self.df_tracking.empty:
+            return
+        saved_fonts = []
         try:
             for ax in self.figure_time_course.axes:
+                x_ticks = ax.get_xticklabels()
+                y_ticks = ax.get_yticklabels()
+                saved_fonts.append((
+                    ax,
+                    ax.title.get_fontsize(),
+                    ax.xaxis.label.get_fontsize(),
+                    ax.yaxis.label.get_fontsize(),
+                    x_ticks[0].get_fontsize() if x_ticks else None,
+                    y_ticks[0].get_fontsize() if y_ticks else None,
+                ))
                 ax.title.set_fontsize(18)
                 ax.xaxis.label.set_size(18)
                 ax.yaxis.label.set_size(18)
@@ -19777,10 +19978,32 @@ class MicroLiveGUI(QMainWindow):
             self.figure_time_course.savefig(file_path, dpi=300)
         except Exception as e:
             print(f"Failed to export time courses image: {e}")
+        finally:
+            for ax, t_sz, x_sz, y_sz, xt_sz, yt_sz in saved_fonts:
+                ax.title.set_fontsize(t_sz)
+                ax.xaxis.label.set_size(x_sz)
+                ax.yaxis.label.set_size(y_sz)
+                if xt_sz is not None:
+                    ax.tick_params(axis='x', labelsize=xt_sz)
+                if yt_sz is not None:
+                    ax.tick_params(axis='y', labelsize=yt_sz)
 
     def _export_correlation_image(self, file_path):
+        if self.image_stack is None or not getattr(self, 'correlation_results', None):
+            return
+        saved_fonts = []
         try:
             for ax in self.figure_correlation.axes:
+                x_ticks = ax.get_xticklabels()
+                y_ticks = ax.get_yticklabels()
+                saved_fonts.append((
+                    ax,
+                    ax.title.get_fontsize(),
+                    ax.xaxis.label.get_fontsize(),
+                    ax.yaxis.label.get_fontsize(),
+                    x_ticks[0].get_fontsize() if x_ticks else None,
+                    y_ticks[0].get_fontsize() if y_ticks else None,
+                ))
                 ax.title.set_fontsize(18)
                 ax.xaxis.label.set_size(18)
                 ax.yaxis.label.set_size(18)
@@ -19789,8 +20012,19 @@ class MicroLiveGUI(QMainWindow):
             self.figure_correlation.savefig(file_path, dpi=300)
         except Exception as e:
             print(f"Failed to export correlation image: {e}")
+        finally:
+            for ax, t_sz, x_sz, y_sz, xt_sz, yt_sz in saved_fonts:
+                ax.title.set_fontsize(t_sz)
+                ax.xaxis.label.set_size(x_sz)
+                ax.yaxis.label.set_size(y_sz)
+                if xt_sz is not None:
+                    ax.tick_params(axis='x', labelsize=xt_sz)
+                if yt_sz is not None:
+                    ax.tick_params(axis='y', labelsize=yt_sz)
 
     def _export_colocalization_image(self, file_path):
+        if not getattr(self, 'colocalization_results', None):
+            return
         try:
             # Check if we have sorting indices from manual verification to match sort order
             sort_indices = getattr(self, '_verify_visual_sort_indices', None)
@@ -20124,16 +20358,29 @@ class MicroLiveGUI(QMainWindow):
             imageio.mimsave(file_path, frames, duration=0.1)
         elif ext in (".mp4", ".avi"):
             height, width = frames[0].shape[:2]
+            pad_h, pad_w = height % 2, width % 2
+            even_h, even_w = height + pad_h, width + pad_w
             fourcc = cv2.VideoWriter_fourcc(*('mp4v' if ext == '.mp4' else 'MJPG'))
             is_color = frames[0].ndim == 3 and frames[0].shape[2] == 3
-            out = cv2.VideoWriter(file_path, fourcc, 10, (width, height), isColor=is_color)
+            out = cv2.VideoWriter(file_path, fourcc, 10, (even_w, even_h), isColor=is_color)
+            if not out.isOpened():
+                out.release()
+                QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
+                return
             for frame in frames:
+                if pad_h or pad_w:
+                    pad_spec = ((0, pad_h), (0, pad_w), (0, 0)) if frame.ndim == 3 else ((0, pad_h), (0, pad_w))
+                    frame = np.pad(frame, pad_spec, mode='edge')
                 if is_color:
                     frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 elif frame.ndim == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
                 out.write(frame)
             out.release()
+        out_p = Path(file_path)
+        if not out_p.is_file() or out_p.stat().st_size == 0:
+            QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
+            return
         QMessageBox.information(self, "Export Video", f"{done_label} exported successfully to:\n{file_path}")
 
     def export_tracking_video(self):
@@ -20514,20 +20761,25 @@ class MicroLiveGUI(QMainWindow):
         try:
             if ext == ".gif":
                 imageio.mimsave(file_path, frames, duration=0.1)
-            elif ext == ".mp4":
+            elif ext in (".mp4", ".avi"):
                 height, width, _ = frames[0].shape
-                fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                out = cv2.VideoWriter(file_path, fourcc, 10, (width, height))
+                pad_h, pad_w = height % 2, width % 2
+                even_h, even_w = height + pad_h, width + pad_w
+                fourcc = cv2.VideoWriter_fourcc(*('mp4v' if ext == '.mp4' else 'MJPG'))
+                out = cv2.VideoWriter(file_path, fourcc, 10, (even_w, even_h))
+                if not out.isOpened():
+                    out.release()
+                    QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
+                    return
                 for frame in frames:
+                    if pad_h or pad_w:
+                        frame = np.pad(frame, ((0, pad_h), (0, pad_w), (0, 0)), mode='edge')
                     out.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
                 out.release()
-            elif ext == ".avi":
-                height, width, _ = frames[0].shape
-                fourcc = cv2.VideoWriter_fourcc(*'MJPG')
-                out = cv2.VideoWriter(file_path, fourcc, 10, (width, height))
-                for frame in frames:
-                    out.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-                out.release()
+            out_p = Path(file_path)
+            if not out_p.is_file() or out_p.stat().st_size == 0:
+                QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
+                return
             QMessageBox.information(self, "Export Video", f"Tracking video exported successfully to:\n{file_path}")
         except Exception as e:
             QMessageBox.critical(self, "Export Failed", f"An error occurred while exporting video:\n{e}")

@@ -49,9 +49,11 @@ def _get_frap_nuclei_model():
         return None
 
 def read_lif_files_in_folder(folder_path):
-    # create funtion that read all the .lif files in a folder and return the list of images
-    list_folders = list(folder_path.glob('*.lif'))
-    return list_folders
+    """Return all .lif files in folder_path (case-insensitive, ignoring dotfiles)."""
+    return sorted([
+        p for p in Path(folder_path).iterdir()
+        if p.is_file() and not p.name.startswith('.') and p.suffix.lower() == '.lif'
+    ])
 
 def _scale_to_255(arr):
     """Scale array linearly to [0, 255], returning zeros for constant inputs."""
@@ -1155,7 +1157,9 @@ def create_pdf(list_combined_image_paths, pdf_name, remove_original_images=False
             pdf.add_page()
             pdf.set_xy(10, 10)
             pdf.set_font("Arial", size=12)
-            pdf.cell(0, 10, f"Image {image_path} was not processed. ", ln=True)
+            msg = f"Image {image_path} was not processed. "
+            safe_msg = msg.encode('latin-1', errors='replace').decode('latin-1')
+            pdf.cell(0, 10, safe_msg, ln=True)
         if remove_original_images and image_path.exists():
             image_path.unlink()
     # save the pdf

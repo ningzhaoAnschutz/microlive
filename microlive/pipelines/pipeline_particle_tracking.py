@@ -186,7 +186,8 @@ def pipeline_particle_tracking(
         channel_names,
         number_color_channels,
         list_time_intervals,
-        bit_depth
+        bit_depth,
+        *_,
     ) = mi.ReadLif(
         data_folder_path,
         show_metadata=False,
@@ -456,9 +457,9 @@ def process_single_image(
     channels_cytosol = [channels_cytosol] if not isinstance(channels_cytosol, list) else channels_cytosol
     channels_nucleus = [channels_nucleus] if not isinstance(channels_nucleus, list) else channels_nucleus
 
-    # Convert pixel and voxel sizes to nm
-    pixel_xy_nm = int(pixel_xy_um * 1000)
-    voxel_z_nm = int(voxel_z_um * 1000)
+    # Convert pixel and voxel sizes to nm (guard missing/zero Z on 2D acquisitions)
+    pixel_xy_nm = int(pixel_xy_um * 1000) if (pixel_xy_um and pixel_xy_um > 0) else 160
+    voxel_z_nm = int(voxel_z_um * 1000) if (voxel_z_um and voxel_z_um > 0) else 500
     list_voxels = [voxel_z_nm, pixel_xy_nm]
     list_spot_size_px = [z_spot_size_in_px, yx_spot_size_in_px]
 
@@ -561,7 +562,7 @@ def process_single_image(
     # Apply photobleaching correction if requested
     if apply_photobleaching_correction:
         file_path_photobleaching = results_folder.joinpath('photobleaching.png')
-        corrected_image = mi.Photobleaching(
+        corrected_image, _ = mi.Photobleaching(
             image_TZYXC=tested_image,
             mask_YX=masks,
             show_plot=False,
@@ -635,7 +636,7 @@ def process_single_image(
         plot_name=plot_name_snr,
         bin_count=60,
         save_plot=True,
-        list_colors=channel_names,
+        list_colors=None,
         remove_outliers=True,
         show_plot=show_plot,
     )
@@ -650,7 +651,7 @@ def process_single_image(
         plot_name=plot_name_int,
         bin_count=60,
         save_plot=True,
-        list_colors=channel_names,
+        list_colors=None,
         remove_outliers=True,
         show_plot=show_plot,
     )
@@ -685,7 +686,7 @@ def process_single_image(
             show_plot=show_plot,
             plot_name=plot_name_histogram,
             single_color=None,
-            list_colors=channel_names,
+            list_colors=None,
             tracking_channel=channels_spots[0],
             threshold_tracking=starting_threshold[i]
         )
@@ -805,28 +806,31 @@ def process_single_image(
 
     # Calculate correlations (requires linked trajectories)
     if calculate_correlations and link_particles:
+        ch_a = channels_spots[0]
+        ch_b = channels_spots[1] if len(channels_spots) >= 2 else None
+        min_pct_valid = int(round((1.0 - max_percentage_empty_data_in_trajectory) * 100))
         array_ch0 = mi.Utilities().df_trajectories_to_array(
             dataframe=df_tracking,
-            selected_field='spot_int_ch_0',
+            selected_field=f'spot_int_ch_{ch_a}',
             fill_value='nans'
         )
 
-        if 'spot_int_ch_1' in df_tracking.columns:
+        if ch_b is not None and f'spot_int_ch_{ch_b}' in df_tracking.columns:
             array_ch1 = mi.Utilities().df_trajectories_to_array(
                 dataframe=df_tracking,
-                selected_field='spot_int_ch_1',
+                selected_field=f'spot_int_ch_{ch_b}',
                 fill_value='nans'
             )
             intensity_array_ch0_short, intensity_array_ch1_short = mi.Utilities().shift_trajectories(
                 array_ch0,
                 array_ch1,
-                max_percentage_empty_data_in_trajectory=max_percentage_empty_data_in_trajectory
+                min_percentage_data_in_trajectory=min_pct_valid
             )
         else:
             array_ch1 = None
             intensity_array_ch0_short = mi.Utilities().shift_trajectories(
                 array_ch0,
-                max_percentage_empty_data_in_trajectory=max_percentage_empty_data_in_trajectory
+                min_percentage_data_in_trajectory=min_pct_valid
             )
             intensity_array_ch1_short = None
 
