@@ -1830,6 +1830,7 @@ def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch)
     design_window.plot_tracking()
     legend = design_window.ax_tracking.get_legend()
     assert legend is not None
+    assert max(legend.get_frame().get_facecolor()[:3]) < 0.15
     handles_by_label = {t.get_text(): h for t, h in zip(legend.get_texts(), legend.legend_handles)}
     assert "Spots: 1" in handles_by_label and "Clusters: 1" in handles_by_label
     assert float(handles_by_label["Spots: 1"].get_sizes()[0]) == pytest.approx(36.0)
@@ -1873,6 +1874,13 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         # 3. Time Course title stays completely inside figure bounds after reset
         win.tabs.setCurrentIndex(7)
         qapp.processEvents()
+        assert not win.time_course_tracking_channel_combo.geometry().intersects(
+            win.time_course_channel_combo.geometry()
+        )
+        assert (
+            win.time_course_tracking_channel_combo.geometry().right()
+            < win.time_course_channel_combo.geometry().left() - 20
+        )
         win.reset_time_course_tab()
         win.canvas_time_course.draw()
         renderer = win.canvas_time_course.get_renderer()

@@ -2487,6 +2487,9 @@ class MicroLiveGUI(QMainWindow):
                 else:
                     # No tracking data at all
                     self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
+                self.time_course_tracking_channel_combo.updateGeometry()
+                if self.time_course_tab.layout() is not None:
+                    self.time_course_tab.layout().activate()
         elif index == 8:  # Correlation
             # Update tracking channel combo with tracked channels (single channel only)
             if hasattr(self, 'correlation_tracking_channel_combo'):
@@ -9181,7 +9184,9 @@ class MicroLiveGUI(QMainWindow):
             axs[ch, 0].set_title(f'Channel {ch}: Exponential Fit', fontsize=10)
             axs[ch, 0].set_xlabel('Time (s)')
             axs[ch, 0].set_ylabel('Intensity')
-            axs[ch, 0].legend(loc='upper right', bbox_to_anchor=(1, 1))
+            axs[ch, 0].legend(loc='upper right', bbox_to_anchor=(1, 1),
+                              facecolor='black', edgecolor='#555555',
+                              labelcolor='white', framealpha=0.8)
             
             # Right subplot: original vs corrected
             axs[ch, 1].plot(time_array, mean_intensities[:, ch], label='Original', color='cyan', lw=2)
@@ -9197,7 +9202,9 @@ class MicroLiveGUI(QMainWindow):
             axs[ch, 1].set_title(f'Channel {ch} Correction', fontsize=10)
             axs[ch, 1].set_xlabel('Time (s)')
             axs[ch, 1].set_ylabel('Intensity')
-            axs[ch, 1].legend(loc='upper right', bbox_to_anchor=(1, 1))
+            axs[ch, 1].legend(loc='upper right', bbox_to_anchor=(1, 1),
+                              facecolor='black', edgecolor='#555555',
+                              labelcolor='white', framealpha=0.8)
 
         fig.tight_layout()
         self.canvas_photobleaching.draw()
@@ -10726,7 +10733,9 @@ class MicroLiveGUI(QMainWindow):
             # because counts are for entire image, not just the zoomed region
             if legend_handles and self.tracking_zoom_roi is None:
                 legend = self.ax_tracking.legend(legend_handles, legend_labels,
-                                                 loc='upper right', bbox_to_anchor=(1, 1))
+                                                 loc='upper right', bbox_to_anchor=(1, 1),
+                                                 facecolor='black', edgecolor='#555555',
+                                                 labelcolor='white', framealpha=0.8)
                 for text in legend.get_texts():
                     text.set_color("w")
         if self.show_trajectories_checkbox.isChecked() and not self.df_tracking.empty:
@@ -13946,6 +13955,7 @@ class MicroLiveGUI(QMainWindow):
         tracking_ch_label = QLabel("Tracking Ch:")
         self.time_course_tracking_channel_combo = QComboBox()
         self.time_course_tracking_channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
         # Will be populated on tab switch with tracked channels (no "All" option for multi-cell)
         controls_layout.addWidget(tracking_ch_label)
         controls_layout.addWidget(self.time_course_tracking_channel_combo)
@@ -14322,7 +14332,9 @@ class MicroLiveGUI(QMainWindow):
                                           linewidth=2, alpha=0.9, label="Mean")
             
             self.ax_time_course.set_title("Number of Particles vs Time (per Cell)", fontsize=10, color='white')
-            self.ax_time_course.legend(loc='upper right', fontsize=8, framealpha=0.7)
+            self.ax_time_course.legend(loc='upper right', fontsize=8, framealpha=0.8,
+                                       facecolor='black', edgecolor='#555555',
+                                       labelcolor='white')
             
             if normalize:
                  self.ax_time_course.set_ylim([-0.1, 1.1])
@@ -14382,7 +14394,9 @@ class MicroLiveGUI(QMainWindow):
         self.ax_time_course.set_ylabel(ylabel, color='white')
         
         self.ax_time_course.set_xlim([time_points[0], time_points[-1]])
-        self.ax_time_course.legend(loc='upper right', fontsize=10, bbox_to_anchor=(1, 1))
+        self.ax_time_course.legend(loc='upper right', fontsize=10, bbox_to_anchor=(1, 1),
+                                   facecolor='black', edgecolor='#555555',
+                                   labelcolor='white', framealpha=0.8)
         
         self.ax_time_course.tick_params(axis='x', colors='white')
         self.ax_time_course.tick_params(axis='y', colors='white')
