@@ -8720,40 +8720,6 @@ class Utilities():
                     shutil.rmtree(file_path)  # Remove the directory and all its contents
         return None
 
-    def test_particle_presence_all_frames_with_ML(self,croparray,crop_size,selected_color_channel=0,minimal_number_spots_in_time=3,ml_threshold=0.51):
-        number_particles_in_crops = croparray.shape[0]//crop_size
-        number_time_points_in_crops = croparray.shape[1]//crop_size
-        if number_time_points_in_crops < minimal_number_spots_in_time:
-            minimal_number_spots_in_time = number_time_points_in_crops
-            print('The number of time points is less than the minimal number of spots in time. The minimal number of spots in time is set to the number of time points.')
-        list_crops_selected_particle_all_time_points = []
-        for particle_id in range(number_particles_in_crops):
-            crop_all_time_points = croparray[particle_id*crop_size:(particle_id+1)*crop_size, :, :]
-            crop_all_time_points = np.transpose(crop_all_time_points, (1, 0, 2))
-            list_crops_selected_particle_all_time_points.append(crop_all_time_points)
-        flag_vector = np.zeros(number_particles_in_crops, dtype=bool)
-        for particle_to_test in range(0, number_particles_in_crops, 1):
-            tested_particle_array = list_crops_selected_particle_all_time_points[particle_to_test][:,:,:]
-            # iterate for all time points to determine if the crop has nans
-            list_crops_without_nans = []
-            for time_point in range(number_time_points_in_crops):
-                crop_test_nan = tested_particle_array[time_point*crop_size:(time_point+1)*crop_size, :, :].flatten()
-                if np.isnan(crop_test_nan).any():
-                    list_crops_without_nans.append(False)
-                else:
-                    list_crops_without_nans.append(True)
-            array_crops_without_nans = np.array(list_crops_without_nans)
-            list_crops_nomalized = Utilities().normalize_crop_return_list(array_crops_YXC=tested_particle_array,crop_size=crop_size,selected_color_channel=selected_color_channel,normalize_to_255=True)
-            flags, _scores = ML.predict_crops(model_ML, list_crops_nomalized, threshold=ml_threshold)
-            flag_vector_all_time = flags.astype(bool)
-            flag_vector_particle_particle = flag_vector_all_time & array_crops_without_nans
-            if np.sum(flag_vector_particle_particle) >= minimal_number_spots_in_time:
-                flag_vector[particle_to_test] = True
-            else:
-                flag_vector[particle_to_test]= False
-        return flag_vector
-    
-
     def normalize_crop_return_list(self,array_crops_YXC,crop_size,selected_color_channel=0, normalize_to_255 = False):
         list_crops = []
         number_crops = array_crops_YXC.shape[0] // crop_size
@@ -8966,90 +8932,6 @@ class Utilities():
                 else:
                     print(f"Skipped deleting {path} as it is not a file.")
         return None
-
-    def two_dimensional_gaussian(self,x_y, amplitude, xo, yo, sigma_x, sigma_y, offset):
-        xo = float(xo)
-        yo = float(yo)    
-        x, y = x_y
-        g = offset + amplitude * np.exp(-(((x - xo)**2 / (2 * sigma_x**2)) + ((y - yo)**2 / (2 * sigma_y**2))))
-        return g.ravel()
-
-
-    def fit_2D_gaussian(self, data):
-        y_size, x_size = data.shape
-        x = np.linspace(0, x_size - 1, x_size)
-        y = np.linspace(0, y_size - 1, y_size)
-        x, y = np.meshgrid(x, y)
-        # Compute centroid for initial guess
-        total_intensity = data.sum() + 1e-9
-        x_center = (np.arange(x_size) * data.sum(axis=0)).sum() / total_intensity
-        y_center = (np.arange(y_size) * data.sum(axis=1)).sum() / total_intensity
-        amplitude_guess = float(data.max())
-        offset_guess = float(data.min())
-        sigma_guess = min(x_size, y_size) / 4.0
-        initial_guess = (amplitude_guess, x_center, y_center, sigma_guess, sigma_guess, offset_guess)
-        # Lower bound for sigma set to 0.8 pixels to match moment-based estimation
-        # and prevent unrealistically small sub-pixel PSF estimates
-        bounds = (
-            [0,             0,         0,          0.8,       0.8,        data.min()-abs(data.min())],
-            [amplitude_guess*5, x_size-1, y_size-1, max(x_size,y_size), max(x_size,y_size), data.max()+abs(data.max())]
-        )
-        try:
-            popt, pcov = curve_fit(
-                self.two_dimensional_gaussian,
-                (x, y),
-                data.ravel(),
-                p0=initial_guess,
-                bounds=bounds
-            )
-            # Compute sum of squared residuals for goodness-of-fit
-            fitted_data = self.two_dimensional_gaussian((x, y), *popt).reshape(data.shape)
-            residuals = data - fitted_data
-            ss_res = np.sum(residuals**2)
-            
-            amplitude, x_pos, y_pos, sigma_x, sigma_y, offset = popt
-            
-            # Check validity
-            if amplitude < 0 or sigma_x <= 0 or sigma_y <= 0:
-                return None, np.inf  # Invalid fit, return infinite residual
-            return {
-                'amplitude': amplitude,
-                'x_position': x_pos,
-                'y_position': y_pos,
-                'sigma_x': abs(sigma_x),
-                'sigma_y': abs(sigma_y),
-                'offset': offset,
-            }, ss_res
-        except Exception:
-            # Fit failed
-            return None, np.inf
-
-
-    def optimize_spot_size(self, frame_data, x_pos, y_pos, use_maximum_projection=False):
-        """
-        Try spot sizes from 3 to 15 pixels (odd integers), fit the Gaussian 
-        for each, and select the best fit based on minimal residuals.
-        """
-        best_fit = None
-        best_residual = np.inf
-        best_spot_size = None
-        # Iterate over odd sizes from 3 to 15
-        for spot_size in range(3, 16, 2):
-            half = spot_size // 2
-            # Extract the spot data (ensure it's within image bounds)
-            y_min = max(y_pos - half, 0)
-            y_max = min(y_pos + half + 1, frame_data.shape[0])
-            x_min = max(x_pos - half, 0)
-            x_max = min(x_pos + half + 1, frame_data.shape[1])
-            spot_data = frame_data[y_min:y_max, x_min:x_max]
-            fit_result, ss_res = self.fit_2D_gaussian(spot_data)
-            if ss_res < best_residual:
-                best_residual = ss_res
-                best_fit = fit_result
-                best_spot_size = spot_size
-                
-        return best_fit, best_spot_size
-        
 
     def spots_in_mask(self, df, mask, edge_exclusion_px=2, border_zero_px=0):
         """Check which spots fall inside `mask` (2D [Y,X] or 3D [Z,Y,X]) and > edge_exclusion_px from edges."""

@@ -7,13 +7,14 @@ from microlive.imports import *
 
 import gzip
 import json
+import math
 import urllib.request
 from collections import Counter
 
 from Bio.Data import CodonTable
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
-from dna_features_viewer import CircularGraphicRecord, GraphicFeature, GraphicRecord
+from dna_features_viewer import GraphicFeature, GraphicRecord
 from matplotlib.animation import FuncAnimation, PillowWriter
 from numba import njit, types
 from numba.typed import List as TypedList
@@ -49,10 +50,6 @@ tag_dict = {'GFP': GFP_TAG, 'HA': HA_TAG, 'U': U_TAG, 'SUN': SUN_TAG, 'ALFA': AL
 
 # Sequences that pause ribosome elongation
 pause_dict = {'XBP1': XBP1}
-
-# Loading human codon weights as global
-# TASEP_DIR = src_dir.parents[0].joinpath('modeling/TASEP')
-# CODON_WEIGHTS_PATH = TASEP_DIR / 'human_codon_weights.json'
 
 # determine where this file is located
 TASEP_DIR = Path(__file__).resolve().parent
@@ -130,15 +127,6 @@ def correct_photobleaching_in_trajectories(matrix, decay_rate):
     # Apply the decay equally to each row
     corrected_matrix = matrix / decay_factors
     return corrected_matrix
-
-def delay_signal(signal, time_delay):
-    # Create a delay as an array of zeros
-    delay = np.zeros(time_delay)
-    # Concatenate delay to the beginning of the signal
-    delayed_signal = np.concatenate((delay, signal))
-    # Remvoing the end of the signal.
-    delayed_signal = delayed_signal[:len(signal)]
-    return delayed_signal
 
 # Codon usage data from: https://www.kazusa.or.jp/codon/cgi-bin/showcodon.cgi?species=9606
 human_codon_frequency = """
@@ -227,7 +215,6 @@ def deoptimize_sequence(sequence):
     Deoptimizes an RNA sequence by replacing each codon with the
     least-frequent synonymous codon.
     """
-    download_human_genome_cds (human_genome_path)
     seq = sequence.upper().replace('T', 'U')  # work in RNA
     out = []
     for i in range(0, len(seq), 3):
@@ -247,7 +234,7 @@ def deoptimize_sequence(sequence):
     # if you want DNA output, convert U→T here:
     return ''.join(out).replace('U', 'T')
 
-def optimize_sequence(sequence, ):
+def optimize_sequence(sequence):
     """
     Optimizes an RNA (or DNA) coding sequence by replacing each codon
     with the highest-frequency synonymous codon.
@@ -261,7 +248,6 @@ def optimize_sequence(sequence, ):
         str: Optimized sequence in DNA alphabet (T).
     """
     # normalize to RNA
-    download_human_genome_cds (human_genome_path)
     seq_rna = sequence.upper().replace('T', 'U')
     out = []
     for i in range(0, len(seq_rna), 3):
@@ -612,135 +598,6 @@ def plot_codon_usage_grouped(
     return fig, ax
 
 
-
-# def plot_codon_usage_grouped(
-#     sequences, 
-#     sequence_names, 
-#     x_label_type='aa_codon',
-#     figsize=(28, 8),
-#     save_path=None,
-#     include_stop_codons=True,
-#     color_map='tab10'
-# ):
-#     """
-#     Plot codon usage frequency for multiple sequences as grouped bars.
-    
-#     Parameters:
-#     -----------
-#     sequences : list of str
-#         List of DNA sequences
-#     sequence_names : list of str
-#         Names for each sequence
-#     x_label_type : str, optional
-#         Type of x-axis labels:
-#         - 'codon': Show 3-letter codon names (e.g., 'ATG')
-#         - 'aa': Show 1-letter amino acid codes only (e.g., 'M')
-#         - 'aa_codon': Show amino acid with codon (e.g., 'M(ATG)')
-#     figsize : tuple
-#         Figure size (width, height)
-#     save_path : str or Path, optional
-#         Path to save the figure
-#     include_stop_codons : bool, optional
-#         Whether to include stop codons in the plot (default: True)
-    
-#     Returns:
-#     --------
-#     fig, ax : matplotlib figure and axes objects
-#     """
-#     if x_label_type not in ['codon', 'aa', 'aa_codon']:
-#         raise ValueError("x_label_type must be 'codon', 'aa', or 'aa_codon'")
-    
-#     # Get standard genetic code
-#     standard_table = CodonTable.unambiguous_dna_by_name["Standard"]
-    
-#     # Create amino acid to codon mapping
-#     aa_to_codons = {}
-#     for codon, aa in standard_table.forward_table.items():
-#         if aa not in aa_to_codons:
-#             aa_to_codons[aa] = []
-#         aa_to_codons[aa].append(codon)
-    
-#     # Add start codon (Methionine)
-#     aa_to_codons['M'] = ['ATG']
-    
-#     if include_stop_codons:
-#         aa_to_codons['*'] = ['TAA', 'TAG', 'TGA']
-    
-#     # Sort amino acids (M first, then alphabetically, then stop codon last)
-#     amino_acids = ['M'] + sorted([aa for aa in aa_to_codons.keys() if aa not in ['M', '*']])
-#     if include_stop_codons:
-#         amino_acids.append('*')  # Add stop codon at the end
-    
-#     # Calculate codon usage for all sequences
-#     all_frequencies = []
-#     for seq in sequences:
-#         _, codon_freq = calculate_codon_usage(seq)
-#         all_frequencies.append(codon_freq)
-    
-#     # Prepare data and labels
-#     all_codons = []
-#     x_labels = []
-    
-#     for aa in amino_acids:
-#         codons_for_aa = sorted(aa_to_codons[aa])
-#         all_codons.extend(codons_for_aa)
-        
-#         # Build labels based on user choice
-#         if x_label_type == 'codon':
-#             x_labels.extend(codons_for_aa)
-#         elif x_label_type == 'aa':
-#             x_labels.extend([aa] * len(codons_for_aa))
-#         elif x_label_type == 'aa_codon':
-#             # Use "STOP" instead of "*" for better readability
-#             aa_display = 'STOP' if aa == '*' else aa
-#             x_labels.extend([f"{aa_display}({codon})" for codon in codons_for_aa])
-    
-#     # Create grouped bar plot
-#     fig, ax = plt.subplots(figsize=figsize, facecolor='white')
-    
-#     n_sequences = len(sequences)
-#     bar_width = 0.8 / n_sequences
-#     x = np.arange(len(all_codons))
-    
-#     cmap = plt.get_cmap(color_map)
-#     colors = [cmap(i) for i in range(n_sequences)] 
-    
-#     for idx, (freq_dict, name) in enumerate(zip(all_frequencies, sequence_names)):
-#         frequencies = [freq_dict.get(codon, 0) for codon in all_codons]
-#         offset = (idx - n_sequences/2) * bar_width + bar_width/2
-#         ax.bar(x + offset, frequencies, bar_width, 
-#                label=name, color=colors[idx], alpha=0.8, edgecolor='black', linewidth=0.5)
-    
-#     # Formatting
-#     xlabel_dict = {
-#         'codon': 'Codon',
-#         'aa': 'Amino Acid',
-#         'aa_codon': 'Amino Acid (Codon)'
-#     }
-#     ax.set_xlabel(xlabel_dict[x_label_type], fontsize=14, fontweight='bold')
-#     ax.set_ylabel('Frequency', fontsize=14, fontweight='bold')
-#     #ax.set_title('Codon Usage Comparison', fontsize=20, fontweight='bold', loc='left')
-#     ax.set_xticks(x)
-    
-#     # Adjust font size based on label type
-#     label_fontsize = 14
-#     ax.set_xticklabels(x_labels, rotation=45, fontsize=label_fontsize, ha='right')
-#     ax.legend(fontsize=10, frameon=False)
-#     ax.grid(axis='y', alpha=0.3, linestyle='--')
-#     ax.set_ylim(0, 1.1)
-#     ax.set_xlim(-1, len(all_codons) +2)
-#     plt.tight_layout()
-    
-#     if save_path is not None:
-#         plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    
-#     plt.show()
-    
-#     return fig, ax
-
-
-
-
 def find_TAG_location(protein, TAG, max_mismatches=1):
     """
     Finds all occurrences of a specified TAG within a protein sequence allowing for a given number of mismatches.
@@ -910,12 +767,11 @@ def create_probe_vector(tag_positions, gene_length, efficiency=1):
 
 
 def read_gene_sequence_return_probes(gene_sequence, min_protein_length=50, list_tag_sequences=[HA_TAG]):
-    protein, rna, _, indexes_tags, _, _  = read_sequence(seq=gene_sequence, min_protein_length=min_protein_length,TAG=list_tag_sequences)
+    protein, rna, _, indexes_tags, *_ = read_sequence(seq=gene_sequence, min_protein_length=min_protein_length, TAG=list_tag_sequences)
     gene_length = len(protein)+1
     tag_positions_first_probe_vector = indexes_tags[0]
     first_probe_position_vector = create_probe_vector(tag_positions_first_probe_vector, gene_length)
     tag_positions_second_probe_vector = indexes_tags[1] if len(indexes_tags) > 1 else None
-    first_probe_position_vector = create_probe_vector(tag_positions_first_probe_vector, gene_length)
     second_probe_position_vector = create_probe_vector(tag_positions_second_probe_vector, gene_length) if tag_positions_second_probe_vector is not None else None
     return protein, rna, gene_length, first_probe_position_vector, second_probe_position_vector
 
@@ -1634,16 +1490,6 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
     matrix_intensity_second_signal_RT = (np.array(list_second_signal)
                                           if all(x is not None for x in list_second_signal)
                                           else None)
-
-    # if folding_delay > 0 and matrix_intensity_second_signal_RT is not None:
-    #     matrix_intensity_second_signal_RT_delayed = np.zeros_like(matrix_intensity_second_signal_RT)
-    #     delay_frames = int(folding_delay / time_interval_in_seconds)
-    #     for i_rep in range(number_repetitions):
-    #         matrix_intensity_second_signal_RT_delayed[i_rep, :] = delay_signal(
-    #             matrix_intensity_second_signal_RT[i_rep, :], delay_frames
-    #         )
-    # else:
-    #     matrix_intensity_second_signal_RT_delayed = matrix_intensity_second_signal_RT
 
     if folding_delay > 0 and matrix_intensity_second_signal_RT is not None:
         if (not fast_output) and gate_by_first_signal_per_event:

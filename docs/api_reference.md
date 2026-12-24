@@ -422,6 +422,21 @@ __init__(path, show_metadata=True, format='TZYXC')
 
 ---
 
+### `ReadTif`
+
+Read TIFF and OME-TIFF image stacks and normalize physical metadata.
+
+```python
+__init__(path, show_metadata=True, save_tif=False, save_png=False,
+         format='TZYXC', lazy=False, axes=None)
+```
+
+**Methods:** `read()`, `read_scene(image_index)`, `read_tiff()`,
+`get_scene_pixel_sizes_um(image_index)`, `get_laser_info(image_index)`,
+`physical_size_to_nm(value, unit='µm')`, `time_to_seconds(value, unit='s')`
+
+---
+
 ### `ConvertFormat`
 
 Transpose image arrays between axis orderings.
@@ -431,18 +446,6 @@ __init__(image, original_order, desired_order)
 ```
 
 **Methods:** `convert()`
-
----
-
-### `GaussianFilter`
-
-Apply Gaussian smoothing to a time-lapse video.
-
-```python
-__init__(video, sigma=1)
-```
-
-**Methods:** `apply_filter()`
 
 ---
 
@@ -519,19 +522,6 @@ __init__(image, footprint_size=3, expected_radius=200, threshold_method='li',
 
 ---
 
-### `CellSegmentationWatershed_standard`
-
-Standard watershed segmentation variant.
-
-```python
-__init__(image, footprint_size=5, threshold_method='li',
-         markers_method='distance', separation_size=5, threshold_factor=1.0)
-```
-
-**Methods:** `apply_watershed()`
-
----
-
 ### `CellSegmentation`
 
 Dual-compartment (cytosol + nucleus) segmentation using Cellpose.
@@ -563,30 +553,6 @@ __init__(image, cmap='Spectral', polygon_color=(255, 0, 0))
 
 **Methods:** `polygon(new_image, points_in_polygon)`, `switch_to_inline()`,
 `onclick(event)`, `close_and_save(filename, save_mask)`
-
----
-
-### `MultiManualSegmentation`
-
-Multi-class interactive segmentation.
-
-```python
-__init__(image, cmap='Greys_r')
-```
-
-**Methods:** `get_mask()`, `get_class_map()`, `get_mask_for_class(class_name)`
-
----
-
-### `LineProfile`
-
-Interactive two-point line-profile tool.
-
-```python
-__init__(image, ax=None, cmap='gray', max_pixels=None)
-```
-
-**Methods:** `get_profile()`
 
 ---
 
@@ -700,6 +666,23 @@ __init__(clusters_and_spots, image, masks_complete_cells, masks_nuclei,
 
 ---
 
+### `MSDFitResult`
+
+Dataclass container for normal and anomalous MSD fit results.
+
+```python
+MSDFitResult(model, success, dimensions, dimension_factor, n_fit_points,
+             fit_lag_start_s=nan, fit_lag_end_s=nan, parameter_values={},
+             parameter_standard_errors={}, parameter_ci95={}, offset_um2=nan,
+             r_squared=nan, aicc=nan, at_parameter_bound=False,
+             weakly_identified=False, classification='Indeterminate',
+             status_message='', warnings=[])
+```
+
+**Properties:** `fit_reliable`
+
+---
+
 ### `ParticleMotion`
 
 Compute MSD and diffusion coefficients from trajectories.
@@ -755,21 +738,6 @@ __init__(df, list_spot_type_to_compare=[0, 1], time_point=0,
 
 ---
 
-### `PointSpreadFunction`
-
-Build a mean PSF crop and fit 3-D Gaussian.
-
-```python
-__init__(image, df_crops, crop_size_xy=5, crop_size_z=3,
-         remove_outliers=True, selected_color_channel=None,
-         min_percentile=0.5, max_percentile=99, show_plot=False,
-         plot_name='temp.png', save_plots=False)
-```
-
-**Methods:** `calculate()`, `fit_3D_gaussian(data)`, `gaussian_3d(coords, ...)`
-
----
-
 ### `Correlation`
 
 Auto- and cross-correlation with baseline correction and multi-tau support.
@@ -801,7 +769,7 @@ __init__(primary_data, secondary_data=None, max_lag=None,
 
 ### `Utilities`
 
-Static utility methods for image processing and data manipulation.
+Utility methods for image processing, mask operations, and trajectory data manipulation.
 
 ```python
 __init__()
@@ -811,103 +779,50 @@ __init__()
 
 | Method | Description |
 | --- | --- |
-| `forward_fill_nan(data)` | Forward-fill NaN in 1-D array |
-| `forward_fill_nan_2d(data)` | Forward-fill NaN in 2-D array |
 | `detrend_trajectories(intensity_array)` | Remove linear trend from trajectories |
-| `downsample_array(arr, factor, method)` | Downsample array by integer factor |
 | `simulate_missing_data(matrix1, matrix2, ...)` | Randomly blank data entries |
 | `shift_initial_nans(data)` | Move leading NaNs to end |
 | `find_last_valid_column(data)` | Find last non-NaN column index |
-| `remove_nan_rows(array, nan_percentage)` | Drop rows exceeding NaN fraction |
 | `shift_trajectories(array_ch0, array_ch1, ...)` | Align trajectory arrays |
 | `df_fields_to_arrays_aligned(dataframe, ...)` | Extract two DataFrame fields as aligned arrays |
 | `df_trajectories_to_array(dataframe, ...)` | Convert trajectory DataFrame to array |
-| `df_extract_data(dataframe, spot_type, ...)` | Extract spot-type subset from DataFrame |
-| `summary_df_by_spot_type(df)` | Summarize DataFrame by spot type |
 | `remove_outliers(array, min_percentile, max_percentile)` | Percentile clip 1-D array |
 | `parse_bool_or_int(value)` | Parse string to bool or int |
 
-#### Image Processing
+#### Image & Spot Processing
 
 | Method | Description |
 | --- | --- |
 | `log_filter(image_TZYXC, spot_radius_px)` | Laplacian-of-Gaussian filter |
 | `gaussian_laplace_filter_image(image_TZYXC, ...)` | Apply LoG across channels |
-| `pad_image(image, pixels_to_pad)` | Zero-pad image |
 | `erode_mask(img, px_to_remove)` | Binary erosion of mask |
 | `convert_to_int8(image, rescale, ...)` | Convert array to uint8 |
-| `calculate_projection(image, axis, projection_method)` | Mean/max projection |
-| `calculate_sharpness(list_images, ...)` | Local-variance sharpness metric |
-| `remove_images_not_processed(images_metadata, list_images)` | Filter unprocessed images |
-
-#### Spot & Gaussian Tools
-
-| Method | Description |
-| --- | --- |
-| `two_dimensional_gaussian(x_y, ...)` | Evaluate 2-D Gaussian model |
-| `generate_gaussian_data(amplitude, ...)` | Synthesize 2-D Gaussian array |
-| `fit_2D_gaussian(data)` | Fit 2-D Gaussian to crop |
-| `optimize_spot_size(frame_data, x_pos, y_pos, ...)` | Find best-fit spot radius |
-| `calculate_SNR(mean_array, spot_size)` | Compute signal-to-noise ratio |
 | `calculate_threshold_for_spot_detection(image_TZYXC, ...)` | Compute detection threshold |
-| `calculate_threshold_from_percentage(tested_image, ...)` | Threshold from target spot % |
 | `is_spot_in_crop(selected_crop_id, ...)` | Check if crop contains a spot |
 | `normalize_crop_return_list(array_crops_YXC, ...)` | Normalize crops to [0, 1] |
-| `test_particle_presence_all_frames_with_ML(...)` | ML-based spot presence test |
 
 #### Mask Operations
 
 | Method | Description |
 | --- | --- |
 | `masks_to_contours(masks, downsample_factor)` | Convert label masks to contour lists |
-| `contours_to_maks(contours, image_shape)` | Reconstruct mask from contours |
-| `merge_masks(list_masks)` | Combine multiple mask arrays |
 | `separate_masks(masks)` | Split merged mask into components |
 | `spots_in_mask(df, mask, edge_exclusion_px)` | Filter spots inside mask |
 | `reorder_mask_image(mask_image_tested)` | Sort mask labels by area |
-| `return_n_masks(mask_image_tested, number_of_selected_masks)` | Keep N largest masks |
 | `remove_artifacts_from_mask_image(mask_image_tested, minimal_mask_area_size)` | Remove small mask artifacts |
 | `metric_max_cells_and_area(masks, mode)` | Score mask quality |
 
-#### DataFrame & Pipeline Helpers
+#### File, Folder & Metadata Utilities
 
 | Method | Description |
 | --- | --- |
-| `spots_in_mask(df, mask, edge_exclusion_px)` | Filter spots by mask |
-| `remove_cells_below_spots_threshold(df, ...)` | Filter cells with too few spots |
-| `image_cell_selection(cell_id, list_images, ...)` | Crop image around a cell |
-| `extract_spot_location_from_cell(df, ...)` | Get spot coordinates for one cell |
-| `spot_crops(image, df, number_crops_to_show, spot_size)` | Extract spot crop array |
-| `generate_random_colocalized_trajectories(...)` | Simulate paired trajectories |
-| `merge_trajectories(df_trajectories_0, df_trajectories_1, ...)` | Link trajectories across channels |
-| `extracting_data_for_each_df_in_directory(...)` | Batch-load per-folder DataFrames |
-| `extract_data_interpretation(...)` | Aggregate multi-condition results |
-| `function_get_df_columns_as_array(df, ...)` | Extract DataFrame column as array |
-| `convert_list_to_df(list_number_cells, ...)` | Convert result lists to DataFrame |
-| `export_data_to_CSV(...)` | Write spot counts to CSV |
-
-#### File & Folder Utilities
-
-| Method | Description |
-| --- | --- |
-| `find_folders_by_keywords(base_path, keywords)` | Glob folders by keyword list |
 | `clear_folder_except_substring(directory, substring)` | Delete files not matching substring |
 | `convert_str_to_path(file_path)` | Coerce string to `Path` |
-| `unzip_local_folders(list_local_files, local_folder_path)` | Extract ZIP archives |
 | `combine_images_vertically(image_paths, save_path, ...)` | Stack images into single PNG |
-| `show_metadta_and_plot_imeges(data_folder_path, ...)` | Print metadata and preview images |
 | `get_one_drive_dir()` | Return OneDrive root path |
 | `convert_to_standard_format(data_folder_path, ...)` | Standardize raw folder layout |
-| `create_output_folders(data_folder_path, ...)` | Create pipeline output directories |
-
-#### Decorators & Miscellaneous
-
-| Method | Description |
-| --- | --- |
 | `metadata_decorator(...)` | Decorator to auto-save metadata |
 | `get_metadata_folder(*args, **kwargs)` | Resolve metadata output folder |
-| `is_None(variable_to_test)` | Check if value is None-like |
-| `make_it_a_list(variable_to_test)` | Wrap scalar in list if needed |
 
 ---
 
@@ -919,42 +834,24 @@ Visualization utilities for microscopy data. No constructor arguments required.
 __init__()
 ```
 
-#### Image & Cell Views
+#### Image, Cell & Mask Views
 
 | Method | Description |
 | --- | --- |
 | `plot_images(image, df, masks, ...)` | Multi-channel image overview |
-| `plot_cell_zoom_selected_crop(image_TZYXC, df, ...)` | Zoomed cell + spots |
 | `plot_cell_zoom_with_timecourse(image_TZYXC, df, ...)` | Zoomed cell + intensity time course |
-| `plot_cell_zoom_with_timecourse_horizontal(...)` | Horizontal layout variant |
-| `plot_single_cell(image, df, selected_channel, ...)` | Single cell render |
-| `plot_single_cell_all_channels(image, df, ...)` | Single cell across all channels |
-| `plot_selected_cell_colors(image, df, ...)` | Overlay spots on false-color cell |
-| `plot_cell_all_z_planes(image, ...)` | All z-planes montage |
-| `plot_complete_fov(list_images, df, ...)` | Full field-of-view overview |
-| `plot_all_cells(list_images, complete_dataframe, ...)` | All cells tiled view |
-| `plot_all_cells_and_spots(list_images, ...)` | All cells with spot overlay |
 | `plotting_masks_and_original_image(image, ...)` | Mask + raw image overlay |
-| `plotting_all_original_images(list_images, ...)` | Raw image montage |
-| `plotting_segmentation_images(directory, ...)` | Segmentation results montage |
 
 #### Spot & Trajectory Views
 
 | Method | Description |
 | --- | --- |
 | `plot_trajectories_and_mask(df, masks, ...)` | 2-D/3-D trajectory map |
-| `plot_3d_video_detected_spots(original_image, ...)` | 3-D spot detection summary |
-| `plot_colocalized_spots(filtered_images, ...)` | Colocalized vs. exclusive spots |
 | `plot_croparray(croparray, crop_size, ...)` | Grid of spot crops |
-| `plot_average_crops(mean_crop, crop_size, ...)` | Mean spot crop panel |
-| `plot_matrix_crops(mean_crop, crop_size, ...)` | Matrix layout of crops |
 | `plot_matrix_pair_crops(mean_crop, crop_size, ...)` | Paired-channel crop matrix |
-| `plot_single_particle(croparray, crop_size, ...)` | Single spot crop detail |
 | `plot_crops_properties(list_particles_arrays, ...)` | Amplitude/sigma distributions |
-| `plot_pixel_properties(list_amplitude, ...)` | Per-pixel Gaussian fit properties |
-| `plot_merged_trajectories(df_trajectories_0, ...)` | Merged trajectory overview |
 
-#### Correlation & Distribution Views
+#### Correlation, Distribution & Animation Views
 
 | Method | Description |
 | --- | --- |
@@ -962,90 +859,8 @@ __init__()
 | `plot_crosscorrelation(intensity_array_ch0, ...)` | CCF plot |
 | `plot_histograms_from_df(df_tracking, ...)` | Per-field histogram |
 | `plot_image_pixel_intensity_distribution(image, ...)` | Pixel intensity histogram |
-| `dist_plots(df, plot_title, ...)` | Distribution panel |
-| `plot_comparing_df(df_all, df_cyto, df_nuc, ...)` | Cytosol vs. nucleus comparison |
-| `plot_TS(df_original, plot_title, ...)` | Transcription-site spot plot |
-| `plot_TS_bar_stacked(df_original, ...)` | Stacked-bar TS variant |
-| `plotting_results_as_distributions(...)` | Full distribution panel |
-| `plot_scatter_and_distributions(x, y, ...)` | Scatter + marginal histograms |
-| `plot_scatter_bleed_thru(dataframe, ...)` | Bleed-through scatter |
-| `plot_all_distributions(dataframe, ...)` | Complete distribution summary |
-| `plot_spot_intensity_distributions(dataframe, ...)` | Per-spot intensity distributions |
-| `plot_nuc_cyto_int_ratio_distributions(dataframe, ...)` | Nuc/cyto intensity ratio |
-| `plot_cell_size_spots(...)` | Cell-size vs. spot-count scatter |
-| `plot_cell_intensity_spots(dataframe, ...)` | Cell intensity vs. spot count |
-| `plot_interpretation_distributions(...)` | Multi-condition interpretation |
-| `compare_intensities_spots_interpretation(...)` | Cross-condition intensity comparison |
 | `plot_matrix_sample_time(array1, array2, ...)` | Raster sample-time matrix |
-
-#### Interactive Widgets
-
-| Method | Description |
-| --- | --- |
-| `visualize_image_widget(image_TZYXC)` | Jupyter slider viewer |
-| `display_visualization_plot(ax, frame_idx, ...)` | Render one frame into axes |
 | `Napari_Visualizer(tested_image_TZYXC, ...)` | Export Napari-compatible GIF |
-
----
-
-### `SliderWidgetTracking`
-
-Interactive Jupyter widget for threshold-tuning with spot overlay.
-
-```python
-__init__(image_TZYXC, masks=None, list_voxels=None, time_point=None,
-         list_spot_size_px=None, channels_spots=None, channels_cytosol=None,
-         channels_nucleus=None, min_length_trajectory=3,
-         yx_spot_size_in_px=2, starting_threshold=500,
-         channel_for_tracking=0)
-```
-
-**Methods:** `display()`, `get_threshold()`, `get_cached_dataframes()`,
-`get_cached_images()`, `plot_filtered_image(selected_time, max_percentile, threshold)`
-
----
-
-### `SingleTimePointSpotDetection`
-
-Single time-point spot detection widget.
-
-```python
-__init__(image_TZYXC, masks=None, list_voxels=None, list_spot_size_px=None,
-         channels_spots=None, channels_cytosol=None, channels_nucleus=None,
-         yx_spot_size_in_px=2, starting_threshold=500, channel_for_tracking=0)
-```
-
-**Methods:** `display()`, `detect_spots(time_point, threshold)`,
-`plot_spots(df, list_filtered_images, max_percentile)`,
-`get_threshold_and_time()`, `get_cached_dataframes()`, `get_cached_images()`
-
----
-
-### `SliderPlotting`
-
-Simple Jupyter slider for browsing image stacks.
-
-```python
-__init__(image_TZYXC, masks=None, cmap='custom', df_tracking=None,
-         use_gaussian_filter=False, sigma=1.5)
-```
-
-**Methods:** `display()`, `plot_filtered_image(selected_time, max_percentiles, sigma)`,
-`convert_to_uint8(image, rescale, min_percentile, max_percentile)`
-
----
-
-### `VideoTracking`
-
-Generate MP4-ready frames for a tracked particle video.
-
-```python
-__init__(image_TZYXC, df_tracking, voxel_xy_um, list_channel_order_to_plot,
-         list_max_percentile, min_percentile, zoom_size, selected_spot,
-         figsize=(10, 10), dpi=150)
-```
-
-**Methods:** `generate_video_frames(max_percentile)`, `display_video(video_frames)`
 
 ---
 
@@ -1145,6 +960,16 @@ FRAP analysis pipeline. See source for full function list.
 
 ---
 
+## `microlive.pipelines.pipeline_FISH`
+
+Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
+
+| Function | Description |
+| --- | --- |
+| `pipeline_multicell_spot_detection(...)` | Segment cells (Cellpose), detect 3-D spots/clusters (BigFISH), and export CSVs, plots, masks, and PDF reports |
+
+---
+
 ## `microlive.utils`
 
 ### `microlive.utils.resources`
@@ -1176,3 +1001,10 @@ FRAP analysis pipeline. See source for full function list.
 | `is_gpu_available()` | Return True if GPU is detected |
 | `get_device_info()` | Dict of device properties |
 | `check_gpu_status()` | Print GPU status summary |
+
+### `microlive.utils.frame_range`
+
+| Symbol | Description |
+| --- | --- |
+| `FrameRange` | Immutable active frame-range selection (`start_frame`, `end_frame`, `total_frames`, `full()`, `from_bounds()`, `apply()`) |
+| `is_full_selection(frame_range)` | Return True if `frame_range` is `None` or spans the entire movie |

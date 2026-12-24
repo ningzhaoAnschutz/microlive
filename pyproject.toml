@@ -175,12 +175,15 @@ exclude = [
     # Exclude development/research files from source distribution
     "/modeling",
     "/notebooks",
+    "/simulations",
     "/installation",
     "/scripts",
     "/tests",
     "/temp",
     "/test_gui",
     "/writing",
+    "/__trash",
+    "/.agent",
     "/.gemini",
     "/.git",
     "/.github",
@@ -211,6 +214,7 @@ exclude = '''
     | buck-out
     | build
     | dist
+    | __trash
 )/
 '''
 
@@ -229,6 +233,7 @@ exclude = [
     ".venv",
     "build",
     "dist",
+    "__trash",
 ]
 
 [tool.ruff.lint]
