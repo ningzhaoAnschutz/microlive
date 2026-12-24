@@ -241,18 +241,25 @@ def configure_logging_and_styles():
     Set up warnings filters, VisPy logging level, Qt message handler,
     and a logging filter to suppress specific stylesheet parse warnings.
     """
-    # Setup standard logging
-    log_dir = Path.home() / '.microlive'
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / 'micro_gui.log'
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(log_file, encoding='utf-8'),
-            logging.StreamHandler()
-        ]
-    )
+    # Setup standard logging (configure once to avoid leaking file handles on repeated GUI init)
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        log_dir = Path.home() / '.microlive'
+        log_file = log_dir / 'micro_gui.log'
+        handlers = [logging.StreamHandler()]
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            handlers.insert(0, logging.FileHandler(log_file, encoding='utf-8'))
+        except OSError as exc:
+            print(
+                f"Warning: Could not open log file '{log_file}': {exc}. Continuing with console logging only.",
+                file=sys.stderr,
+            )
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            handlers=handlers,
+        )
 
     warnings.filterwarnings("ignore", category=UserWarning, module="joblib")
     if vispy_logging is not None:
@@ -438,20 +445,24 @@ class Plots:
         else:
             ax = axes
         start_lag = int(start_lag)
-        if normalize_plot_with_g0:
-            normalized_correlation = mean_correlation / mean_correlation[start_lag]
+        norm_val = mean_correlation[start_lag] if len(mean_correlation) > start_lag else np.nan
+        if normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0:
+            normalized_correlation = mean_correlation / norm_val
+            err_to_plot = error_correlation / abs(norm_val)
         else:
             normalized_correlation = mean_correlation
+            err_to_plot = error_correlation
         mean_label = f"{label_prefix} Mean" if label_prefix else "Mean"
         ax.plot(lags[start_lag:], normalized_correlation[start_lag:], 'o-', color=line_color, linewidth=2, label=mean_label, alpha=0.5)
         ax.fill_between(lags[start_lag:],
-                        normalized_correlation[start_lag:] - error_correlation[start_lag:],
-                        normalized_correlation[start_lag:] + error_correlation[start_lag:],
+                        normalized_correlation[start_lag:] - err_to_plot[start_lag:],
+                        normalized_correlation[start_lag:] + err_to_plot[start_lag:],
                         color=line_color, alpha=0.1)
         # plotting individual trajectories.
-        if plot_individual_trajectories and correlations_array is not None:    
+        if plot_individual_trajectories and correlations_array is not None:
+            ind_scale = norm_val if (normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0) else 1.0
             for i in range(correlations_array.shape[0]):
-                ax.plot(lags[start_lag:], correlations_array[i][start_lag:], '-', color='cyan', linewidth=1, alpha=0.5)
+                ax.plot(lags[start_lag:], correlations_array[i][start_lag:] / ind_scale, '-', color='cyan', linewidth=1, alpha=0.5)
         if fit_type == 'linear':
             decorrelation_successful = False
             if index_max_lag_for_fit is None:
@@ -646,12 +657,12 @@ class Plots:
         lags_slice = lags[left_idx:right_idx + 1]
         mean_corr_slice = mean_correlation[left_idx:right_idx + 1]
         error_corr_slice = error_correlation[left_idx:right_idx + 1]
-        if normalize_plot_with_g0:
+        if normalize_plot_with_g0 and len(mean_corr_slice) > 0:
             new_zero_index = start_lag - left_idx
             zero_val = mean_corr_slice[new_zero_index]
-            if zero_val != 0:
+            if np.isfinite(zero_val) and zero_val != 0:
                 mean_corr_slice = mean_corr_slice / zero_val
-                error_corr_slice = error_corr_slice / zero_val
+                error_corr_slice = error_corr_slice / abs(zero_val)
         ax.axvline(x=0, color='k', linestyle='-', linewidth=1)
         ax.axhline(y=0, color='k', linestyle='-', linewidth=1)
         ax.plot(lags_slice, mean_corr_slice, 'o-', color=line_color, linewidth=2, alpha=0.5, label='Mean')
@@ -660,10 +671,16 @@ class Plots:
                         mean_corr_slice + error_corr_slice,
                         color=line_color, alpha=0.1)
         number_points_to_smooth = 5
-        mean_corr_smoothed = np.convolve(mean_corr_slice,
-                                        np.ones(min(number_points_to_smooth, len(mean_corr_slice))) / min(number_points_to_smooth, len(mean_corr_slice)),
-                                        mode='same')
-        ax.plot(lags_slice, mean_corr_smoothed, color=line_color, label='Smoothed', alpha=0.5)
+        k_smooth = min(number_points_to_smooth, len(mean_corr_slice))
+        if k_smooth > 0:
+            mean_corr_smoothed = np.convolve(
+                mean_corr_slice,
+                np.ones(k_smooth) / k_smooth,
+                mode='same',
+            )
+            ax.plot(lags_slice, mean_corr_smoothed, color=line_color, label='Smoothed', alpha=0.5)
+        else:
+            mean_corr_smoothed = np.array([])
         if plot_title is None:
             plot_title = 'Cross-correlation'
         ax.set_title(plot_title, fontsize=10)
@@ -673,19 +690,15 @@ class Plots:
             y_max_percentile = 99.9
 
         max_idx_local = 0
-        max_lag = 0
-        max_value = 0
-        
-        if mean_corr_smoothed.size > 0:
-            try:
-                max_idx_local = np.nanargmax(mean_corr_smoothed)
-                max_lag = lags_slice[max_idx_local]
-                max_value = mean_corr_smoothed[max_idx_local]
-            except ValueError:
-                pass # Handle empty or all-NaN slice
+        max_lag = np.nan
+        max_value = np.nan
 
-        ax.axvline(x=max_lag, color='r', linestyle='--', linewidth=2)
-        text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} s'
+        if mean_corr_smoothed.size > 0 and np.any(np.isfinite(mean_corr_smoothed)):
+            max_idx_local = int(np.nanargmax(mean_corr_smoothed))
+            max_lag = lags_slice[max_idx_local]
+            max_value = mean_corr_smoothed[max_idx_local]
+            ax.axvline(x=max_lag, color='r', linestyle='--', linewidth=2)
+        text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} s' if np.isfinite(max_lag) else ''
         props = dict(boxstyle='round', facecolor='white', alpha=0.9)
         
         finite_cc = mean_corr_slice[np.isfinite(mean_corr_slice)]
@@ -1311,7 +1324,9 @@ class MicroLiveGUI(QMainWindow):
         self.max_spots_for_threshold = 3000
         self.index_max_lag_for_fit = None
         self.threshold_spot_detection = 0
-        self.user_selected_threshold = 0.0
+        self.user_selected_threshold = None
+        self._threshold_slider_scale = 1.0
+        self._threshold_slider_offset = 0.0
         self.auto_threshold_per_channel = {}  # {channel: threshold} - auto-detected thresholds
         self.image_source_combo_value = "Original Image"
         self.segmentation_mode = "None"
@@ -1336,6 +1351,7 @@ class MicroLiveGUI(QMainWindow):
         self.registered_image = None  # [T,Z,Y,X,C] registered image
         self.registration_roi = None  # (y_min, y_max, x_min, x_max)
         self.registration_mode = 'RIGID_BODY'
+        self._registration_generation = 0
         self._is_exporting_video = False
         self._video_export_locked_contrast = None
         self._video_export_display_source = None
@@ -1698,20 +1714,37 @@ class MicroLiveGUI(QMainWindow):
         # No masks at all
         return None, None, None
 
-    def _get_validated_voxels(self):
+    def _get_validated_voxels(self, require_z=None):
+        """Return validated voxel sizes [voxel_z_nm, voxel_yx_nm] without silent fabrication.
+
+        Raises ValueError when XY pixel size is missing/invalid, or when Z voxel
+        size is missing/invalid for 3D analysis. In 2D mode (``require_z=False``)
+        returns ``[None, voxel_yx_nm]`` if Z calibration is absent.
         """
-        Returns validated voxel sizes [voxel_z_nm, voxel_yx_nm] with defaults for None/NaN.
-        
-        Returns
-        -------
-        list: [voxel_z, voxel_yx] with validated values (defaults: 500, 160)
-        """
-        voxel_z = self.voxel_z_nm if (self.voxel_z_nm is not None and 
-                                       not np.isnan(self.voxel_z_nm) and 
-                                       self.voxel_z_nm > 0) else 500
-        voxel_yx = self.voxel_yx_nm if (self.voxel_yx_nm is not None and 
-                                         not np.isnan(self.voxel_yx_nm) and 
-                                         self.voxel_yx_nm > 0) else 160
+        def _valid_pos(val):
+            try:
+                f = float(val)
+                return f if np.isfinite(f) and f > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        voxel_yx = _valid_pos(getattr(self, 'voxel_yx_nm', None))
+        if voxel_yx is None:
+            raise ValueError(
+                "A positive XY pixel size (nm) is required. Check the Import-tab voxel size metadata."
+            )
+        z_dim = (
+            int(self.image_stack.shape[1])
+            if (self.image_stack is not None and getattr(self.image_stack, 'ndim', 0) == 5)
+            else 1
+        )
+        if require_z is None:
+            require_z = (not getattr(self, 'use_maximum_projection', False)) and (z_dim > 1)
+        voxel_z = _valid_pos(getattr(self, 'voxel_z_nm', None))
+        if require_z and voxel_z is None:
+            raise ValueError(
+                "A positive Z voxel size (nm) is required for 3D analysis. Check the Import-tab Z voxel metadata."
+            )
         return [voxel_z, voxel_yx]
 
     def coerce_mask_for_active_movie(self, mask):
@@ -1883,6 +1916,12 @@ class MicroLiveGUI(QMainWindow):
             return True
         if getattr(self, 'distance_coloc_results', None) is not None:
             return True
+        if getattr(self, 'colocalization_results', None) is not None:
+            return True
+        if bool(getattr(self, 'verify_visual_checkboxes', None)):
+            return True
+        if bool(getattr(self, 'verify_distance_checkboxes', None)):
+            return True
         return False
 
     def clear_frame_range_results_without_reset(self):
@@ -1974,9 +2013,13 @@ class MicroLiveGUI(QMainWindow):
         # Keep the user's fit-point selection; _sync_active_frame_dimensions
         # will clamp it to the new active frame count.
         self.reset_msd_tab(reset_fit_control=False)
-        # Colocalization result dataframes
+        # Colocalization result dataframes & manual verification state
         self.df_colocalization = None
         self.df_manual_colocalization = None
+        self.tracking_channel = None
+        self._last_tracking_run_source_info = None
+        self._last_tracking_run_channel = None
+        self.reset_manual_colocalization()
         # Mask edit-session state + 2D original Cellpose masks (would otherwise let
         # "Apply Edits" restore a pre-crop mask into the cropped movie)
         self._original_cellpose_masks_cyto = None
@@ -2861,70 +2904,47 @@ class MicroLiveGUI(QMainWindow):
         return controls_widget
 
     def ask_for_metadata_from_user(self, missing_fields):
+        """Prompt the user to enter missing metadata fields without mutating self.
+
+        Returns:
+            tuple[bool, dict]: ``(ok, values)`` where ``ok`` is False if the user
+            cancelled any required dialog.
         """
-        Prompt the user to enter missing metadata fields for TIFF images.
-        missing_fields: list of strings naming each missing field.
-        """
+        values = {}
         for field in missing_fields:
             if "voxel size X" in field:
-                # Ensure default is a float
-                default_x = float(self.voxel_yx_nm) if isinstance(self.voxel_yx_nm, (int, float)) and self.voxel_yx_nm is not None else 100.0
                 val, ok = QInputDialog.getDouble(
-                    self,
-                    "Missing Metadata",
-                    "Enter voxel size X (nm):",
-                    default_x,
-                    0.1,
-                    1e6,
-                    3
+                    self, "Missing Metadata", "Enter voxel size X (nm):", 100.0, 0.1, 1e6, 3
                 )
-                # Set value even if cancelled - use default
-                self.voxel_yx_nm = val if ok else default_x
-                self.voxel_size_x_nm = self.voxel_yx_nm
-                self.voxel_size_y_nm = self.voxel_yx_nm
+                if not ok:
+                    return False, {}
+                values["voxel_yx_nm"] = float(val)
+                values["voxel_size_x_nm"] = float(val)
+                values["voxel_size_y_nm"] = float(val)
             elif "voxel size Y" in field:
-                default_y = float(self.voxel_size_y_nm) if isinstance(self.voxel_size_y_nm, (int, float)) and self.voxel_size_y_nm is not None else (float(self.voxel_yx_nm) if isinstance(self.voxel_yx_nm, (int, float)) and self.voxel_yx_nm is not None else 100.0)
+                default_y = values.get("voxel_yx_nm", 100.0)
                 val, ok = QInputDialog.getDouble(
-                    self,
-                    "Missing Metadata",
-                    "Enter voxel size Y (nm):",
-                    default_y,
-                    0.1,
-                    1e6,
-                    3
+                    self, "Missing Metadata", "Enter voxel size Y (nm):", default_y, 0.1, 1e6, 3
                 )
-                self.voxel_size_y_nm = val if ok else default_y
+                if not ok:
+                    return False, {}
+                values["voxel_size_y_nm"] = float(val)
             elif "voxel size Z" in field:
-                default_z = float(self.voxel_z_nm) if isinstance(self.voxel_z_nm, (int, float)) and self.voxel_z_nm is not None else 500.0
                 val, ok = QInputDialog.getDouble(
-                    self,
-                    "Missing Metadata",
-                    "Enter voxel size Z (nm):",
-                    default_z,
-                    0.1,
-                    1e6,
-                    3
+                    self, "Missing Metadata", "Enter voxel size Z (nm):", 500.0, 0.1, 1e6, 3
                 )
-                # Set value even if cancelled - use default
-                self.voxel_z_nm = val if ok else default_z
-                self.voxel_size_z_nm = self.voxel_z_nm
+                if not ok:
+                    return False, {}
+                values["voxel_z_nm"] = float(val)
+                values["voxel_size_z_nm"] = float(val)
             elif "time increment" in field or "TimeIncrement" in field:
-                raw_dt = self.time_interval_value
-                try:
-                    parsed_dt = float(raw_dt) if raw_dt is not None else np.nan
-                except (TypeError, ValueError):
-                    parsed_dt = np.nan
-                default_t = parsed_dt if (np.isfinite(parsed_dt) and parsed_dt > 0) else 1.0
                 val, ok = QInputDialog.getDouble(
-                    self,
-                    "Missing Metadata",
-                    "Enter time increment (s):",
-                    default_t,
-                    1e-6,
-                    1e6,
-                    6
+                    self, "Missing Metadata", "Enter time increment (s):", 1.0, 1e-6, 1e6, 6
                 )
-                self.time_interval_value = val if ok else default_t
+                if not ok:
+                    return False, {}
+                values["time_interval_value"] = float(val)
+        return True, values
 
     def onChannelParamsChanged(self, channel, params):
         """Handle display parameter changes for a channel and refresh all views."""
@@ -3109,33 +3129,38 @@ class MicroLiveGUI(QMainWindow):
         if info.get('tif'):
             # Load as single-scene TIFF
             if self.image_stack is not None and _same_local_path(getattr(self, 'data_folder_path', None), info.get('file')):
-                return
+                return None
             ok = self.load_tif_image(info['file'])
             if ok is False:
                 idx = self.image_tree.indexOfTopLevelItem(item)
                 if idx >= 0:
                     self.image_tree.takeTopLevelItem(idx)
-                return
+                return False
+            if ok is not True:
+                return ok
         elif info.get('index') is not None:
-            # Load .lif scene by index
-            self.load_lif_image(info['file'], info['index'])
+            # Load .lif/.czi scene by index
+            ok = self.load_lif_image(info['file'], info['index'])
+            if ok is not True:
+                return ok
         else:
             # Toggle folder expansion
             item.setExpanded(not item.isExpanded())
-        
+            return None
+
         # Reset segmentation masks when loading a new image
-        if info.get('tif') or info.get('index') is not None:
-             self.cellpose_masks_cyto = None
-             self.cellpose_masks_nuc = None
-             if hasattr(self, 'manual_segmentation_mask'):
-                 del self.manual_segmentation_mask
-             # Reset segmentation tab to Watershed (index 0) since Edit tab is only relevant after segmentation
-             if hasattr(self, 'segmentation_method_tabs'):
-                 self.segmentation_method_tabs.setCurrentIndex(0)
-        
+        self.cellpose_masks_cyto = None
+        self.cellpose_masks_nuc = None
+        if hasattr(self, 'manual_segmentation_mask'):
+            del self.manual_segmentation_mask
+        # Reset segmentation tab to Watershed (index 0) since Edit tab is only relevant after segmentation
+        if hasattr(self, 'segmentation_method_tabs'):
+            self.segmentation_method_tabs.setCurrentIndex(0)
+
         self.plot_image()
         self.plot_tracking()
         self.reset_tracking_visualization_tab()
+        return True
 
     def _setup_image_ui(self, T, C):
         """
@@ -3275,7 +3300,7 @@ class MicroLiveGUI(QMainWindow):
             raw, axes_mapped=meta.get("axes_mapped", True)
         )
         if converted is None:
-            return None
+            return 'cancelled'
 
         def _is_valid_pos(val):
             try:
@@ -3284,9 +3309,9 @@ class MicroLiveGUI(QMainWindow):
                 return False
 
         T_new, Z_new = int(converted.shape[0]), int(converted.shape[1])
-        voxel_x_nm = meta["voxel_x_nm"] if _is_valid_pos(meta.get("voxel_x_nm")) else None
-        voxel_z_nm = meta["voxel_z_nm"] if _is_valid_pos(meta.get("voxel_z_nm")) else None
-        dt_seconds = meta["time_interval_s"] if _is_valid_pos(meta.get("time_interval_s")) else None
+        voxel_x_nm = float(meta["voxel_x_nm"]) if _is_valid_pos(meta.get("voxel_x_nm")) else None
+        voxel_z_nm = float(meta["voxel_z_nm"]) if _is_valid_pos(meta.get("voxel_z_nm")) else None
+        dt_seconds = float(meta["time_interval_s"]) if _is_valid_pos(meta.get("time_interval_s")) else None
         detected_channel_names = meta["detected_channel_names"]
 
         # Prompt only for missing/invalid calibration needed for this dimensionality
@@ -3297,23 +3322,25 @@ class MicroLiveGUI(QMainWindow):
             missing.append("voxel size Z (nm)")
         if dt_seconds is None and T_new > 1:
             missing.append("time increment (s)")
+        user_meta = {}
         if missing:
-            self.ask_for_metadata_from_user(missing)
+            meta_ok, user_meta = self.ask_for_metadata_from_user(missing)
+            if not meta_ok:
+                return 'cancelled'
 
-        if voxel_x_nm is not None:
-            self.voxel_yx_nm = voxel_x_nm
-            self.voxel_size_x_nm = voxel_x_nm
-            self.voxel_size_y_nm = voxel_x_nm
-        if voxel_z_nm is not None:
-            self.voxel_z_nm = voxel_z_nm
-            self.voxel_size_z_nm = voxel_z_nm
-        elif Z_new == 1:
-            self.voxel_z_nm = None
-            self.voxel_size_z_nm = None
-        if dt_seconds is not None:
-            self.time_interval_value = dt_seconds
-        elif T_new == 1:
-            self.time_interval_value = None
+        if voxel_x_nm is None:
+            voxel_x_nm = user_meta.get("voxel_yx_nm")
+        if voxel_z_nm is None and Z_new > 1:
+            voxel_z_nm = user_meta.get("voxel_z_nm")
+        if dt_seconds is None and T_new > 1:
+            dt_seconds = user_meta.get("time_interval_value")
+
+        self.voxel_yx_nm = voxel_x_nm
+        self.voxel_size_x_nm = voxel_x_nm
+        self.voxel_size_y_nm = voxel_x_nm
+        self.voxel_z_nm = voxel_z_nm
+        self.voxel_size_z_nm = voxel_z_nm
+        self.time_interval_value = dt_seconds
 
         self.source_image_stack = None
         self.registered_image = None
@@ -3377,6 +3404,7 @@ class MicroLiveGUI(QMainWindow):
         self.time_interval_label.setText(self._format_time_interval(self.time_interval_value))
         # Setup UI for the new image
         self._setup_image_ui(T, C)
+        return True
 
     def load_lif_image(self, file_path, image_index):
         """Load a specific image from a LIF/CZI/TIFF file and initialize GUI state."""
@@ -3393,34 +3421,83 @@ class MicroLiveGUI(QMainWindow):
             list_intensities,
             list_wave_ranges,
         ) = self.loaded_lif_files[file_path]
-        self.lif_reader = reader
-        self.list_names = names
-        self.voxel_yx_nm = yx_um * 1000
-        self.voxel_z_nm  = z_um * 1000
-        self.list_time_intervals = intervals
-        self.time_interval_value = self.list_time_intervals[image_index]
-        self.bit_depth = bd
+
+        def _valid_pos(val):
+            try:
+                f = float(val)
+                return f if np.isfinite(f) and f > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        # Release previous 5D buffers before reading the next scene (keeps peak RAM ~1x for 15-20 GiB LIFs).
+        # Stage new metadata in locals until read_scene and conversion succeed so failures never leave mixed state.
         self.source_image_stack = None
         self.image_stack = None
         self.registered_image = None
         self.corrected_image = None
         self.segmentation_maxproj = None
         gc.collect()
-        raw5d = reader.read_scene(image_index)
-        # Multi-scene LIF/CZI files can mix objectives or Z sampling. Refresh
-        # physical calibration from the newly active scene instead of retaining
-        # the first scene's pixel size returned by reader.read().
-        if hasattr(reader, 'get_scene_pixel_sizes_um'):
-            scene_yx_um, scene_z_um = reader.get_scene_pixel_sizes_um()
-            if np.isfinite(scene_yx_um) and scene_yx_um > 0:
-                self.voxel_yx_nm = scene_yx_um * 1000.0
-            if np.isfinite(scene_z_um) and scene_z_um > 0:
-                self.voxel_z_nm = scene_z_um * 1000.0
-        # Validate the conversion before dereferencing (avoids a None .shape crash and a
-        # source_image_stack/image_stack desync on a failed scene load).
+        try:
+            raw5d = reader.read_scene(image_index)
+        except Exception as exc:
+            self._clear_loaded_image_ui_state()
+            QMessageBox.critical(
+                self, "Load Error", f"Failed to read scene {image_index} from:\n{file_path}\n\n{exc}"
+            )
+            return False
+
         converted = self.convert_to_standard_format(raw5d)
         if converted is None:
-            return
+            self._clear_loaded_image_ui_state()
+            return 'cancelled'
+
+        T_new, Z_new = int(converted.shape[0]), int(converted.shape[1])
+        # Refresh physical calibration strictly from the newly active scene (never inherit Scene 0's Z onto a 2D scene).
+        if hasattr(reader, 'get_scene_pixel_sizes_um'):
+            scene_yx_um, scene_z_um = reader.get_scene_pixel_sizes_um()
+            scene_yx_pos = _valid_pos(scene_yx_um)
+            scene_z_pos = _valid_pos(scene_z_um)
+            scene_yx_nm = scene_yx_pos * 1000.0 if scene_yx_pos is not None else None
+            scene_z_nm = scene_z_pos * 1000.0 if scene_z_pos is not None else None
+        else:
+            yx_pos = _valid_pos(yx_um)
+            z_pos = _valid_pos(z_um)
+            scene_yx_nm = yx_pos * 1000.0 if yx_pos is not None else None
+            scene_z_nm = (z_pos * 1000.0 if z_pos is not None else None) if Z_new > 1 else None
+        raw_ti = intervals[image_index] if (intervals is not None and image_index < len(intervals)) else None
+        scene_ti = _valid_pos(raw_ti)
+
+        missing = []
+        if scene_yx_nm is None:
+            missing.append("voxel size X (nm)")
+        if scene_z_nm is None and Z_new > 1:
+            missing.append("voxel size Z (nm)")
+        if scene_ti is None and T_new > 1:
+            missing.append("time increment (s)")
+        user_meta = {}
+        if missing:
+            meta_ok, user_meta = self.ask_for_metadata_from_user(missing)
+            if not meta_ok:
+                self._clear_loaded_image_ui_state()
+                return 'cancelled'
+
+        if scene_yx_nm is None:
+            scene_yx_nm = user_meta.get("voxel_yx_nm")
+        if scene_z_nm is None and Z_new > 1:
+            scene_z_nm = user_meta.get("voxel_z_nm")
+        if scene_ti is None and T_new > 1:
+            scene_ti = user_meta.get("time_interval_value")
+
+        self.lif_reader = reader
+        self.list_names = names
+        self.voxel_yx_nm = scene_yx_nm
+        self.voxel_size_x_nm = scene_yx_nm
+        self.voxel_size_y_nm = scene_yx_nm
+        self.voxel_z_nm = scene_z_nm
+        self.voxel_size_z_nm = scene_z_nm
+        self.list_time_intervals = intervals
+        self.time_interval_value = scene_ti
+        self.bit_depth = bd
         self.image_stack = converted
         # LIF/CZI scenes can have different channel counts. The metadata returned
         # by reader.read() describes only one scene, so the selected array shape is
@@ -3489,6 +3566,7 @@ class MicroLiveGUI(QMainWindow):
         T = self.image_stack.shape[0]
         C = self.number_color_channels
         self._setup_image_ui(T, C)
+        return True
 
     def play_pause_display(self):
         """Toggle play/pause for Import (Display) tab."""
@@ -3786,6 +3864,18 @@ class MicroLiveGUI(QMainWindow):
         self.active_frame_range = None
         self.data_folder_path = None
         self.lif_reader = None
+        self.voxel_yx_nm = None
+        self.voxel_z_nm = None
+        self.voxel_size_x_nm = None
+        self.voxel_size_y_nm = None
+        self.voxel_size_z_nm = None
+        self.time_interval_value = None
+        self.selected_image_name = None
+        self.selected_image_index = None
+        self.list_names = []
+        self.list_time_intervals = []
+        self.bit_depth = None
+        self.channel_names = []
         self._display_fast_key = None
         self._display_im_artist = None
         self._display_time_artist = None
@@ -3905,8 +3995,10 @@ class MicroLiveGUI(QMainWindow):
         Load the image whenever the selection moves via keyboard arrow keys.
         """
         if current:
-            # Use the same loader as clicking
-            self.on_tree_item_clicked(current, 0)
+            # Use the same loader as clicking; skip resets if load was cancelled/failed
+            ok = self.on_tree_item_clicked(current, 0)
+            if ok is not True:
+                return
             self.reset_display_tab()
             self.plot_image()
             # Reset segmentation tab
@@ -5104,6 +5196,20 @@ class MicroLiveGUI(QMainWindow):
             QApplication.processEvents()
         
         try:
+            if confirm and self._has_registration_dependent_results():
+                reply = QMessageBox.question(
+                    self,
+                    "Registration Invalidates Results",
+                    "Applying registration creates a new coordinate frame.\n\n"
+                    "Existing segmentation masks, photobleaching corrections, tracking,\n"
+                    "MSD, correlation, and colocalization results will be cleared.\n\n"
+                    "Continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            self._invalidate_registration_dependent_state()
             self.registered_image = None
             gc.collect()
             reg = mi.Registration(
@@ -5115,78 +5221,121 @@ class MicroLiveGUI(QMainWindow):
                 progress_callback=update_progress
             )
             self.registered_image = reg.get_registered_image()
+            self._registration_generation = getattr(self, '_registration_generation', 0) + 1
             progress.setValue(100)
-            
-            # Check if existing masks have different dimensions than registered image
-            reg_shape = self.registered_image.shape[2:4]  # [Y, X]
-            masks_invalidated = False
-            mask_names = []
-            
-            if self.cellpose_masks_cyto is not None and self.cellpose_masks_cyto.shape != reg_shape:
-                masks_invalidated = True
-                mask_names.append("Cellpose cytosol")
-            if self.cellpose_masks_nuc is not None and self.cellpose_masks_nuc.shape != reg_shape:
-                masks_invalidated = True
-                mask_names.append("Cellpose nucleus")
-            if self.segmentation_mask is not None and self.segmentation_mask.shape != reg_shape:
-                masks_invalidated = True
-                mask_names.append("Watershed/Manual")
-            
-            if masks_invalidated:
-                # Clear masks that are now invalid
-                self.cellpose_masks_cyto = None
-                self.cellpose_masks_nuc = None
-                self.cellpose_masks_cyto_tyx = None
-                self.cellpose_masks_nuc_tyx = None
-                self.segmentation_mask = None
-                self._active_mask_source = 'none'
-                
-                # Also clear photobleaching and tracking that depended on them
-                self.corrected_image = None
-                self.photobleaching_calculated = False
-                self._clear_all_tracking_data()
-                self.tracked_channels = []
-                
-                QMessageBox.warning(
-                    self, 
-                    "Masks Invalidated",
-                    f"Registration changed the image dimensions.\n\n"
-                    f"The following masks have been cleared because they no longer match:\n"
-                    f"• {', '.join(mask_names)}\n\n"
-                    f"Please re-run segmentation on the registered image."
-                )
-            
+
             self.plot_registration_panels()
             # Update other tabs that use the registered image
             self.plot_segmentation()
             if hasattr(self, 'plot_cellpose_results'):
                 self.plot_cellpose_results()
+            self.plot_tracking()
             self.statusBar().showMessage(f"Registration complete using {self.registration_mode} mode.")
             # Update registration status label
             if hasattr(self, 'registration_status_label'):
                 self.registration_status_label.setText(f"✅ Registered ({self.registration_mode})")
                 self.registration_status_label.setStyleSheet(f"color: {self._semantic_color('success')}; font-size: 10px; font-weight: bold;")
         except Exception as e:
+            self.registered_image = None
+            if hasattr(self, 'registration_status_label'):
+                self.registration_status_label.setText("")
+            self.plot_registration_panels()
+            self.plot_segmentation()
+            self.plot_tracking()
             QMessageBox.critical(self, "Registration Error", str(e))
         finally:
             progress.close()
 
-    def remove_registration(self):
-        """Remove registration and reset to original image."""
-        self.registered_image = None
-        self.registration_roi = None
+    def _has_registration_dependent_results(self):
+        """Return True if any masks or downstream results depend on the current coordinate frame."""
+        if getattr(self, 'cellpose_masks_cyto', None) is not None:
+            return True
+        if getattr(self, 'cellpose_masks_nuc', None) is not None:
+            return True
+        if getattr(self, 'segmentation_mask', None) is not None:
+            return True
+        if getattr(self, 'corrected_image', None) is not None or getattr(self, 'photobleaching_calculated', False):
+            return True
+        if isinstance(getattr(self, 'df_tracking', None), pd.DataFrame) and not self.df_tracking.empty:
+            return True
+        if getattr(self, 'multi_channel_tracking_data', None):
+            return True
+        if getattr(self, 'correlation_results', None):
+            return True
+        if getattr(self, 'colocalization_results', None) is not None:
+            return True
+        if getattr(self, 'distance_coloc_results', None) is not None:
+            return True
+        if bool(getattr(self, 'verify_visual_checkboxes', None)) or bool(getattr(self, 'verify_distance_checkboxes', None)):
+            return True
+        return False
+
+    def _invalidate_registration_dependent_state(self):
+        """Invalidate masks, photobleaching, tracking, and downstream results after coordinate-frame change."""
+        self.cellpose_masks_cyto = None
+        self.cellpose_masks_nuc = None
+        self.cellpose_masks_cyto_tyx = None
+        self.cellpose_masks_nuc_tyx = None
+        self._original_cellpose_masks_cyto = None
+        self._original_cellpose_masks_nuc = None
+        self._original_cellpose_masks_cyto_tyx = None
+        self._original_cellpose_masks_nuc_tyx = None
+        self.segmentation_mask = None
+        self._original_watershed_mask = None
+        self._watershed_mask_edited = False
+        self.use_tyx_masks = False
+        self.masks_imported = False
+        self._active_mask_source = 'none'
+        self.edit_working_mask = None
+        self.edit_original_mask = None
+        self.edit_original_2d = None
+        self.edit_current_mask_key = None
+        self.edit_undo_stack = []
         self.segmentation_maxproj = None
         self._segmentation_maxproj_src_key = None
-        
-        # Clear photobleaching correction that was based on registered image
-        # (corrected_image may have been computed from registered_image)
-        if self.corrected_image is not None:
-            self.corrected_image = None
-            self.photobleaching_calculated = False
-            self.photobleaching_data = None
-            self.statusBar().showMessage("Registration removed. Photobleaching correction also reset.")
-        else:
-            self.statusBar().showMessage("Registration removed.")
+
+        self.corrected_image = None
+        self.photobleaching_calculated = False
+        self.photobleaching_data = None
+        self.photobleaching_applied_to_source = None
+        self.photobleaching_fit_parameters_source = None
+        if hasattr(self, 'image_source_combo') and self.image_source_combo is not None:
+            prev_block = self.image_source_combo.blockSignals(True)
+            try:
+                idx = self.image_source_combo.findText("Original Image")
+                if idx >= 0:
+                    self.image_source_combo.setCurrentIndex(idx)
+            finally:
+                self.image_source_combo.blockSignals(prev_block)
+            self.image_source_combo_value = "Original Image"
+
+        self._clear_all_tracking_data()
+        self.correlation_results = []
+        self.current_total_plots = None
+        self.reset_msd_tab(reset_fit_control=False)
+        self.reset_colocalization_tab()
+        self.reset_manual_colocalization()
+
+    def remove_registration(self, confirm=True):
+        """Remove registration and reset to original image."""
+        if confirm and self._has_registration_dependent_results():
+            reply = QMessageBox.question(
+                self,
+                "Remove Registration",
+                "Removing registration restores the original coordinate frame.\n\n"
+                "Existing masks, photobleaching corrections, tracking, MSD,\n"
+                "correlation, and colocalization results will be cleared.\n\n"
+                "Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+        self._invalidate_registration_dependent_state()
+        self.registered_image = None
+        self.registration_roi = None
+        self._registration_generation = getattr(self, '_registration_generation', 0) + 1
+        self.statusBar().showMessage("Registration removed. Dependent masks and analysis results reset.")
         
         if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
             try:
@@ -5201,11 +5350,14 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'registration_status_label'):
             self.registration_status_label.setText("")
         self.plot_registration_panels()
+        self.plot_segmentation()
+        self.plot_tracking()
 
     def reset_registration_state(self):
         """Reset all registration state. Called on new image load or close."""
         self.registered_image = None
         self.registration_roi = None
+        self._registration_generation = 0
         self.segmentation_maxproj = None
         self._segmentation_maxproj_src_key = None
         if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
@@ -6943,7 +7095,8 @@ class MicroLiveGUI(QMainWindow):
         image_to_use = self.get_segmentation_image_source()
         if image_to_use is None:
             return None
-        src_key = (id(image_to_use), image_to_use.shape)
+        src_kind = 'registered' if image_to_use is self.registered_image else 'original'
+        src_key = (src_kind, getattr(self, '_registration_generation', 0), image_to_use.shape)
         if (
             self.segmentation_maxproj is None
             or getattr(self, '_segmentation_maxproj_src_key', None) != src_key
@@ -9766,11 +9919,13 @@ class MicroLiveGUI(QMainWindow):
         if intensity_values.size == 0:
             return None
 
+        has_neg = bool(np.any(intensity_values < 0))
+        lower_limit = float(np.min(intensity_values)) if has_neg else 0.0
         upper_limit = float(
             np.percentile(intensity_values, THRESHOLD_HISTOGRAM_MAX_PERCENTILE)
         )
-        if not np.isfinite(upper_limit) or upper_limit <= 0:
-            upper_limit = 1.0
+        if not np.isfinite(upper_limit) or upper_limit <= lower_limit:
+            upper_limit = lower_limit + 1.0
 
         unique_count = 60 if intensity_values.size > 100_000 else np.unique(intensity_values).size
         bins_to_use = max(1, min(60, unique_count))
@@ -9783,11 +9938,12 @@ class MicroLiveGUI(QMainWindow):
             except (TypeError, ValueError):
                 threshold_value = None
 
-        # Keep a selected threshold visible even when it is above the plotted
-        # percentile range, while keeping the histogram data range unclipped
-        # by the threshold control itself.
-        axis_upper = max(upper_limit, threshold_value or 0.0)
-        axis_upper *= 1.04
+        span = max(1e-12, upper_limit - lower_limit)
+        axis_lower = min(lower_limit, threshold_value) if (has_neg and threshold_value is not None) else lower_limit
+        axis_upper = max(upper_limit, threshold_value if threshold_value is not None else upper_limit)
+        axis_upper += 0.04 * span
+        if has_neg:
+            axis_lower -= 0.02 * span
 
         figure = self.figure_threshold_hist
         axis = self.ax_threshold_hist
@@ -9798,14 +9954,14 @@ class MicroLiveGUI(QMainWindow):
         axis.hist(
             intensity_values,
             bins=bins_to_use,
-            range=(0, upper_limit),
+            range=(lower_limit, upper_limit),
             color="#c7f3ff",
             edgecolor="#728391",
             linewidth=0.35,
             alpha=0.88,
             zorder=2,
         )
-        axis.set_xlim(0, axis_upper)
+        axis.set_xlim(axis_lower, axis_upper)
         axis.set_yticks([])
         axis.set_xlabel("Intensity", color="#a9adb8", fontsize=8, labelpad=2)
         axis.tick_params(
@@ -9819,10 +9975,11 @@ class MicroLiveGUI(QMainWindow):
             axis="x", color="#758096", alpha=0.18, linestyle="--", linewidth=0.5, zorder=1
         )
         axis.set_axisbelow(True)
+        p_fmt = f"{upper_limit:.0f}" if (not has_neg and abs(upper_limit) >= 10) else f"{upper_limit:.4g}"
         axis.text(
             0.99,
             0.9,
-            f"P{THRESHOLD_HISTOGRAM_MAX_PERCENTILE:g}: {upper_limit:.0f}",
+            f"P{THRESHOLD_HISTOGRAM_MAX_PERCENTILE:g}: {p_fmt}",
             transform=axis.transAxes,
             ha="right",
             va="top",
@@ -9832,8 +9989,8 @@ class MicroLiveGUI(QMainWindow):
 
         if threshold_value is not None:
             axis.axvspan(
-                0,
-                min(max(threshold_value, 0.0), axis_upper),
+                axis_lower,
+                min(max(threshold_value, axis_lower), axis_upper),
                 color="#00d4aa",
                 alpha=0.08,
                 zorder=0,
@@ -9852,8 +10009,36 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_threshold_hist.draw_idle()
         return upper_limit
 
+    def _image_has_negative_values(self, image_to_use=None, channel=None):
+        """Return True if the active image source (or selected channel) has finite negative values."""
+        if image_to_use is None:
+            image_to_use = self.get_tracking_image_source()
+        if image_to_use is None or image_to_use.size == 0:
+            return False
+        if not np.issubdtype(image_to_use.dtype, np.signedinteger) and not np.issubdtype(image_to_use.dtype, np.floating):
+            return False
+        ch = self.current_channel if channel is None else int(channel)
+        if image_to_use.ndim == 5 and 0 <= ch < image_to_use.shape[-1]:
+            return bool(np.any(image_to_use[..., ch] < 0))
+        return bool(np.any(image_to_use < 0))
+
+    def _has_valid_selected_threshold(self, image_to_use=None):
+        """Return True if user_selected_threshold is explicitly set and valid for image_to_use."""
+        val = getattr(self, 'user_selected_threshold', None)
+        if val is None:
+            return False
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return False
+        if not np.isfinite(fval):
+            return False
+        if fval > 0:
+            return True
+        return self._image_has_negative_values(image_to_use)
+
     def _get_threshold_histogram_intensities(self, image_to_use=None):
-        """Return positive max-projected intensities from the frame backing the active threshold mode."""
+        """Return masked max-projected intensities (preserving signed values when present)."""
         if image_to_use is None:
             image_to_use = self.get_tracking_image_source()
         if image_to_use is None or image_to_use.shape[0] == 0:
@@ -9867,19 +10052,21 @@ class MicroLiveGUI(QMainWindow):
             if masks_complete is not None
             else (masks_nuc if masks_nuc is not None else self.active_mask)
         )
+        proj_2d = np.max(image_channel, axis=0)
         if base_mask is not None:
             m = np.asarray(base_mask)
             if m.ndim == 3:
                 m = m[hist_frame] if hist_frame < len(m) else np.max(m, axis=0)
-            if m.shape == image_channel.shape[1:]:
-                mask_gui = (m > 0).astype(image_channel.dtype)
+            if m.shape == proj_2d.shape:
+                intensity_values = np.asarray(proj_2d[m > 0], dtype=np.float32).ravel()
             else:
-                mask_gui = np.ones(image_channel.shape[1:], dtype=image_channel.dtype)
+                intensity_values = np.asarray(proj_2d, dtype=np.float32).ravel()
         else:
-            mask_gui = np.ones(image_channel.shape[1:], dtype=image_channel.dtype)
-        max_proj = np.max(image_channel, axis=0) * mask_gui
-        intensity_values = np.asarray(max_proj, dtype=np.float32).ravel()
-        return intensity_values[np.isfinite(intensity_values) & (intensity_values > 0)]
+            intensity_values = np.asarray(proj_2d, dtype=np.float32).ravel()
+        intensity_values = intensity_values[np.isfinite(intensity_values)]
+        if intensity_values.size > 0 and not np.any(intensity_values < 0):
+            intensity_values = intensity_values[intensity_values > 0]
+        return intensity_values
 
     def update_threshold_histogram(self):
         if self.image_stack is None:
@@ -9891,6 +10078,7 @@ class MicroLiveGUI(QMainWindow):
         intensity_values = self._get_threshold_histogram_intensities()
         if len(intensity_values) == 0:
             self._threshold_slider_scale = 1.0
+            self._threshold_slider_offset = 0.0
             self.ax_threshold_hist.clear()
             self.ax_threshold_hist.set_facecolor('black')
             self.ax_threshold_hist.axis('off')
@@ -9905,16 +10093,27 @@ class MicroLiveGUI(QMainWindow):
         upper_limit = self._render_threshold_histogram(
             intensity_values, threshold=selected_threshold
         )
+        min_val = float(np.min(intensity_values))
+        has_neg = min_val < 0.0
         slider_min = 0
-        target_max = float(upper_limit) * 1.1
-        if selected_threshold is not None and np.isfinite(selected_threshold):
-            target_max = max(target_max, float(selected_threshold) * 1.2)
-        if target_max > 0 and (target_max < 10.0 or target_max > 2_000_000_000.0):
-            self._threshold_slider_scale = target_max / 1000.0
+        if has_neg:
+            offset = min(min_val, float(selected_threshold)) if (selected_threshold is not None and np.isfinite(selected_threshold)) else min_val
+            target_max = max(float(upper_limit), float(selected_threshold) if (selected_threshold is not None and np.isfinite(selected_threshold)) else float(upper_limit))
+            span = max(1e-6, (target_max - offset) * 1.1)
+            self._threshold_slider_offset = offset
+            self._threshold_slider_scale = span / 1000.0
             slider_max = 1000
         else:
-            self._threshold_slider_scale = 1.0
-            slider_max = max(slider_min + 1, int(np.ceil(target_max)))
+            self._threshold_slider_offset = 0.0
+            target_max = float(upper_limit) * 1.1
+            if selected_threshold is not None and np.isfinite(selected_threshold):
+                target_max = max(target_max, float(selected_threshold) * 1.2)
+            if target_max > 0 and (target_max < 10.0 or target_max > 2_000_000_000.0):
+                self._threshold_slider_scale = target_max / 1000.0
+                slider_max = 1000
+            else:
+                self._threshold_slider_scale = 1.0
+                slider_max = max(slider_min + 1, int(np.ceil(target_max)))
         prev_block = self.threshold_slider.blockSignals(True)
         self.threshold_slider.setMinimum(slider_min)
         self.threshold_slider.setMaximum(slider_max)
@@ -9922,16 +10121,18 @@ class MicroLiveGUI(QMainWindow):
             self.threshold_slider.setValue(slider_min)
         else:
             scale = self._threshold_slider_scale
-            raw_pos = float(self.user_selected_threshold) / scale if scale > 0 else 0.0
+            offset = self._threshold_slider_offset
+            raw_pos = (float(self.user_selected_threshold) - offset) / scale if scale > 0 else 0.0
             self.threshold_slider.setValue(int(np.clip(round(raw_pos), slider_min, slider_max)))
         self.threshold_slider.blockSignals(prev_block)
 
     def update_threshold_value(self, value):
         scale = float(getattr(self, '_threshold_slider_scale', 1.0))
-        actual_val = float(value) if scale == 1.0 else float(value) * scale
+        offset = float(getattr(self, '_threshold_slider_offset', 0.0))
+        actual_val = float(value) if (scale == 1.0 and offset == 0.0) else float(offset + value * scale)
         # Update the threshold value label
         if hasattr(self, 'threshold_value_label'):
-            if scale == 1.0:
+            if scale == 1.0 and offset == 0.0:
                 self.threshold_value_label.setText(f"Value: {value}")
             else:
                 self.threshold_value_label.setText(f"Value: {actual_val:.4g}")
@@ -10033,7 +10234,12 @@ class MicroLiveGUI(QMainWindow):
             use_3d = not self.use_maximum_projection
             
             # Get validated voxel sizes
-            voxel_z, voxel_yx = self._get_validated_voxels()
+            try:
+                voxel_z, voxel_yx = self._get_validated_voxels()
+            except ValueError as exc:
+                QMessageBox.warning(self, "Calibration Required", str(exc))
+                self.statusBar().showMessage("Auto-threshold aborted: missing calibration")
+                return
             
             # Get spot sizes
             yx_spot_size = getattr(self, 'yx_spot_size_in_px', 5)
@@ -10087,8 +10293,8 @@ class MicroLiveGUI(QMainWindow):
                     )
                     thresh = auto_thresh.calculate()
 
-                    # Only include valid thresholds
-                    if thresh is not None and thresh > 0:
+                    # Only include valid thresholds (allow negative cutoffs on signed images)
+                    if thresh is not None and np.isfinite(thresh) and auto_thresh.delta_raw is not None and auto_thresh.delta_raw > 0:
                         delta_raws.append(float(auto_thresh.delta_raw))
                         bg_by_frame[frame_idx] = float(auto_thresh.background_raw)
                         methods.append(auto_thresh.method_used)
@@ -10122,7 +10328,11 @@ class MicroLiveGUI(QMainWindow):
                 ref_bg = mi.AutoThreshold.estimate_background_raw(
                     ref_img_2d, mask=_mask_for_frame(ref_frame)
                 )
-            threshold = float(max(1, int(round(ref_bg + max(delta_raws)))))
+            raw_target = float(ref_bg + max(delta_raws))
+            if np.issubdtype(image_to_use.dtype, np.integer) and raw_target >= 1.0:
+                threshold = float(int(round(raw_target)))
+            else:
+                threshold = raw_target
 
             # Store per-channel
             self.auto_threshold_per_channel[channel] = threshold
@@ -10130,36 +10340,35 @@ class MicroLiveGUI(QMainWindow):
             # Update user_selected_threshold
             self.user_selected_threshold = threshold
             self.threshold_spot_detection = threshold
-            
-            # Update slider range if needed (ensure threshold fits)
-            current_max = self.threshold_slider.maximum()
-            if threshold > current_max:
-                self.threshold_slider.setMaximum(int(threshold * 1.2))
-            
-            # Update slider (block signals to prevent recursion)
-            self.threshold_slider.blockSignals(True)
-            self.threshold_slider.setValue(int(threshold))
-            self.threshold_slider.blockSignals(False)
-            
-            # Update value label
-            if hasattr(self, 'threshold_value_label'):
-                self.threshold_value_label.setText(f"Value: {int(threshold)}")
-            
-            # Update histogram with threshold line
+
+            # Update histogram first so _threshold_slider_scale/_threshold_slider_offset
+            # and slider position accurately reflect float and signed thresholds.
             self.update_threshold_histogram()
-            
+
+            # Format label and status consistently
+            if (
+                float(getattr(self, '_threshold_slider_scale', 1.0)) == 1.0
+                and float(getattr(self, '_threshold_slider_offset', 0.0)) == 0.0
+                and threshold >= 1.0
+            ):
+                thr_text = f"{int(round(threshold))}"
+            else:
+                thr_text = f"{threshold:.4g}"
+            if hasattr(self, 'threshold_value_label'):
+                self.threshold_value_label.setText(f"Value: {thr_text}")
+
             # Auto-run single frame detection
             self.detect_spots_in_current_frame()
-            
+
             # Show result with frame count info
             if n_frames_used == 1:
                 self.statusBar().showMessage(
-                    f"Auto-threshold Ch{channel}: {int(threshold)} (method: {method_used})"
+                    f"Auto-threshold Ch{channel}: {thr_text} (method: {method_used})"
                 )
             else:
                 self.statusBar().showMessage(
-                    f"Auto-threshold Ch{channel}: {int(threshold)} "
-                    f"(avg of {n_frames_used} frames, method: {method_used})"
+                    f"Auto-threshold Ch{channel}: {thr_text} "
+                    f"(max of {n_frames_used} frames, method: {method_used})"
                 )
             
         except Exception as e:
@@ -10227,8 +10436,7 @@ class MicroLiveGUI(QMainWindow):
         self.maximum_spots_cluster = value if value != 0 else None
         if (
             self.image_stack is not None
-            and getattr(self, 'user_selected_threshold', None) is not None
-            and self.user_selected_threshold > 0
+            and self._has_valid_selected_threshold()
             and self.current_channel not in getattr(self, 'multi_channel_tracking_data', {})
         ):
             self.detect_spots_in_current_frame()
@@ -10300,8 +10508,7 @@ class MicroLiveGUI(QMainWindow):
             return
         self.update_threshold_histogram()
         if (
-            getattr(self, 'user_selected_threshold', None) is not None
-            and self.user_selected_threshold > 0
+            self._has_valid_selected_threshold()
             and self.current_channel not in getattr(self, 'multi_channel_tracking_data', {})
         ):
             self.detect_spots_in_current_frame()
@@ -10415,8 +10622,22 @@ class MicroLiveGUI(QMainWindow):
                 f"Photobleaching-corrected image is unavailable; using {tracking_source_actual.replace('_', ' ')} image for detection.",
                 6000,
             )
-        # Compute threshold (user-selected or 99th percentile)
-        threshold_value = self.user_selected_threshold if getattr(self, 'user_selected_threshold', None) is not None else np.percentile(image_to_use[:, :, :, :, self.current_channel].ravel(), 99)
+        # Validate threshold before opening heavy tracking/progress work
+        if not self._has_valid_selected_threshold(image_to_use):
+            progress.close()
+            QMessageBox.warning(
+                self,
+                "Threshold Required",
+                "Please select a threshold (or click Auto) before running spot detection.",
+            )
+            return
+        try:
+            list_voxels = self._get_validated_voxels()
+        except ValueError as exc:
+            progress.close()
+            QMessageBox.warning(self, "Calibration Required", str(exc))
+            return
+        threshold_value = float(self.user_selected_threshold)
         if self.use_maximum_projection:
             image_to_use = np.max(image_to_use, axis=1, keepdims=True)
         # Prepare masks for tracking (supports both Cellpose and Segmentation)
@@ -10433,7 +10654,7 @@ class MicroLiveGUI(QMainWindow):
             masks=masks_complete,
             masks_nuclei=masks_nuc,
             masks_cytosol_no_nuclei=masks_cyto_no_nuc,
-            list_voxels=self._get_validated_voxels(),
+            list_voxels=list_voxels,
             memory=self.memory,
             channels_cytosol=self.channels_cytosol,
             channels_nucleus=self.channels_nucleus,
@@ -10480,19 +10701,22 @@ class MicroLiveGUI(QMainWindow):
                 # Clear all existing data
                 self._clear_all_tracking_data()
 
-            # Prevent silent mixing of channels tracked/detected from different image sources.
+            # Prevent silent mixing of channels tracked/detected from different image sources/registrations.
+            reg_gen = getattr(self, '_registration_generation', 0)
             existing_source_keys = {
                 (
                     params.get('actual_image_source'),
                     params.get('photobleaching_applied_to_source'),
+                    params.get('registration_generation', 0),
                 )
                 for ch, params in self.tracking_parameters_per_channel.items()
                 if ch != self.current_channel and isinstance(params, dict)
             }
-            existing_source_keys.discard((None, None))
+            existing_source_keys.discard((None, None, 0))
             new_source_key = (
                 tracking_source_actual,
                 getattr(self, 'photobleaching_applied_to_source', None),
+                reg_gen,
             )
             if existing_source_keys and new_source_key not in existing_source_keys:
                 reply = QMessageBox.question(
@@ -10525,9 +10749,9 @@ class MicroLiveGUI(QMainWindow):
                 self.primary_tracking_channel = self.current_channel
             
             # Store threshold and parameters used for this channel
-            self.tracking_thresholds[self.current_channel] = self.user_selected_threshold
+            self.tracking_thresholds[self.current_channel] = threshold_value
             self.tracking_parameters_per_channel[self.current_channel] = {
-                'threshold': self.user_selected_threshold,
+                'threshold': threshold_value,
                 'min_length_trajectory': self.min_length_trajectory,
                 'yx_spot_size_in_px': self.yx_spot_size_in_px,
                 'z_spot_size_in_px': self.z_spot_size_in_px,
@@ -10542,6 +10766,7 @@ class MicroLiveGUI(QMainWindow):
                 'detection_only': True,  # Flag to indicate detection without linking
                 'requested_image_source': tracking_source_requested,
                 'actual_image_source': tracking_source_actual,
+                'registration_generation': reg_gen,
                 'used_photobleaching_corrected_image': tracking_source_actual == 'photobleaching_corrected',
                 'photobleaching_applied_to_source': getattr(self, 'photobleaching_applied_to_source', None),
                 'photobleaching_fit_parameters_source': getattr(self, 'photobleaching_fit_parameters_source', None),
@@ -10559,7 +10784,7 @@ class MicroLiveGUI(QMainWindow):
         else:
             QMessageBox.information(self, "No Spots Detected", "No spots were detected in any frame.")
         # Optional random-mode run
-        if getattr(self, 'random_mode_enabled', True):
+        if getattr(self, 'random_mode_enabled', False):
             random_tracking = mi.ParticleTracking(
                 image=image_to_use,
                 channels_spots=[self.current_channel],
@@ -11075,8 +11300,7 @@ class MicroLiveGUI(QMainWindow):
             self.image_stack is not None
             and self.tabs.currentIndex() == 4
             and not getattr(self, 'playing_tracking', False)
-            and getattr(self, 'user_selected_threshold', None) is not None
-            and self.user_selected_threshold > 0
+            and self._has_valid_selected_threshold()
             and self.current_channel not in getattr(self, 'multi_channel_tracking_data', {})
         )
 
@@ -11086,7 +11310,13 @@ class MicroLiveGUI(QMainWindow):
 
     def _compute_preview_reference_threshold(self, image_to_use, threshold, list_voxels, masks_complete_all):
         """Return Frame-0 detector reference threshold when Fixed mode is ON, else None."""
-        if not getattr(self, 'use_fixed_threshold', False) or threshold is None or threshold <= 0:
+        if not getattr(self, 'use_fixed_threshold', False) or threshold is None:
+            return None
+        try:
+            thr_f = float(threshold)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(thr_f) or (thr_f <= 0 and not self._image_has_negative_values(image_to_use)):
             return None
         frame0_ch = image_to_use[0, :, :, :, self.current_channel]
         frame0_2d = np.max(frame0_ch, axis=0) if frame0_ch.ndim >= 3 else frame0_ch
@@ -11123,7 +11353,7 @@ class MicroLiveGUI(QMainWindow):
             gain = mi.AutoThreshold.compute_psf_gain(
                 sigma, diameter=yx_sp_sz, is_3d=True, image_dtype=frame0_ch.dtype
             )
-        return float(gain * max(0.0, float(threshold) - bg0))
+        return float(gain * max(0.0, thr_f - bg0))
 
     def detect_spots(self, image, threshold, list_voxels, masks_complete_cells, masks_nuclei=None, masks_cytosol_no_nuclei=None, reference_threshold=None):
         z_sp_sz = self.z_spot_size_in_px if self.z_spot_size_in_px is not None else 2
@@ -11181,9 +11411,20 @@ class MicroLiveGUI(QMainWindow):
             )
         ):
             self._invalidate_msd_results(reset_fit_control=False)
+        if not self._has_valid_selected_threshold(image_to_use):
+            QMessageBox.warning(
+                self,
+                "Threshold Required",
+                "Please select a threshold (or click Auto) before previewing spot detection.",
+            )
+            return
+        try:
+            list_voxels = self._get_validated_voxels()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Calibration Required", str(exc))
+            return
         image_channel = np.expand_dims(image_to_use[self.current_frame, :, :, :, self.current_channel], axis=3)
-        list_voxels = self._get_validated_voxels()
-        threshold = self.user_selected_threshold if hasattr(self, 'user_selected_threshold') and self.user_selected_threshold is not None else np.percentile(image_channel, 99)
+        threshold = float(self.user_selected_threshold)
         
         # Get masks for tracking (supports both Cellpose and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
@@ -11232,10 +11473,23 @@ class MicroLiveGUI(QMainWindow):
         if self.image_stack is None:
             QMessageBox.warning(self, "No Image Loaded", "Please load an image first.")
             return
-        if not hasattr(self, 'user_selected_threshold') or self.user_selected_threshold is None or self.user_selected_threshold <= 0:
-            QMessageBox.warning(self, "Tracking Aborted", "Threshold is zero; please adjust the threshold slider before running tracking.")
+        image_to_use, tracking_source_actual, tracking_source_requested = self._resolve_tracking_image_source()
+        if image_to_use is None:
+            QMessageBox.warning(self, "No Image Source", "No image source is available for tracking.")
             return
-        
+        if not self._has_valid_selected_threshold(image_to_use):
+            QMessageBox.warning(
+                self,
+                "Threshold Required",
+                "Please select a threshold (or click Auto) before running tracking.",
+            )
+            return
+        try:
+            list_voxels = self._get_validated_voxels()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Calibration Required", str(exc))
+            return
+
         # Clear detection preview (not the multi-channel tracking data)
         self.detected_spots_frame = None
         self.reset_msd_tab()
@@ -11243,13 +11497,9 @@ class MicroLiveGUI(QMainWindow):
         self.plot_tracking()
         # Get masks for tracking (supports both Cellpose and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
-        
+
         if masks_complete is None:
             masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
-        image_to_use, tracking_source_actual, tracking_source_requested = self._resolve_tracking_image_source()
-        if image_to_use is None:
-            QMessageBox.warning(self, "No Image Source", "No image source is available for tracking.")
-            return
         if tracking_source_requested == "Photobleaching Corrected" and tracking_source_actual != 'photobleaching_corrected':
             self.statusBar().showMessage(
                 f"Photobleaching-corrected image is unavailable; using {tracking_source_actual.replace('_', ' ')} image for tracking.",
@@ -11257,19 +11507,11 @@ class MicroLiveGUI(QMainWindow):
             )
         if self.use_maximum_projection:
             image_to_use = np.max(image_to_use, axis=1, keepdims=True)
-        list_voxels = self._get_validated_voxels()
         tracking_channel_for_run = int(self.current_channel)
         self._last_tracking_run_channel = tracking_channel_for_run
         channels_spots = [tracking_channel_for_run]
-        starting_threshold = self.user_selected_threshold if hasattr(self, 'user_selected_threshold') and self.user_selected_threshold is not None else mi.Utilities().calculate_threshold_for_spot_detection(
-            image_to_use,
-            [self.z_spot_size_in_px, self.yx_spot_size_in_px],
-            list_voxels,
-            [tracking_channel_for_run],
-            max_spots_for_threshold=self.max_spots_for_threshold,
-            show_plot=False,
-            plot_name=None
-        )
+        starting_threshold = float(self.user_selected_threshold)
+        reg_gen = getattr(self, '_registration_generation', 0)
         progress = QProgressDialog("Performing particle tracking ...", "Cancel", 0, 0, self)
         progress.setWindowTitle("Tracking in Progress")
         progress.setWindowModality(Qt.WindowModal)
@@ -11306,6 +11548,7 @@ class MicroLiveGUI(QMainWindow):
         self._last_tracking_run_source_info = {
             'requested_image_source': tracking_source_requested,
             'actual_image_source': tracking_source_actual,
+            'registration_generation': reg_gen,
             'used_photobleaching_corrected_image': tracking_source_actual == 'photobleaching_corrected',
             'photobleaching_applied_to_source': getattr(self, 'photobleaching_applied_to_source', None),
             'photobleaching_fit_parameters_source': getattr(self, 'photobleaching_fit_parameters_source', None),
@@ -11393,14 +11636,16 @@ class MicroLiveGUI(QMainWindow):
                     (
                         params.get('actual_image_source'),
                         params.get('photobleaching_applied_to_source'),
+                        params.get('registration_generation', 0),
                     )
                     for ch, params in self.tracking_parameters_per_channel.items()
                     if ch != tracking_channel and isinstance(params, dict)
                 }
-                existing_source_keys.discard((None, None))
+                existing_source_keys.discard((None, None, 0))
                 new_source_key = (
                     last_source_info.get('actual_image_source'),
                     last_source_info.get('photobleaching_applied_to_source'),
+                    last_source_info.get('registration_generation', 0),
                 )
                 if existing_source_keys and new_source_key not in existing_source_keys:
                     reply = QMessageBox.question(
@@ -11441,6 +11686,7 @@ class MicroLiveGUI(QMainWindow):
                     'snr_method': self.snr_method,
                     'requested_image_source': last_source_info.get('requested_image_source'),
                     'actual_image_source': last_source_info.get('actual_image_source'),
+                    'registration_generation': last_source_info.get('registration_generation', 0),
                     'used_photobleaching_corrected_image': bool(last_source_info.get('used_photobleaching_corrected_image')),
                     'photobleaching_applied_to_source': last_source_info.get('photobleaching_applied_to_source'),
                     'photobleaching_fit_parameters_source': last_source_info.get('photobleaching_fit_parameters_source'),
@@ -16016,14 +16262,14 @@ class MicroLiveGUI(QMainWindow):
             if invoked_by_run:
                 QMessageBox.warning(self, "Invalid Selection", "Select two different channels.")
             return
-        # Require image data
-        image = self.corrected_image if self.corrected_image is not None else self.image_stack
+        # Resolve the exact image source & projection used when tracking ch1
+        image, use_mip = self._resolve_tracked_channel_image_source(ch1)
         if image is None:
             if invoked_by_run:
-                QMessageBox.warning(self, "No Image Data", "Please load and process an image first.")
+                QMessageBox.warning(self, "No Image Data", "The image source used for tracking is unavailable.")
             return
-        
-        if self.use_maximum_projection:
+
+        if use_mip and image.ndim == 5 and image.shape[1] > 1:
             image = np.max(image, axis=1, keepdims=True)
         crop_size = int(self.yx_spot_size_in_px) + 7
         if crop_size % 2 == 0:
@@ -16055,7 +16301,7 @@ class MicroLiveGUI(QMainWindow):
             if len(cell_df) < 1:
                 continue
             
-            # Compute crops for this cell
+            # Compute crops and colocalization flags (fail loudly on missing model or crop error)
             try:
                 _, mean_crop_cell, _, _, particle_ids_cell = mi.CropArray(
                     image=image,
@@ -16066,13 +16312,17 @@ class MicroLiveGUI(QMainWindow):
                     selected_time_point=None,
                     normalize_each_particle=False
                 ).run()
-            except Exception:
-                continue
-            
-            # Compute colocalization
-            flag_vector_cell, pred_values_cell = self._compute_coloc_flags(
-                mean_crop_cell, crop_size, ch2, method_used, threshold
-            )
+                flag_vector_cell, pred_values_cell = self._compute_coloc_flags(
+                    mean_crop_cell, crop_size, ch2, method_used, threshold
+                )
+            except Exception as exc:
+                logging.error(f"Colocalization failed for cell {cell_id}: {exc}")
+                QMessageBox.critical(
+                    self,
+                    "Colocalization Error",
+                    f"Colocalization failed for cell {cell_id}:\n{exc}",
+                )
+                return
             
             n_spots = len(flag_vector_cell)
             n_coloc = int(np.sum(flag_vector_cell)) if n_spots > 0 else 0
@@ -16281,10 +16531,9 @@ class MicroLiveGUI(QMainWindow):
         
         if method == "ML":
             if model_ML is None:
-                logging.warning(
-                    "ML spot detection model unavailable; returning empty colocalization flags."
+                raise FileNotFoundError(
+                    "ML spot detection model weights are unavailable; cannot run ML colocalization."
                 )
-                return np.array([], dtype=int), np.array([], dtype=np.float32)
             crops_norm = mi.Utilities().normalize_crop_return_list(
                 array_crops_YXC=mean_crop,
                 crop_size=crop_size,
@@ -16723,8 +16972,16 @@ class MicroLiveGUI(QMainWindow):
 
     def _resolve_active_manual_colocalization_source(self):
         """Return (source_kind, checkboxes) matching the active verification subtab."""
-        has_visual = hasattr(self, 'verify_visual_checkboxes') and len(self.verify_visual_checkboxes) > 0
-        has_distance = hasattr(self, 'verify_distance_checkboxes') and len(self.verify_distance_checkboxes) > 0
+        has_visual = (
+            bool(getattr(self, 'colocalization_results', None))
+            and hasattr(self, 'verify_visual_checkboxes')
+            and len(self.verify_visual_checkboxes) > 0
+        )
+        has_distance = (
+            bool(getattr(self, 'distance_coloc_results', None))
+            and hasattr(self, 'verify_distance_checkboxes')
+            and len(self.verify_distance_checkboxes) > 0
+        )
         if not has_visual and not has_distance:
             return None, None
         current_tab = self.coloc_subtabs.currentIndex() if hasattr(self, 'coloc_subtabs') else -1
@@ -17646,49 +17903,48 @@ class MicroLiveGUI(QMainWindow):
         use_3d = self.dist_use_3d_checkbox.isChecked()
         cell_selection = self.dist_cell_combo.currentData()
         
-        # Calculate nm equivalent using validated voxel sizes
-        pixel_size_nm = getattr(self, 'voxel_yx_nm', None)
-        if pixel_size_nm is None or np.isnan(pixel_size_nm) or pixel_size_nm <= 0:
-            pixel_size_nm = 130.0  # Default: 130 nm per pixel
-        threshold_nm = threshold_px * pixel_size_nm
-        
+        # Calculate nm equivalent without silent voxel fabrication
+        def _valid_pos(val):
+            try:
+                f = float(val)
+                return f if np.isfinite(f) and f > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        pixel_size_nm = _valid_pos(getattr(self, 'voxel_yx_nm', None))
+        voxel_z_nm = _valid_pos(getattr(self, 'voxel_z_nm', None))
+        threshold_nm = float(threshold_px) * pixel_size_nm if pixel_size_nm is not None else None
+
         # Prepare voxel sizes for 3D
-        # To properly handle anisotropic voxels, we need to scale Z coordinates
-        # relative to XY. ColocalizationDistance uses: scale[0] = voxel_z / psf_z
-        # We want scale[0] = voxel_z / voxel_xy to match the MSD approach.
-        # So we set psf_z = voxel_xy and psf_yx = voxel_xy.
-        # This makes: scale = [voxel_z/voxel_xy, voxel_xy/voxel_xy, voxel_xy/voxel_xy]
-        #                   = [voxel_z/voxel_xy, 1, 1]
-        # Z is scaled by ratio of voxel sizes, XY unchanged.
         voxel_z = None
         psf_z = None
         voxel_xy = None
         psf_yx = None
-        
+
         if use_3d:
-            # Get Z voxel size in nm
-            voxel_z_nm = getattr(self, 'voxel_z_nm', None)
-            if voxel_z_nm is None or np.isnan(voxel_z_nm) or voxel_z_nm <= 0:
-                voxel_z_nm = 300.0  # Default: 300 nm per z-slice
+            if pixel_size_nm is None or voxel_z_nm is None:
+                QMessageBox.warning(
+                    self,
+                    "Calibration Required",
+                    "Valid XY and Z voxel sizes (nm) are required for 3D distance colocalization.",
+                )
+                return
             voxel_z = voxel_z_nm
             voxel_xy = pixel_size_nm
-            
-            # For anisotropic scaling, we want Z in "XY-equivalent pixels"
-            # Set psf_z = voxel_xy so that scale[0] = voxel_z / voxel_xy
-            # This scales Z coordinates by the ratio of voxel sizes
-            psf_z = voxel_xy  # NOT voxel_z - this gives us the correct ratio
-            psf_yx = voxel_xy  # XY stays at 1:1
-        
+            # Set psf_z = psf_yx = voxel_xy so scale = [voxel_z / voxel_xy, 1, 1]
+            psf_z = voxel_xy
+            psf_yx = voxel_xy
+
         # Filter df_tracking based on cell selection if needed
         df = self.df_tracking.copy()
         if cell_selection is not None and cell_selection >= 0:
             df = df[df['cell_id'] == cell_selection]
-        
+
         if df.empty:
             QMessageBox.warning(self, "No Data", "No spots found for the selected cell.")
             return
-        
-        # Run ColocalizationDistance
+
+        # Run ColocalizationDistance with explicit dimensionality
         try:
             coloc = mi.ColocalizationDistance(
                 df=df,
@@ -17699,7 +17955,8 @@ class MicroLiveGUI(QMainWindow):
                 voxel_size_yx=voxel_xy,
                 psf_yx=psf_yx,
                 show_plot=False,
-                report_codetected_spots_in_both_channels=False
+                report_codetected_spots_in_both_channels=False,
+                use_3d=use_3d,
             )
             
             (df_classification, df_colocalized, df_ch0_only, 
@@ -18091,7 +18348,8 @@ class MicroLiveGUI(QMainWindow):
         threshold_nm = results['threshold_distance_nm']
         use_3d = results['use_3d']
         dim_str = "3D" if use_3d else "2D"
-        ax.set_title(f"Distance Colocalization ({dim_str}): Threshold = {threshold_px:.1f} px ({threshold_nm:.0f} nm)  [Frame {frame_idx}]",
+        nm_str = f" ({threshold_nm:.0f} nm)" if threshold_nm is not None else " (N/A nm)"
+        ax.set_title(f"Distance Colocalization ({dim_str}): Threshold = {threshold_px:.1f} px{nm_str}  [Frame {frame_idx}]",
                      color='white', fontsize=11)
         
         fig.tight_layout()
@@ -18125,9 +18383,9 @@ class MicroLiveGUI(QMainWindow):
         results = self.distance_coloc_results
         ch0, ch1 = results['channel_0'], results['channel_1']
         
-        # Get current frame image
+        # Get current frame image from the tracked channel's recorded source
         frame_idx = self.dist_frame_slider.value() if hasattr(self, 'dist_frame_slider') else self.current_frame
-        img_src = self.get_current_image_source()
+        img_src, _ = self._resolve_tracked_channel_image_source(ch0)
         
         if img_src is None:
             ax.text(0.5, 0.5, 'No image available.',
@@ -18527,33 +18785,39 @@ class MicroLiveGUI(QMainWindow):
         results = self.distance_coloc_results
         ch0 = results.get('channel_0', 0)
         ch1 = results.get('channel_1', 1)
-        df_coloc = results.get('df_colocalized', pd.DataFrame())
-        df_ch1_all = results.get('df_ch1_all', pd.DataFrame())
         threshold_px = results.get('threshold_distance_px', 2.0)
-        use_3d = results.get('use_3d', False)
-        
+        use_3d = bool(results.get('use_3d', False))
+        cell_selection = results.get('cell_selection', -1)
+
         # We need to create crops from tracking data
         if not hasattr(self, 'df_tracking') or self.df_tracking.empty:
             QMessageBox.warning(self, "No Data", "No tracking data available.")
             return
-        
-        # Get image for cropping
-        image = self.corrected_image if self.corrected_image is not None else self.image_stack
+
+        # Resolve tracked source and projection so MIP tracks never extract Z=0 only
+        image, use_mip = self._resolve_tracked_channel_image_source(ch0)
         if image is None:
-            QMessageBox.warning(self, "No Image", "No image loaded.")
+            QMessageBox.warning(self, "No Image", "The image source used for tracking is unavailable.")
             return
-        
-        # Filter to reference channel (ch0)
-        df_ch0 = self.df_tracking[self.df_tracking['spot_type'] == ch0]
+        if use_mip and image.ndim == 5 and image.shape[1] > 1:
+            image = np.max(image, axis=1, keepdims=True)
+
+        # Filter tracking table by selected cell (when single-cell mode was used)
+        df_source = self.df_tracking
+        if cell_selection is not None and cell_selection >= 0 and 'cell_id' in df_source.columns:
+            df_source = df_source[df_source['cell_id'] == cell_selection]
+
+        df_ch0 = df_source[df_source['spot_type'] == ch0]
+        df_ch1 = df_source[df_source['spot_type'] == ch1]
         if df_ch0.empty:
             QMessageBox.warning(self, "No Data", f"No spots found for channel {ch0}.")
             return
-        
-        # Create crops and determine colocalization status
+
+        # Create crops
         crop_size = int(getattr(self, 'yx_spot_size_in_px', 5)) + 7
         if crop_size % 2 == 0:
             crop_size += 1
-        
+
         try:
             _, mean_crop, _, crop_size, _ = mi.CropArray(
                 image=image,
@@ -18565,48 +18829,50 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Failed to create crops:\n{str(e)}")
             return
-        
+
         if mean_crop is None or mean_crop.size == 0:
             QMessageBox.information(self, "No Spots", "No detected spots to display.")
             return
-        
+
         num_spots = mean_crop.shape[0] // crop_size
-        
-        # Build set of colocalized coordinates for matching
-        # Use a tolerance-based approach instead of exact coordinate matching
-        coloc_coords_array = np.empty((0, 4))  # z, y, x, cell_id
-        if not df_coloc.empty:
-            if 'z' in df_coloc.columns and use_3d:
-                coloc_coords_array = df_coloc[['z', 'y', 'x', 'cell_id']].values
-            else:
-                # Add dummy z=0 for 2D matching
-                coloc_coords_array = np.column_stack([
-                    np.zeros(len(df_coloc)),
-                    df_coloc['y'].values,
-                    df_coloc['x'].values,
-                    df_coloc['cell_id'].values
-                ])
-        
-        # Calculate minimum distances for each spot in ch0 to nearest spot in ch1
-        # This will be used for sorting (ascending = closest to threshold = most uncertain)
-        distance_values = []
-        flag_vector = []
-        
-        # Get ch1 coordinates for distance calculation
-        ch1_coords = None
-        if not df_ch1_all.empty and 'x' in df_ch1_all.columns and 'y' in df_ch1_all.columns:
-            if use_3d and 'z' in df_ch1_all.columns:
-                ch1_coords = df_ch1_all[['z', 'y', 'x']].values
-            else:
-                ch1_coords = df_ch1_all[['y', 'x']].values
-        
+
         # Get anisotropic scaling for 3D
-        voxel_z_nm = results.get('voxel_z_nm', 300.0)
-        voxel_xy_nm = results.get('voxel_xy_nm', 130.0)
-        z_scale = voxel_z_nm / voxel_xy_nm if use_3d and voxel_xy_nm > 0 else 1.0
-        
+        voxel_z_nm = results.get('voxel_z_nm')
+        voxel_xy_nm = results.get('voxel_xy_nm')
+        z_scale = (
+            float(voxel_z_nm) / float(voxel_xy_nm)
+            if (use_3d and voxel_z_nm is not None and voxel_xy_nm is not None and float(voxel_xy_nm) > 0)
+            else 1.0
+        )
+
+        # Index target (ch1) coordinates strictly by (cell_id, frame)
+        has_frame = 'frame' in df_ch0.columns and 'frame' in df_ch1.columns
+        has_cell = 'cell_id' in df_ch0.columns and 'cell_id' in df_ch1.columns
+        ch1_by_key = {}
+        if not df_ch1.empty and 'x' in df_ch1.columns and 'y' in df_ch1.columns:
+            group_cols = []
+            if has_cell:
+                group_cols.append('cell_id')
+            if has_frame:
+                group_cols.append('frame')
+            if group_cols:
+                for key, grp in df_ch1.groupby(group_cols):
+                    norm_key = key if isinstance(key, tuple) else (key,)
+                    if use_3d and 'z' in grp.columns:
+                        coords = grp[['z', 'y', 'x']].to_numpy(dtype=float)
+                        coords[:, 0] *= z_scale
+                    else:
+                        coords = grp[['y', 'x']].to_numpy(dtype=float)
+                    ch1_by_key[tuple(int(k) for k in norm_key)] = coords
+            else:
+                if use_3d and 'z' in df_ch1.columns:
+                    coords = df_ch1[['z', 'y', 'x']].to_numpy(dtype=float)
+                    coords[:, 0] *= z_scale
+                else:
+                    coords = df_ch1[['y', 'x']].to_numpy(dtype=float)
+                ch1_by_key[()] = coords
+
         # Use the same particle column identification as CropArray
-        # This ensures our iteration matches the crop order
         df_ch0_copy = df_ch0.copy()
         if 'unique_particle' in df_ch0_copy.columns:
             particle_col = 'unique_particle'
@@ -18625,70 +18891,47 @@ class MicroLiveGUI(QMainWindow):
             particle_col = 'unique_particle'
         else:
             particle_col = 'particle'
-        
-        # Helper function to check if a spot coordinate is in the colocalized set
-        def is_coord_colocalized(z, y, x, cell_id, coloc_arr, tolerance=1.0):
-            """Check if a spot is in the colocalized set using coordinate tolerance."""
-            if len(coloc_arr) == 0:
-                return False
-            # Filter by cell_id first for efficiency
-            cell_mask = coloc_arr[:, 3].astype(int) == int(cell_id)
-            cell_coloc = coloc_arr[cell_mask]
-            if len(cell_coloc) == 0:
-                return False
-            # Check distance to each colocalized spot
-            for cz, cy, cx, _ in cell_coloc:
-                dist_xy = np.sqrt((x - cx)**2 + (y - cy)**2)
-                dist_z = abs(z - cz) if use_3d else 0
-                if dist_xy <= tolerance and dist_z <= tolerance:
-                    return True
-            return False
-        
-        # Iterate unique particles in the same order as CropArray
+
         unique_particles = df_ch0_copy[particle_col].unique()
-        
+        distance_values = []
+        flag_vector = []
+        has_flag_col = 'is_colocalized_distance' in df_ch0_copy.columns
+
         for i, particle_id in enumerate(unique_particles):
             if i >= num_spots:
                 break
-            
+
             df_particle = df_ch0_copy[df_ch0_copy[particle_col] == particle_id]
-            
-            # Check if ANY observation of this particle is colocalized
-            is_coloc = False
-            min_dist_all = threshold_px * 10.0  # Large default
-            
+            min_dist_all = np.nan
             for _, row in df_particle.iterrows():
-                x_val, y_val = row['x'], row['y']
-                z_val = row.get('z', 0)
-                cell_id = row.get('cell_id', 0)
-                
-                # Check if this observation is in the colocalized set
-                if len(coloc_coords_array) > 0:
-                    if is_coord_colocalized(z_val, y_val, x_val, cell_id, coloc_coords_array, tolerance=1.0):
-                        is_coloc = True
-                
-                # Calculate minimum distance to any ch1 spot for this observation
-                if ch1_coords is not None and len(ch1_coords) > 0:
-                    if use_3d and ch1_coords.shape[1] == 3:
-                        spot_coord = np.array([[z_val * z_scale, y_val, x_val]])
-                        ch1_scaled = ch1_coords.copy().astype(float)
-                        ch1_scaled[:, 0] = ch1_scaled[:, 0] * z_scale  # Scale Z
-                    else:
-                        spot_coord = np.array([[y_val, x_val]])
-                        ch1_scaled = ch1_coords
-                    
-                    distances = cdist(spot_coord, ch1_scaled, metric='euclidean')
-                    obs_min_dist = float(np.min(distances))
-                    if obs_min_dist < min_dist_all:
-                        min_dist_all = obs_min_dist
-            
+                key_parts = []
+                if has_cell:
+                    key_parts.append(int(row['cell_id']))
+                if has_frame:
+                    key_parts.append(int(row['frame']))
+                ch1_scaled = ch1_by_key.get(tuple(key_parts))
+                if ch1_scaled is None or len(ch1_scaled) == 0:
+                    continue
+                if use_3d and ch1_scaled.shape[1] == 3:
+                    spot_coord = np.array([[float(row.get('z', 0.0)) * z_scale, float(row['y']), float(row['x'])]])
+                else:
+                    spot_coord = np.array([[float(row['y']), float(row['x'])]])
+                obs_min_dist = float(np.min(cdist(spot_coord, ch1_scaled, metric='euclidean')))
+                if not np.isfinite(min_dist_all) or obs_min_dist < min_dist_all:
+                    min_dist_all = obs_min_dist
+
+            if has_flag_col:
+                is_coloc = bool(df_particle['is_colocalized_distance'].dropna().astype(bool).any())
+            else:
+                is_coloc = bool(np.isfinite(min_dist_all) and min_dist_all <= threshold_px)
+
             flag_vector.append(is_coloc)
             distance_values.append(min_dist_all)
-        
-        # Pad vectors if needed (shouldn't happen, but just in case)
+
+        # Pad vectors if needed
         while len(flag_vector) < num_spots:
             flag_vector.append(False)
-            distance_values.append(threshold_px * 10.0)
+            distance_values.append(np.nan)
         
         # Store for later use
         self.verify_distance_mean_crop = mean_crop
@@ -18765,9 +19008,10 @@ class MicroLiveGUI(QMainWindow):
         
         if hasattr(self, 'distance_coloc_results') and self.distance_coloc_results:
             threshold_px = self.distance_coloc_results.get('threshold_distance_px', 0)
-            threshold_nm = self.distance_coloc_results.get('threshold_distance_nm', 0)
+            threshold_nm = self.distance_coloc_results.get('threshold_distance_nm')
+            nm_str = f"{threshold_nm:.0f}nm" if threshold_nm is not None else "N/A"
             self.verify_distance_stats_label.setText(
-                f"[Distance: {threshold_px:.1f}px / {threshold_nm:.0f}nm] "
+                f"[Distance: {threshold_px:.1f}px / {nm_str}] "
                 f"Total: {total} | Colocalized: {marked} ({pct:.1f}%)"
             )
         else:
@@ -18914,6 +19158,8 @@ class MicroLiveGUI(QMainWindow):
         self._verify_visual_sorted = False
         self._verify_visual_sorted_crop = None
         self._verify_visual_sort_indices = None
+        self._verify_visual_particle_ids = None
+        self._verify_visual_cell_ids = None
         
         # Reset Verify Distance
         if hasattr(self, 'verify_distance_scroll_area'):
@@ -18927,6 +19173,9 @@ class MicroLiveGUI(QMainWindow):
         self.verify_distance_crop_size = None
         self.verify_distance_values = None
         self._verify_distance_sorted = False
+        self._verify_distance_sort_indices = None
+        self._verify_distance_particle_ids = None
+        self._verify_distance_cell_ids = None
 
     # =============================================================================
     # TAB 10: TRACKING VISUALIZATION
@@ -19276,34 +19525,43 @@ class MicroLiveGUI(QMainWindow):
         )
         leg.set_zorder(100)
 
+    def _resolve_tracked_channel_image_source(self, channel=None):
+        """Return (image_array, use_maximum_projection) matching recorded tracking provenance."""
+        params_map = getattr(self, 'tracking_parameters_per_channel', {}) or {}
+        params = None
+        if channel is not None and channel in params_map and isinstance(params_map[channel], dict):
+            params = params_map[channel]
+        elif params_map:
+            for val in params_map.values():
+                if isinstance(val, dict) and val.get('actual_image_source'):
+                    params = val
+                    break
+        if params is None:
+            last_info = getattr(self, '_last_tracking_run_source_info', None)
+            if isinstance(last_info, dict) and last_info.get('actual_image_source'):
+                params = last_info
+
+        if params and params.get('actual_image_source'):
+            actual = params.get('actual_image_source')
+            source_map = {
+                'photobleaching_corrected': self.corrected_image,
+                'registered': self.registered_image,
+                'original': self.image_stack,
+            }
+            target_img = source_map.get(actual)
+            if target_img is None:
+                return None, False
+            use_mip = bool(params.get('use_maximum_projection', getattr(self, 'use_maximum_projection', False)))
+            return target_img, use_mip
+
+        fallback_img = self.get_tracking_image_source()
+        use_mip = bool(getattr(self, 'use_maximum_projection', False))
+        return fallback_img, use_mip
+
     def _get_tracking_visualization_image_source(self):
         """Return the image source used only by the Tracking Visualization tab."""
-        actual_sources = {
-            params.get('actual_image_source')
-            for params in getattr(self, 'tracking_parameters_per_channel', {}).values()
-            if isinstance(params, dict) and params.get('actual_image_source')
-        }
-        if not actual_sources:
-            last_source_info = getattr(self, '_last_tracking_run_source_info', {}) or {}
-            actual_source = last_source_info.get('actual_image_source')
-            if actual_source:
-                actual_sources.add(actual_source)
-
-        if self.registered_image is not None:
-            should_use_corrected = (
-                'photobleaching_corrected' in actual_sources
-                or (not actual_sources and self.photobleaching_calculated)
-            )
-            if (
-                should_use_corrected
-                and self.corrected_image is not None
-                and self.corrected_image.shape == self.registered_image.shape
-            ):
-                return self.corrected_image
-            return self.registered_image
-        if self.corrected_image is not None:
-            return self.corrected_image
-        return self.image_stack
+        img, _ = self._resolve_tracked_channel_image_source()
+        return img
 
     def display_tracking_visualization(self, selected_channelIndex=None, spot_coord=None):
         """Display the full image with the selected channel (or merged), marking the tracked spot."""

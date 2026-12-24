@@ -169,8 +169,8 @@ def sanitize_name(name, max_len=80):
     return s
 
 
-def load_bioio(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
-    """Shared loader for LIF/CZI readers - both return the same 11-tuple."""
+def _load_bioio_with_voxels(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
+    """Load LIF/CZI scenes plus per-scene [voxel_z_nm, pixel_xy_nm] calibration."""
     reader = reader_cls(path, show_metadata=False, save_tif=False,
                         save_png=False, format='TZYXC')
     result = reader.read()
@@ -178,10 +178,113 @@ def load_bioio(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
     list_names = [sanitize_name(n) for n in list_names]
     pixel_xy_um, voxel_z_um = result[2], result[3]
     channel_names = result[4]
-    # LIF/CZI metadata reports in microns; convert to nm
-    pixel_xy_nm = float(pixel_xy_um) * 1000.0 if pixel_xy_um else pixel_size_xy_nm
-    voxel_z_nm = float(voxel_z_um) * 1000.0 if voxel_z_um else voxel_size_z_nm
-    return list_images, list_names, pixel_xy_nm, voxel_z_nm, channel_names
+    default_xy_nm = float(pixel_xy_um) * 1000.0 if pixel_xy_um else pixel_size_xy_nm
+    default_z_nm = float(voxel_z_um) * 1000.0 if voxel_z_um else voxel_size_z_nm
+    voxels_per_scene = []
+    for idx in range(len(list_images)):
+        sc_xy_nm = default_xy_nm
+        sc_z_nm = default_z_nm
+        if hasattr(reader, 'get_scene_pixel_sizes_um'):
+            try:
+                sc_xy_um, sc_z_um = reader.get_scene_pixel_sizes_um(idx)
+                if sc_xy_um is not None and np.isfinite(float(sc_xy_um)) and float(sc_xy_um) > 0:
+                    sc_xy_nm = float(sc_xy_um) * 1000.0
+                if sc_z_um is not None and np.isfinite(float(sc_z_um)) and float(sc_z_um) > 0:
+                    sc_z_nm = float(sc_z_um) * 1000.0
+            except Exception:
+                pass
+        voxels_per_scene.append([float(sc_z_nm), float(sc_xy_nm)])
+    return list_images, list_names, default_xy_nm, default_z_nm, channel_names, voxels_per_scene
+
+
+def load_images_with_voxels(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
+    """Load images and return per-image [voxel_z_nm, pixel_xy_nm] calibrations."""
+    data_path = Path(data_path).expanduser()
+    if not data_path.exists():
+        raise FileNotFoundError(f"Data path does not exist: {data_path}")
+
+    if data_path.is_file() and data_path.suffix.lower() in LIF_SUFFIXES:
+        return _load_bioio_with_voxels(mi.ReadLif, data_path, pixel_size_xy_nm, voxel_size_z_nm)
+
+    if data_path.is_file() and data_path.suffix.lower() in CZI_SUFFIXES:
+        return _load_bioio_with_voxels(mi.ReadCzi, data_path, pixel_size_xy_nm, voxel_size_z_nm)
+
+    if data_path.is_file() and data_path.suffix.lower() in TIFF_SUFFIXES:
+        img, sc_vox = _load_single_tiff_with_voxels(
+            data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+        )
+        return [img], [data_path.stem], sc_vox[1], sc_vox[0], None, [sc_vox]
+
+    if data_path.is_dir():
+        all_suffixes = TIFF_SUFFIXES | LIF_SUFFIXES | CZI_SUFFIXES
+        file_paths = sorted([p for p in data_path.iterdir()
+                             if p.is_file() and not p.name.startswith('.')
+                             and p.suffix.lower() in all_suffixes])
+        if not file_paths:
+            raise FileNotFoundError(
+                f"No TIFF/LIF/CZI files found in directory: {data_path}"
+            )
+        images, names, voxels_list = [], [], []
+        pixel_xy_nm, voxel_z_nm = pixel_size_xy_nm, voxel_size_z_nm
+        channel_names = None
+        for p in file_paths:
+            suf = p.suffix.lower()
+            base = f"{p.stem}_{p.suffix.lstrip('.').lower()}"
+            if suf in TIFF_SUFFIXES:
+                img, sc_vox = _load_single_tiff_with_voxels(
+                    p, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+                )
+                images.append(img)
+                names.append(base)
+                voxels_list.append(sc_vox)
+            else:
+                reader_cls = mi.ReadLif if suf in LIF_SUFFIXES else mi.ReadCzi
+                sub_images, sub_names, sub_xy, sub_z, sub_chn, sub_vox = _load_bioio_with_voxels(
+                    reader_cls, p, pixel_size_xy_nm, voxel_size_z_nm
+                )
+                images.extend(sub_images)
+                names.extend([f"{p.stem}__{n}" if len(sub_names) > 1 else base
+                              for n in sub_names])
+                voxels_list.extend(sub_vox)
+                if channel_names is None and sub_chn is not None:
+                    channel_names = sub_chn
+                    pixel_xy_nm, voxel_z_nm = sub_xy, sub_z
+        return images, names, pixel_xy_nm, voxel_z_nm, channel_names, voxels_list
+
+    raise ValueError(
+        f"Unsupported data_path: {data_path}. Expected a .tif/.tiff, .lif, "
+        "or .czi file, or a directory containing any of these."
+    )
+
+
+def _load_single_tiff_with_voxels(tiff_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
+    """Read a TIFF and extract embedded OME voxel sizes when available."""
+    xy_nm = float(pixel_size_xy_nm)
+    z_nm = float(voxel_size_z_nm)
+    if input_axis_order is None:
+        try:
+            arr, meta = mi.ReadTif(
+                tiff_path, show_metadata=False, format='TZYXC'
+            ).read_tiff(allow_unmapped_axes=False)
+            meta_xy = meta.get('voxel_x_nm')
+            meta_z = meta.get('voxel_z_nm')
+            if meta_xy is not None and np.isfinite(float(meta_xy)) and float(meta_xy) > 0:
+                xy_nm = float(meta_xy)
+            if meta_z is not None and np.isfinite(float(meta_z)) and float(meta_z) > 0:
+                z_nm = float(meta_z)
+            return arr, [z_nm, xy_nm]
+        except ValueError:
+            pass
+    arr = load_single_tiff(tiff_path, input_axis_order)
+    return arr, [z_nm, xy_nm]
+
+
+def load_bioio(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
+    """Shared loader for LIF/CZI readers - both return the same 11-tuple."""
+    imgs, names, px_xy, vx_z, ch_names, _ = _load_bioio_with_voxels(
+        reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm
+    )
+    return imgs, names, px_xy, vx_z, ch_names
 
 
 def load_single_tiff(tiff_path, input_axis_order):
@@ -433,47 +536,30 @@ def suppress_plt_show():
         plt.show = original
 
 
-def _map_filtered_threshold_to_raw(image_raw, filtered_threshold, spot_radius_px):
-    """Remap a LoG-filtered-space threshold to raw-intensity space.
+def _map_filtered_threshold_to_raw(
+    image_raw, filtered_threshold, spot_radius_px, yx_spot_size_in_px=5, mask=None
+):
+    """Convert a 3D LoG-filtered-space threshold to equivalent raw intensity.
 
-    ``mi.SpotDetection`` treats ``threshold_for_spot_detection`` as a raw-
-    intensity value and internally maps it to the filtered image via percentile
-    (see microscopy.py BigFISH.__init__). Auto-thresholds computed from
-    ``detection.get_elbow_values`` live in filtered space, so without this
-    inverse remap the two mappings don't cancel and the effective detection
-    threshold collapses to the permissive end of the filtered range.
-
-    The percentile conventions mirror SpotDetection's internal remap so the
-    round-trip is approximately identity.
+    Inverts ``AutoThreshold``'s linear PSF-gain mapping
+    (``thr_log = gain_3d * max(0, thr_raw - bg_raw)``) so a LoG-space score
+    (e.g. from ``detection.get_elbow_values``) can be passed as a raw threshold
+    to 2D ``TrackPyDetection`` or plotted against raw pixel histograms.
     """
-    try:
-        rna_filtered = stack.log_filter(image_raw, spot_radius_px)
-    except ValueError:
-        rna_filtered = stack.remove_background_gaussian(image_raw, spot_radius_px)
-
-    filtered_positive = rna_filtered[rna_filtered > 0]
-    if filtered_positive.size == 0:
-        return float(filtered_threshold)
-    f_min = np.percentile(filtered_positive, 1)
-    f_max = np.percentile(filtered_positive, 99.9)
-    if f_max <= f_min:
-        return float(filtered_threshold)
-
-    raw_positive = image_raw[image_raw > 0]
-    if raw_positive.size == 0:
-        return float(filtered_threshold)
-    # SpotDetection uses the full raw image for the max percentile and the
-    # >0 subset for min; match that here so the round-trip is consistent.
-    r_max = np.percentile(image_raw, 99.9)
-    r_min = np.percentile(raw_positive, 1)
-
-    pct = np.clip((filtered_threshold - f_min) / (f_max - f_min), 0.01, 0.99)
-    return float(r_min + pct * (r_max - r_min))
+    img_2d = np.max(image_raw, axis=0) if np.asarray(image_raw).ndim >= 3 else np.asarray(image_raw)
+    bg_raw = mi.AutoThreshold.estimate_background_raw(img_2d, mask=mask)
+    gain_3d = mi.AutoThreshold.compute_psf_gain(
+        spot_radius_px,
+        diameter=yx_spot_size_in_px,
+        is_3d=True,
+        image_dtype=np.asarray(image_raw).dtype,
+    )
+    return float(bg_raw + max(0.0, float(filtered_threshold)) / gain_3d)
 
 
 def compute_kneedle_threshold(
     image_TZYXC, channel, list_voxels, yx_spot_size_in_px, z_spot_size_in_px,
-    save_path=None,
+    save_path=None, return_filtered=False, mask=None,
 ):
     """Compute a spot detection threshold using the Kneedle algorithm.
 
@@ -482,20 +568,19 @@ def compute_kneedle_threshold(
     pulls the geometric "knee" premature (too permissive); the log transform
     flattens that spike so the knee lands at the true signal/noise transition.
 
-    The returned value is remapped from LoG-filtered space to raw-intensity
-    space via ``_map_filtered_threshold_to_raw`` so it can be passed directly
-    to ``mi.SpotDetection.threshold_for_spot_detection``, which expects a
-    raw-intensity threshold.
-
     Args:
         image_TZYXC: [T, Z, Y, X, C] image array.
         channel: channel index to threshold.
         list_voxels: [voxel_z_nm, voxel_yx_nm].
         yx_spot_size_in_px, z_spot_size_in_px: spot-size hints.
         save_path: if set, saves a diagnostic PNG.
+        return_filtered: if True, return the threshold in 3D LoG-filtered space;
+            if False (default), convert to raw intensity via PSF-gain inversion.
+        mask: optional 2D foreground mask used when converting to raw intensity.
 
     Returns:
-        float: threshold in raw-intensity space.
+        float: threshold in LoG-filtered space (``return_filtered=True``) or
+        raw-intensity space (``return_filtered=False``).
     """
     voxel_z, voxel_yx = list_voxels[0], list_voxels[1]
     voxel_size = (voxel_z, voxel_yx, voxel_yx)
@@ -519,12 +604,12 @@ def compute_kneedle_threshold(
         fill = float(np.median(fv)) if fv.size > 0 else 0.0
         image_single = np.where(np.isfinite(image_single), image_single, fill)
     if image_single.size == 0 or float(np.max(image_single)) <= float(np.min(image_single)):
-        return float(np.max(image_single)) + 1.0 if image_single.size > 0 else 1.0
+        return 1.0 if return_filtered else (float(np.max(image_single)) + 1.0 if image_single.size > 0 else 1.0)
     thresholds, count_spots, _ = detection.get_elbow_values(
         image_single, voxel_size=voxel_size, spot_radius=spot_radius_nm,
     )
     if len(thresholds) < 2 or len(count_spots) < 2:
-        return float(np.max(image_single)) + 1.0
+        return 1.0 if return_filtered else float(np.max(image_single)) + 1.0
 
     # log1p-compress counts so the near-vertical noise-floor drop doesn't
     # skew the kneedle diagonal. Smooth, then normalize both axes to [0,1].
@@ -543,7 +628,11 @@ def compute_kneedle_threshold(
     filtered_threshold = float(thresholds[idx_knee])
 
     raw_threshold = _map_filtered_threshold_to_raw(
-        image_single, filtered_threshold, spot_radius_px
+        image_single,
+        filtered_threshold,
+        spot_radius_px,
+        yx_spot_size_in_px=yx_spot_size_in_px,
+        mask=mask,
     )
 
     if save_path is not None:
@@ -552,7 +641,7 @@ def compute_kneedle_threshold(
             axes[0].plot(thresholds, count_spots, color='gray', linewidth=2)
             axes[0].plot(thresholds[idx_knee], count_spots[idx_knee],
                          'o', color='green', markersize=10,
-                         label=f'knee (raw thr={raw_threshold:.1f})')
+                         label=f'knee (LoG={filtered_threshold:.1f}, raw={raw_threshold:.1f})')
             axes[0].set_yscale('log')
             axes[0].set_title(f'Number Spots (log) - Channel {channel}')
             axes[0].legend()
@@ -566,7 +655,7 @@ def compute_kneedle_threshold(
         finally:
             plt.close(fig)
 
-    return raw_threshold
+    return filtered_threshold if return_filtered else raw_threshold
 
 
 def resolve_thresholds(
@@ -575,54 +664,74 @@ def resolve_thresholds(
     max_spots_for_threshold, save_plot_prefix=None,
     threshold_sensitivity=1.0,
     threshold_method='elbow',
+    mask_cytosol=None,
+    use_maximum_projection=False,
+    use_log_filter_for_spot_detection=True,
+    return_reference_thresholds=False,
 ):
-    """Turn a normalized threshold spec into a list of concrete floats.
+    """Turn a normalized threshold spec into concrete thresholds and optional LoG references.
 
-    For channels where the user did not supply a numeric threshold (``None``
-    entries), an automatic method is used to compute the value.
-
-    Args:
-        image_TZYXC: [T, Z, Y, X, C] image for auto-thresholding.
-        channels_spots: list of channel indices.
-        threshold_spec: list of length ``len(channels_spots)``; entries are
-            float (fixed) or None (auto-detect).
-        yx_spot_size_in_px, z_spot_size_in_px: spot-size hints.
-        list_voxels: [voxel_z_nm, voxel_yx_nm].
-        max_spots_for_threshold: cap for the elbow picker.
-        save_plot_prefix: if set, saves a diagnostic PNG per auto channel.
-        threshold_sensitivity: multiplier applied to auto-detected values.
-            Only affects auto-detected channels. Defaults to 1.0.
-        threshold_method: algorithm for auto-detection. Options:
-            - ``'elbow'`` (default): derivative-valley method from
-              ``mi.Utilities().calculate_threshold_for_spot_detection``.
-              Works well for live-cell data.
-            - ``'kneedle'``: Kneedle algorithm - finds the true knee point
-              by maximizing distance from the curve to a diagonal line.
-              More sensitive; recommended for FISH data.
+    For auto channels (``None`` entries), 3D LoG-space scores from ``elbow`` or
+    ``kneedle`` are scaled by ``threshold_sensitivity`` in LoG space. In 3D LoG
+    mode those exact scores are passed via ``reference_threshold`` (preventing
+    raw-vs-LoG unit collapse). In 2D MIP or non-LoG mode they are converted to
+    equivalent raw intensity above the foreground median via PSF-gain inversion.
 
     Returns:
-        list[float]: thresholds aligned with ``channels_spots``.
+        list[float] (default), or ``(resolved_thresholds, reference_thresholds)``
+        when ``return_reference_thresholds=True``.
     """
     if all(t is not None for t in threshold_spec):
-        return [float(t) for t in threshold_spec]
+        resolved = [float(t) for t in threshold_spec]
+        ref_thr = [None] * len(resolved)
+        return (resolved, ref_thr) if return_reference_thresholds else resolved
+
+    use_direct_log_ref = (not use_maximum_projection) and bool(use_log_filter_for_spot_detection)
+    voxel_z, voxel_yx = list_voxels[0], list_voxels[1]
+    spot_radius_px = detection.get_object_radius_pixel(
+        voxel_size_nm=(voxel_z, voxel_yx, voxel_yx),
+        object_radius_nm=(
+            voxel_z * (z_spot_size_in_px // 2),
+            voxel_yx * (yx_spot_size_in_px // 2),
+            voxel_yx * (yx_spot_size_in_px // 2),
+        ),
+        ndim=3,
+    )
 
     if threshold_method == 'kneedle':
         resolved = []
+        ref_thr = []
         for ch, t in zip(channels_spots, threshold_spec):
             if t is not None:
                 resolved.append(float(t))
+                ref_thr.append(None)
                 continue
             save_path = (f"{save_plot_prefix}_channel_{ch}.png"
                          if save_plot_prefix else None)
-            auto_val = compute_kneedle_threshold(
+            thr_log = compute_kneedle_threshold(
                 image_TZYXC, ch, list_voxels,
                 yx_spot_size_in_px, z_spot_size_in_px,
                 save_path=save_path,
+                return_filtered=True,
+                mask=mask_cytosol,
             )
-            resolved.append(auto_val * threshold_sensitivity)
-        return resolved
+            thr_log_scaled = float(thr_log) * float(threshold_sensitivity)
+            if use_direct_log_ref:
+                resolved.append(thr_log_scaled)
+                ref_thr.append(thr_log_scaled)
+            else:
+                raw_equiv = _map_filtered_threshold_to_raw(
+                    image_TZYXC[0, :, :, :, ch],
+                    thr_log_scaled,
+                    spot_radius_px,
+                    yx_spot_size_in_px=yx_spot_size_in_px,
+                    mask=mask_cytosol,
+                )
+                resolved.append(raw_equiv)
+                ref_thr.append(None)
+        return (resolved, ref_thr) if return_reference_thresholds else resolved
 
-    # Default: elbow method via microscopy engine
+    # Default: elbow method via microscopy engine (returns 3D LoG units)
     channels_needing_auto = [ch for ch, t in zip(channels_spots, threshold_spec)
                              if t is None]
     save_plots = save_plot_prefix is not None
@@ -641,13 +750,27 @@ def resolve_thresholds(
 
     auto_iter = iter(auto_thresholds)
     resolved = []
-    for t in threshold_spec:
+    ref_thr = []
+    for ch, t in zip(channels_spots, threshold_spec):
         if t is None:
-            auto_val = float(next(auto_iter)) * threshold_sensitivity
-            resolved.append(auto_val)
+            thr_log_scaled = float(next(auto_iter)) * float(threshold_sensitivity)
+            if use_direct_log_ref:
+                resolved.append(thr_log_scaled)
+                ref_thr.append(thr_log_scaled)
+            else:
+                raw_equiv = _map_filtered_threshold_to_raw(
+                    image_TZYXC[0, :, :, :, ch],
+                    thr_log_scaled,
+                    spot_radius_px,
+                    yx_spot_size_in_px=yx_spot_size_in_px,
+                    mask=mask_cytosol,
+                )
+                resolved.append(raw_equiv)
+                ref_thr.append(None)
         else:
             resolved.append(float(t))
-    return resolved
+            ref_thr.append(None)
+    return (resolved, ref_thr) if return_reference_thresholds else resolved
 
 
 def detect_and_quantify(
@@ -661,11 +784,14 @@ def detect_and_quantify(
     decompose_dense_regions=False, decompose_alpha=0.3,
     decompose_beta=2, decompose_gamma=5,
     min_spots_per_cluster=2,
+    reference_threshold=None,
+    fast_gaussian_fit=False,
+    snr_method='disk_doughnut',
 ):
     """Detect spots and build a per-cell summary DataFrame.
 
     Returns:
-        tuple: (df_spots, df_cells)
+        tuple: (df_spots, df_cells, thresholds_used)
             df_spots has one row per spot (from mi.SpotDetection).
             df_cells has one row per cell with spot/cluster counts split by
             compartment and channel.
@@ -686,11 +812,14 @@ def detect_and_quantify(
         z_spot_size_in_px=z_spot_size_in_px,
         cluster_radius_nm=cluster_radius_nm,
         threshold_for_spot_detection=threshold_for_spot_detection,
+        reference_threshold=reference_threshold,
         show_plot=False,
         save_files=False,
         use_maximum_projection=use_maximum_projection,
         use_log_filter_for_spot_detection=use_log_filter_for_spot_detection,
         image_counter=image_counter,
+        fast_gaussian_fit=fast_gaussian_fit,
+        snr_method=snr_method,
         decompose_dense_regions=decompose_dense_regions,
         decompose_alpha=decompose_alpha,
         decompose_beta=decompose_beta,
@@ -1808,6 +1937,8 @@ def pipeline_multicell_spot_detection(
     continue_on_error=True,
     show_plot=False,
     preloaded_masks=None,
+    fast_gaussian_fit=False,
+    snr_method='disk_doughnut',
 ):
     """Run multi-cell spot detection and quantification on one or more images.
 
@@ -1902,19 +2033,35 @@ def pipeline_multicell_spot_detection(
     tmp_dir = Path(tempfile.mkdtemp(prefix='fish_pipeline_'))
     try:
 
-        # --- Load images ---
-        list_images, list_names, pixel_xy_nm, voxel_z_nm, lif_channel_names = load_images(
+        # --- Load images (with per-scene voxel sizes when available) ---
+        (
+            list_images,
+            list_names,
+            pixel_xy_nm,
+            voxel_z_nm,
+            lif_channel_names,
+            list_voxels_per_image,
+        ) = load_images_with_voxels(
             data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
         )
         if channel_names is None:
             channel_names = lif_channel_names
 
-        # Pipeline-supplied values override LIF metadata only when user explicitly
+        # Pipeline-supplied values override file metadata only when explicitly
         # passed something different from the defaults
-        if pixel_size_xy_nm != DEFAULT_PIXEL_SIZE_XY_NM:
+        override_xy = pixel_size_xy_nm != DEFAULT_PIXEL_SIZE_XY_NM
+        override_z = voxel_size_z_nm != DEFAULT_VOXEL_SIZE_Z_NM
+        if override_xy:
             pixel_xy_nm = pixel_size_xy_nm
-        if voxel_size_z_nm != DEFAULT_VOXEL_SIZE_Z_NM:
+        if override_z:
             voxel_z_nm = voxel_size_z_nm
+        list_voxels_per_image = [
+            [
+                float(voxel_size_z_nm if override_z else sc_v[0]),
+                float(pixel_size_xy_nm if override_xy else sc_v[1]),
+            ]
+            for sc_v in list_voxels_per_image
+        ]
         list_voxels = [float(voxel_z_nm), float(pixel_xy_nm)]
 
         # --- Filter image list if requested ---
@@ -1925,6 +2072,7 @@ def pipeline_multicell_spot_detection(
                     keep.append(i)
             list_images = [list_images[i] for i in keep]
             list_names = [list_names[i] for i in keep]
+            list_voxels_per_image = [list_voxels_per_image[i] for i in keep]
 
         # --- Validate channel indices ---
         if list_images:
@@ -1952,7 +2100,8 @@ def pipeline_multicell_spot_detection(
         rejected = []
         thresholds_per_image = {}
 
-        for idx, (image_TZYXC, name) in enumerate(zip(list_images, list_names)):
+        for idx, (image_TZYXC, name, scene_voxels) in enumerate(zip(list_images, list_names, list_voxels_per_image)):
+            scene_voxel_z_nm, scene_pixel_xy_nm = float(scene_voxels[0]), float(scene_voxels[1])
             safe_dir_name = sanitize_name(name)
             image_dir = results_folder_path / 'images' / safe_dir_name
             image_dir.mkdir(parents=True, exist_ok=True)
@@ -2008,14 +2157,18 @@ def pipeline_multicell_spot_detection(
                 # the elbow picker; numeric entries are used as-is. Resolving
                 # here (not inside ``detect_and_quantify``) keeps the concrete
                 # value available for logging and metadata.
-                resolved_thresholds = resolve_thresholds(
+                resolved_thresholds, reference_thresholds = resolve_thresholds(
                     image_TZYXC, channels_spots, thresholds,
-                    yx_spot_size_in_px, z_spot_size_in_px, list_voxels,
+                    yx_spot_size_in_px, z_spot_size_in_px, scene_voxels,
                     max_spots_for_threshold,
                     save_plot_prefix=(tmp_image_dir / 'threshold_elbow')
                     if any(t is None for t in thresholds) else None,
                     threshold_sensitivity=threshold_sensitivity,
                     threshold_method=threshold_method,
+                    mask_cytosol=mask_cyto,
+                    use_maximum_projection=use_maximum_projection,
+                    use_log_filter_for_spot_detection=use_log_filter_for_spot_detection,
+                    return_reference_thresholds=True,
                 )
                 thresholds_per_image[str(name)] = [float(t) for t in resolved_thresholds]
                 print(f"    thresholds: "
@@ -2025,7 +2178,7 @@ def pipeline_multicell_spot_detection(
                 df_spots, df_cells, _thr_echo = detect_and_quantify(
                     image_TZYXC, mask_cyto, mask_nuc, mask_cno,
                     channels_spots, channel_cytosol, channel_nucleus,
-                    list_voxels, yx_spot_size_in_px, z_spot_size_in_px,
+                    scene_voxels, yx_spot_size_in_px, z_spot_size_in_px,
                     cluster_radius_nm, maximum_spots_cluster,
                     resolved_thresholds, use_maximum_projection,
                     use_log_filter_for_spot_detection,
@@ -2035,6 +2188,9 @@ def pipeline_multicell_spot_detection(
                     decompose_beta=decompose_beta,
                     decompose_gamma=decompose_gamma,
                     min_spots_per_cluster=min_spots_per_cluster,
+                    reference_threshold=reference_thresholds,
+                    fast_gaussian_fit=fast_gaussian_fit,
+                    snr_method=snr_method,
                 )
                 print(f"    detected {len(df_spots)} spots "
                       f"across {len(df_cells)} cells")
@@ -2059,7 +2215,7 @@ def pipeline_multicell_spot_detection(
                 # --- Per-cell crops and galleries (to temp dir) ---
                 image_extra_pages = []
                 image_cell_dir = None
-                pixel_size_um = pixel_xy_nm / 1000.0
+                pixel_size_um = scene_pixel_xy_nm / 1000.0
 
                 # Render per-cell crops only when explicitly requested
                 if save_per_cell_crops:

@@ -238,10 +238,14 @@ def cache_model(model_name: str, force_download: bool = False) -> str:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     cached_file = get_cached_model_path(model_name)
     
+    expected_hash = MODEL_SHA256.get(model_name)
+    if not expected_hash:
+        raise ValueError(f"Missing pinned SHA-256 digest for model '{model_name}'.")
+
     if (
         not cached_file.exists()
         or force_download
-        or (model_name in MODEL_SHA256 and not verify_model_integrity(model_name))
+        or not verify_model_integrity(model_name)
     ):
         url = MODEL_URLS[model_name]
         logger.info(f"Downloading model '{model_name}' from {url}")
@@ -252,7 +256,7 @@ def cache_model(model_name: str, force_download: bool = False) -> str:
                 url,
                 str(cached_file),
                 progress=True,
-                expected_sha256=MODEL_SHA256.get(model_name),
+                expected_sha256=expected_hash,
             )
         except (HTTPError, URLError) as e:
             raise RuntimeError(

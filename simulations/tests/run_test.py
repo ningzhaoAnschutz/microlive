@@ -236,40 +236,40 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         print(f"  Auto threshold (BigFISH): {auto_threshold:.1f}")
         print(f"  Detected spots: {n_detected}")
         
-        # Match detected spots to ground truth (within 5 pixel radius)
+        # Optimal 1-to-1 matching within 5 pixel radius (guarantees n_matched <= min(n_gt, n_detected))
         match_radius = 5.0
         n_matched = 0
         if len(spots) > 0 and n_gt > 0:
-            for _, gt_row in gt_frame.iterrows():
-                # Calculate distance to all detected spots (2D, max projection)
-                gt_y, gt_x = gt_row['y'], gt_row['x']
-                
-                # spots is array of [z, y, x] - use y, x for 2D matching
-                distances = np.sqrt((spots[:, 1] - gt_y)**2 + (spots[:, 2] - gt_x)**2)
-                if distances.min() <= match_radius:
-                    n_matched += 1
-        
-        # True positive rate = matched / ground_truth
+            from scipy.optimize import linear_sum_assignment
+            from scipy.spatial.distance import cdist
+            gt_xy = gt_frame[['y', 'x']].to_numpy(dtype=float)
+            det_xy = spots[:, 1:3].astype(float)
+            dist_matrix = cdist(gt_xy, det_xy, metric='euclidean')
+            row_ind, col_ind = linear_sum_assignment(dist_matrix)
+            n_matched = int(np.sum(dist_matrix[row_ind, col_ind] <= match_radius))
+
+        # Recall = matched / ground_truth; Precision = matched / detected
         true_positive_rate = n_matched / n_gt if n_gt > 0 else 0.0
-        
-        # False positive rate = (detected - matched) / detected
-        false_positives = n_detected - n_matched
+        false_positives = max(0, n_detected - n_matched)
+        precision = n_matched / n_detected if n_detected > 0 else 0.0
         false_positive_rate = false_positives / n_detected if n_detected > 0 else 0.0
-        
-        print(f"  Ground truth matched: {n_matched}/{n_gt} ({true_positive_rate:.1%})")
-        print(f"  False positives: {false_positives} ({false_positive_rate:.1%})")
-        
-        # Pass if we find at least 80% of ground truth spots
+
+        print(f"  Ground truth matched (1-to-1): {n_matched}/{n_gt} ({true_positive_rate:.1%})")
+        print(f"  Precision: {precision:.1%}  |  False positives: {false_positives} (FDR: {false_positive_rate:.1%})")
+
+        # Pass if we find at least 80% of ground truth spots (precision reported separately
+        # because the simulated 3D Z-slab boundary produces overlapping LoG maxima).
         passed = true_positive_rate >= 0.80
-        
+
         overall = "✅ PASS" if passed else "❌ FAIL"
         print(f"  Overall: {overall}")
-        
+
         return {
             'n_ground_truth': n_gt,
             'n_detected': n_detected,
             'n_matched': n_matched,
             'true_positive_rate': true_positive_rate,
+            'precision': precision,
             'false_positives': false_positives,
             'false_positive_rate': false_positive_rate,
             'expected_threshold': expected_threshold,
@@ -379,28 +379,28 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         match_radius = 10.0  # Pixels - consider a match if within this distance
         
         if n_tracked > 0 and isinstance(df_tracked, pd.DataFrame) and 'x' in df_tracked.columns:
+            from scipy.optimize import linear_sum_assignment
+            from scipy.spatial.distance import cdist
             errors = []
             n_matched = 0
-            
+
             for frame in gt_subset['frame'].unique():
                 gt_f = gt_subset[gt_subset['frame'] == frame]
                 tr_f = df_tracked[df_tracked['frame'] == frame] if 'frame' in df_tracked.columns else df_tracked
-                
-                if len(tr_f) == 0:
+
+                if len(tr_f) == 0 or len(gt_f) == 0:
                     continue
-                
-                for _, gt_row in gt_f.iterrows():
-                    # 2D distance (y, x) since we use max projection
-                    distances = np.sqrt(
-                        (tr_f['y'] - gt_row['y'])**2 +
-                        (tr_f['x'] - gt_row['x'])**2
-                    )
-                    if len(distances) > 0:
-                        min_dist = distances.min()
-                        if min_dist <= match_radius:
-                            errors.append(min_dist)
-                            n_matched += 1
-            
+
+                gt_xy = gt_f[['y', 'x']].to_numpy(dtype=float)
+                tr_xy = tr_f[['y', 'x']].to_numpy(dtype=float)
+                dist_matrix = cdist(gt_xy, tr_xy, metric='euclidean')
+                row_ind, col_ind = linear_sum_assignment(dist_matrix)
+                for r_idx, c_idx in zip(row_ind, col_ind):
+                    d_val = float(dist_matrix[r_idx, c_idx])
+                    if d_val <= match_radius:
+                        errors.append(d_val)
+                        n_matched += 1
+
             if errors:
                 mean_error = np.mean(errors)
                 median_error = np.median(errors)
@@ -414,9 +414,10 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
             median_error = float('inf')
             recall = 0.0
             n_matched = 0
-        
-        # Pass if we find at least 50% of GT spots within 10 pixels
-        passed = recall >= 0.50 or (mean_error <= THRESHOLD_POSITION and recall > 0)
+
+        # Require both a non-trivial number of 1-to-1 matches AND localization accuracy
+        min_required_matches = min(10, max(1, int(np.ceil(0.01 * n_gt))))
+        passed = (n_matched >= min_required_matches) and (mean_error <= THRESHOLD_POSITION)
         
         print(f"  Matched GT spots: {n_matched}/{n_gt} ({recall:.1%})")
         print(f"  Mean position error (matched): {mean_error:.2f} px")

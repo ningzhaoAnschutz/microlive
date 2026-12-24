@@ -83,7 +83,9 @@ def pipeline_particle_tracking(
     results_folder_path=None,
     calculate_MSD=True,
     calculate_correlations=True,
-    link_particles=True
+    link_particles=True,
+    fast_gaussian_fit=False,
+    snr_method='disk_doughnut',
 ):
     """Execute the complete particle tracking pipeline on LIF microscopy data.
 
@@ -344,6 +346,8 @@ def pipeline_particle_tracking(
             calculate_correlations=calculate_correlations,
             save_croparray=save_croparray,
             link_particles=link_particles,
+            fast_gaussian_fit=fast_gaussian_fit,
+            snr_method=snr_method,
         )
 
         return df, [df], [masks], [image], [diffusion_coefficient]
@@ -394,7 +398,9 @@ def process_single_image(
     results_folder_path=None,
     calculate_MSD=True,
     calculate_correlations=True,
-    link_particles=True
+    link_particles=True,
+    fast_gaussian_fit=False,
+    snr_method='disk_doughnut',
 ):
     """Process a single image through the complete particle tracking workflow.
 
@@ -586,7 +592,7 @@ def process_single_image(
     plot_name_threshold = results_folder.joinpath('threshold_spot_detection.png')
 
     if particle_detection_threshold is None:
-        starting_threshold = mi.Utilities().calculate_threshold_for_spot_detection(
+        auto_log_thresholds = mi.Utilities().calculate_threshold_for_spot_detection(
             corrected_image,
             list_spot_size_px,
             list_voxels,
@@ -595,8 +601,33 @@ def process_single_image(
             show_plot=show_plot,
             plot_name=plot_name_threshold
         )
+        if not use_maximum_projection:
+            starting_threshold = [None] * len(channels_spots)
+            ref_thresholds = [float(t) for t in auto_log_thresholds]
+        else:
+            voxel_z, voxel_yx = list_voxels[0], list_voxels[1]
+            spot_radius_px = mi.detection.get_object_radius_pixel(
+                voxel_size_nm=(voxel_z, voxel_yx, voxel_yx),
+                object_radius_nm=(
+                    voxel_z * (z_spot_size_in_px // 2),
+                    voxel_yx * (yx_spot_size_in_px // 2),
+                    voxel_yx * (yx_spot_size_in_px // 2),
+                ),
+                ndim=3,
+            )
+            starting_threshold = []
+            for ch, thr_log in zip(channels_spots, auto_log_thresholds):
+                ch_img = corrected_image[0, :, :, :, ch]
+                img_2d = np.max(ch_img, axis=0)
+                bg_raw = mi.AutoThreshold.estimate_background_raw(img_2d, mask=masks)
+                gain_3d = mi.AutoThreshold.compute_psf_gain(
+                    spot_radius_px, diameter=yx_spot_size_in_px, is_3d=True, image_dtype=ch_img.dtype
+                )
+                starting_threshold.append(float(bg_raw + max(0.0, float(thr_log)) / gain_3d))
+            ref_thresholds = None
     else:
         starting_threshold = [particle_detection_threshold] * len(channels_spots)
+        ref_thresholds = None
 
     # Run particle tracking
     try:
@@ -610,12 +641,16 @@ def process_single_image(
             channels_nucleus=channels_nucleus,
             min_length_trajectory=min_length_trajectory,
             threshold_for_spot_detection=starting_threshold,
+            reference_threshold=ref_thresholds,
             yx_spot_size_in_px=yx_spot_size_in_px,
             z_spot_size_in_px=z_spot_size_in_px,
             maximum_spots_cluster=maximum_spots_cluster,
             cluster_radius_nm=cluster_radius_nm,
             separate_clusters_and_spots=separate_clusters_and_spots,
             maximum_range_search_pixels=maximum_range_search_pixels,
+            use_maximum_projection=use_maximum_projection,
+            fast_gaussian_fit=fast_gaussian_fit,
+            snr_method=snr_method,
             link_particles=link_particles,
         ).run()
     except Exception as e:
@@ -666,18 +701,20 @@ def process_single_image(
         show_plot=show_plot,
     )
 
-    # Remove tracks with low SNR in the tracking channel
-    if MINIMAL_SNR is not None:
-        array_selected_field = mi.Utilities().df_trajectories_to_array(
-            dataframe=df_tracking,
-            selected_field=f'{selected_field}_ch_{channels_spots[0]}',
-            fill_value='nans'
-        )
-        mean_snr = np.nanmean(array_selected_field, axis=1)
-        indices_low_quality_tracks = np.where(mean_snr < MINIMAL_SNR)[0]
-        df_tracking = df_tracking[~df_tracking['particle'].isin(indices_low_quality_tracks)]
-        df_tracking = df_tracking.reset_index(drop=True)
-        df_tracking['particle'] = df_tracking.groupby('particle').ngroup()
+    # Remove tracks with low mean SNR in the tracking channel using composite track keys
+    if MINIMAL_SNR is not None and not df_tracking.empty:
+        snr_col = f'snr_ch_{channels_spots[0]}'
+        track_keys = mi.Utilities()._build_unique_particle_series(df_tracking)
+        mean_snr_per_row = df_tracking.groupby(track_keys, sort=False)[snr_col].transform('mean')
+        df_tracking = df_tracking[mean_snr_per_row >= MINIMAL_SNR].reset_index(drop=True)
+        if not df_tracking.empty:
+            group_cols = [c for c in ('cell_id', 'spot_type') if c in df_tracking.columns]
+            if group_cols:
+                df_tracking['particle'] = df_tracking.groupby(group_cols, sort=False)['particle'].transform(
+                    lambda s: pd.factorize(s)[0]
+                )
+            else:
+                df_tracking['particle'] = pd.factorize(df_tracking['particle'])[0]
 
     # Plot image intensity histogram
     mean_image_yxc = np.mean(corrected_image, axis=(0, 1))

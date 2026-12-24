@@ -634,7 +634,8 @@ __init__(image, channels_spots, list_voxels, channels_cytosol,
          neighbor_strategy='KDTree', generate_random_particles=False,
          number_of_random_particles_trajectories=None, step_size_in_sec=1.0,
          fast_gaussian_fit=False, verbose=False, use_fixed_threshold=True,
-         snr_method='disk_doughnut', random_seed=None)
+         snr_method='disk_doughnut', random_seed=None,
+         reference_threshold=None)
 ```
 
 **Methods:** `run()`
@@ -737,7 +738,7 @@ __init__(df, list_spot_type_to_compare=[0, 1], time_point=0,
          threshold_intensity_0=0, threshold_intensity_1=0,
          threshold_distance=2, show_plot=False, voxel_size_z=None,
          psf_z=None, voxel_size_yx=None, psf_yx=None,
-         report_codetected_spots_in_both_channels=False)
+         report_codetected_spots_in_both_channels=False, use_3d=None)
 ```
 
 **Methods:** `extract_spot_classification_from_df()`
@@ -923,7 +924,7 @@ Top-level batch runner. Discovers images in `data_folder_path`, calls
 Key parameters: `channels_spots`, `channels_cytosol`, `channels_nucleus`,
 `min_length_trajectory`, `yx_spot_size_in_px`, `z_spot_size_in_px`,
 `apply_photobleaching_correction`, `calculate_MSD`, `calculate_correlations`,
-`results_folder_path`.
+`results_folder_path`, `fast_gaussian_fit=False`, `snr_method='disk_doughnut'`.
 
 #### `process_single_image(...)`
 
@@ -965,7 +966,7 @@ FRAP analysis pipeline. See source for full function list.
 
 | Function | Description |
 | --- | --- |
-| `pipeline_folding_efficiency(...)` | Full folding-efficiency pipeline |
+| `pipeline_folding_efficiency(...)` | Full folding-efficiency pipeline (`snr_method='peak'`, `fast_gaussian_fit=False`) |
 | `metadata_folding_efficiency(...)` | Write pipeline metadata record |
 
 ---
@@ -976,7 +977,7 @@ Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
 
 | Function | Description |
 | --- | --- |
-| `pipeline_multicell_spot_detection(...)` | Segment cells (Cellpose), detect 3-D spots/clusters (BigFISH), and export CSVs, plots, masks, and PDF reports |
+| `pipeline_multicell_spot_detection(...)` | Segment cells (Cellpose), detect 3-D spots/clusters (BigFISH), and export CSVs, plots, masks, and PDF reports (`fast_gaussian_fit=False`, `snr_method='disk_doughnut'`) |
 
 ---
 

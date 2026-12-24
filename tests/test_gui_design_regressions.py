@@ -2232,3 +2232,133 @@ def test_p0_segmentation_source_isolation_and_metadata_provenance(
     assert "Threshold Units......................... raw_intensity" in text
     assert "SNR Method.............................. disk_doughnut" in text
     assert "Using Photobleaching Corrected Image.... No" in text
+
+
+def test_audit_regressions_crop_cancel_scene_fail_reg_and_verify(
+    design_window, tmp_path, monkeypatch
+):
+    """BUG-02, BUG-03, BUG-05, BUG-08, BUG-09, BUG-11, BUG-18, BUG-20, BUG-22 GUI regressions."""
+    from PyQt5.QtWidgets import QCheckBox, QInputDialog, QMessageBox
+    import tifffile
+
+    win = design_window
+    warnings_seen = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: warnings_seen.append(a[1] if len(a) > 1 else ""))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **kw: warnings_seen.append(a[1] if len(a) > 1 else ""))
+
+    # BUG-02: frame-range clear removes manual verification checkboxes and blocks stale CSV/PNG export
+    win.verify_visual_checkboxes = [QCheckBox("Spot 1"), QCheckBox("Spot 2")]
+    win.verify_visual_checkboxes[0].setChecked(True)
+    win.colocalization_results = {"ch1_index": 0, "ch2_index": 1, "method": "ML"}
+    win._verify_visual_sorted_crop = np.zeros((11, 11, 2), dtype=np.float32)
+    win.clear_frame_range_results_without_reset()
+    assert win.verify_visual_checkboxes == []
+    assert win._verify_visual_sorted_crop is None
+    manual_csv = tmp_path / "stale_manual.csv"
+    win._export_manual_colocalization_data_to_csv(manual_csv)
+    assert not manual_csv.exists()
+
+    # BUG-03: metadata dialog Cancel aborts load_tif_image without overwriting prior calibration
+    win.voxel_yx_nm = 130.0
+    win.time_interval_value = 2.0
+    uncal_path = tmp_path / "uncalibrated_synthetic.tif"
+    tifffile.imwrite(
+        uncal_path,
+        np.zeros((3, 1, 16, 16), dtype=np.uint16),
+        ome=True,
+        photometric="minisblack",
+        metadata={"axes": "TZYX"},
+    )
+    monkeypatch.setattr(QInputDialog, "getDouble", lambda *a, **kw: (999.0, False))
+    res_cancel = win.load_tif_image(str(uncal_path))
+    assert res_cancel == "cancelled"
+    assert win.voxel_yx_nm == 130.0
+    assert win.time_interval_value == 2.0
+
+    # BUG-05: failed LIF scene read resets cleanly to empty state (no mixed metadata or stale tracking)
+    class _FailReader:
+        def read_scene(self, idx):
+            raise RuntimeError("corrupt synthetic scene")
+
+    win.loaded_lif_files["/fake.lif"] = (
+        _FailReader(), ["s0"], 0.13, 0.30, ["Ch0"], 1, [5.0], 16, [[488]], [[10]], [[(500, 550)]]
+    )
+    win.df_tracking = pd.DataFrame([{"frame": 0, "particle": 0, "x": 1, "y": 1, "z": 0}])
+    assert win.load_lif_image("/fake.lif", 0) is False
+    assert win.image_stack is None
+    assert win.voxel_yx_nm is None
+    assert win.time_interval_value is None
+    assert win.df_tracking.empty
+
+    # BUG-08: float32 [0, 1] Auto threshold preserves fractional value (does not floor to 1.0)
+    yy, xx = np.mgrid[0:48, 0:64]
+    p_field = np.exp(-((yy - 24) ** 2 + (xx - 16) ** 2) / 8.0) + np.exp(-((yy - 24) ** 2 + (xx - 48) ** 2) / 8.0)
+    vol_f = np.repeat((0.1 + 0.4 * p_field).astype(np.float32)[None, None, :, :, None], 4, axis=0)
+    win.image_stack = vol_f
+    win.source_image_stack = vol_f
+    win.total_frames = 4
+    win.current_frame = 0
+    win.current_channel = 0
+    win.voxel_yx_nm = 130.0
+    win.voxel_z_nm = 300.0
+    win.use_maximum_projection = True
+    win.yx_spot_size_in_px = 5
+    win.z_spot_size_in_px = 2
+    win.on_auto_threshold_clicked()
+    assert win.user_selected_threshold is not None
+    assert 0.1 < win.user_selected_threshold < 1.0
+
+    # BUG-20: unset threshold aborts Preview, Detect All, and Tracking uniformly
+    win.user_selected_threshold = None
+    before_warn = len(warnings_seen)
+    win.detect_spots_in_current_frame()
+    win.detect_spots_all_frames()
+    win.perform_particle_tracking()
+    assert len(warnings_seen) == before_warn + 3
+
+    # BUG-09: model_ML=None fails loudly in _compute_coloc_flags
+    import microlive.gui.app as gui_app
+    monkeypatch.setattr(gui_app, "model_ML", None)
+    with pytest.raises(FileNotFoundError, match="unavailable"):
+        win._compute_coloc_flags(np.zeros((11, 11, 2), dtype=np.float32), 11, 1, "ML", 0.5)
+
+    # BUG-11: remove_registration invalidates masks, photobleaching, tracking, and bumps generation
+    gen0 = win._registration_generation
+    win.registered_image = vol_f
+    win.corrected_image = vol_f
+    win.photobleaching_calculated = True
+    win.cellpose_masks_cyto = np.ones((48, 64), dtype=np.uint16)
+    win.df_tracking = pd.DataFrame([{"frame": 0, "particle": 0, "x": 10, "y": 10, "z": 0}])
+    win.remove_registration(confirm=False)
+    assert win.registered_image is None
+    assert win.corrected_image is None
+    assert win.cellpose_masks_cyto is None
+    assert win.df_tracking.empty
+    assert win._registration_generation == gen0 + 1
+
+    # BUG-18 & BUG-22: Verify Distance resolves recorded MIP source and isolates cell/frame flags
+    vol_z = np.zeros((2, 3, 48, 64, 2), dtype=np.float32)
+    vol_z[0, 2, 24, 16, 0] = 100.0
+    win.image_stack = vol_z
+    win.registered_image = None
+    win.corrected_image = None
+    win.tracking_parameters_per_channel = {
+        0: {"actual_image_source": "original", "use_maximum_projection": True}
+    }
+    win.df_tracking = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 0, "unique_particle": "0_0_0", "frame": 0, "z": 0, "y": 24, "x": 16, "is_colocalized_distance": True},
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 1, "unique_particle": "0_0_1", "frame": 1, "z": 0, "y": 24, "x": 16, "is_colocalized_distance": False},
+        {"image_id": 0, "cell_id": 0, "spot_type": 1, "particle": 0, "unique_particle": "0_1_0", "frame": 0, "z": 0, "y": 24, "x": 16, "is_colocalized_distance": True},
+        {"image_id": 0, "cell_id": 1, "spot_type": 1, "particle": 0, "unique_particle": "1_1_0", "frame": 1, "z": 0, "y": 24, "x": 16, "is_colocalized_distance": False},
+    ])
+    win.distance_coloc_results = {
+        "channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0,
+        "threshold_distance_nm": 260.0, "use_3d": False, "cell_selection": 0,
+    }
+    win.populate_verify_distance()
+    sorted_pids = list(win._verify_distance_particle_ids)
+    assert sorted_pids[0] == "0_0_0"
+    assert np.isfinite(win.verify_distance_values[0])
+    assert not np.isfinite(win.verify_distance_values[1])
+

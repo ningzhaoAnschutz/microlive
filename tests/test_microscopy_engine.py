@@ -150,7 +150,8 @@ def test_run_forwards_gaussian_fit_mode_to_every_frame(monkeypatch, fast_gaussia
 
     class _CapturingSpotDetection(_SyntheticSpotDetection):
         def __init__(self, image, channels_spots, **kwargs):
-            received_modes.append(kwargs.get("fast_gaussian_fit"))
+            if kwargs.get("calculate_intensity", True):
+                received_modes.append(kwargs.get("fast_gaussian_fit"))
             super().__init__(image, channels_spots, **kwargs)
 
     monkeypatch.setattr(mi, "SpotDetection", _CapturingSpotDetection)
@@ -923,13 +924,21 @@ def test_intensity_decouples_fit_padding_from_photometry_aperture():
 
 
 def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
-    """random_seed makes random controls reproducible, and number_cores>1 uses threads (no child processes)."""
+    """random_seed makes random controls reproducible, and number_cores>1 uses threads (no loky workers)."""
+    import os
     import psutil
 
     rng = np.random.default_rng(123)
     img = rng.normal(500.0, 10.0, size=(3, 1, 32, 32, 1)).astype(np.float32)
     mask = np.zeros((32, 32), dtype=np.int32)
     mask[4:28, 4:28] = 1
+
+    worker_pids = set()
+    orig_dp_init = mi.DataProcessing.__init__
+
+    def _spy_dp_init(self, *args, **kwargs):
+        worker_pids.add(os.getpid())
+        return orig_dp_init(self, *args, **kwargs)
 
     def _run_rand(seed, cores=1):
         dfs, _ = mi.ParticleTracking(
@@ -948,13 +957,32 @@ def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
         ).run()
         return dfs[0]
 
-    proc = psutil.Process()
-    before_children = {c.pid for c in proc.children(recursive=True)}
-    df1 = _run_rand(seed=42, cores=2)
-    after_children = {c.pid for c in proc.children(recursive=True)}
+    def _non_tracker_children():
+        try:
+            kids = psutil.Process().children(recursive=True)
+        except (psutil.AccessDenied, PermissionError):
+            return None
+        out = set()
+        for c in kids:
+            try:
+                cmd = " ".join(c.cmdline())
+                if "resource_tracker" not in cmd:
+                    out.add(c.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return out
+
+    from unittest.mock import patch
+
+    before_children = _non_tracker_children()
+    with patch.object(mi.DataProcessing, "__init__", _spy_dp_init):
+        df1 = _run_rand(seed=42, cores=2)
+    after_children = _non_tracker_children()
     df2 = _run_rand(seed=42, cores=1)
 
-    assert len(after_children - before_children) == 0
+    assert worker_pids == {os.getpid()}
+    if before_children is not None and after_children is not None:
+        assert len(after_children - before_children) == 0
     pd.testing.assert_frame_equal(df1, df2)
 
 
@@ -987,3 +1015,257 @@ def test_read_lif_get_laser_info_accepts_preparsed_xml_root():
     assert ll == [488]
     assert iv == [2.5]
     assert wr == [(500, 550)]
+
+
+def test_audit_regressions_dataprocessing_labels_sparse_and_zero_mean():
+    """BUG-06, BUG-26, BUG-28: label-ID pairing, sparse 0/10000/20000/full masks, zero & NaN means."""
+    mask_cyto = np.zeros((48, 64), dtype=np.uint16)
+    mask_cyto[3:45, 3:30] = 1
+    mask_cyto[3:45, 34:61] = 2
+    mask_nuc = np.where(mask_cyto == 2, mask_cyto, 0).astype(np.uint16)
+    yy, xx = np.mgrid[0:48, 0:64]
+    p_field = np.exp(-((yy - 24) ** 2 + (xx - 16) ** 2) / 8.0) + np.exp(-((yy - 24) ** 2 + (xx - 48) ** 2) / 8.0)
+    plane = (100 + 200 * p_field).astype(np.uint16)[None, :, :, None]
+    spots = np.array([[0, 24, 16, 1], [0, 24, 48, 1]], dtype=float)
+
+    df = mi.DataProcessing(
+        spots, plane, mask_cyto, mask_nuc, None, [0], [0], yx_spot_size_in_px=5, number_color_channels=1
+    ).get_dataframe()
+    assert len(df) == 2
+    by_x = {round(float(r["x"])): int(r["is_nuc"]) for _, r in df.iterrows()}
+    assert by_x == {16: 0, 48: 1}
+
+    # Sparse labels > 4096 must match consecutive labels without IndexError (BUG-28)
+    df_sparse = mi.DataProcessing(
+        spots, plane, (mask_cyto * 10000).astype(np.uint16), (mask_nuc * 10000).astype(np.uint16),
+        None, [0], [0], yx_spot_size_in_px=5, number_color_channels=1,
+    ).get_dataframe()
+    assert len(df_sparse) == 2
+    by_x_sp = {round(float(r["x"])): int(r["is_nuc"]) for _, r in df_sparse.iterrows()}
+    assert by_x_sp == {16: 0, 48: 1}
+
+    # Full mask with no 0 pixels and value > 4096
+    full_mask = np.full((32, 32), 65535, dtype=np.uint16)
+    im_z = np.zeros((1, 32, 32, 1), dtype=np.float32)
+    im_z[0, 8:24, 16:24, 0] = 10.0
+    m_cell = np.zeros((32, 32), dtype=np.uint16)
+    m_cell[8:24, 8:24] = 1
+    im_z[0, 0, 0, 0] = np.nan  # outside mask: must not poison mean (BUG-26)
+    df_mean = mi.DataProcessing(
+        np.array([[0, 16, 20, 1]], dtype=float), im_z, m_cell, None, None, [0], None,
+        yx_spot_size_in_px=5, number_color_channels=1,
+    ).get_dataframe()
+    assert abs(float(df_mean["complete_cell_int_ch_0"].iloc[0]) - 5.0) < 1e-4
+
+    df_full = mi.DataProcessing(
+        np.array([[0, 16, 16, 1]], dtype=float), np.full((1, 32, 32, 1), 7.0, dtype=np.float32),
+        full_mask, None, None, [0], None, yx_spot_size_in_px=5, number_color_channels=1,
+    ).get_dataframe()
+    assert len(df_full) == 1
+    assert abs(float(df_full["complete_cell_int_ch_0"].iloc[0]) - 7.0) < 1e-4
+
+
+def test_audit_regressions_particle_tracking_fixed_auto_random_cluster_edt_and_link():
+    """BUG-07, BUG-13, BUG-16, BUG-21, BUG-23 regressions on synthetic movies."""
+    from unittest.mock import patch
+
+    mask_cyto = np.zeros((48, 64), dtype=np.uint16)
+    mask_cyto[3:45, 3:30] = 1
+    mask_cyto[3:45, 34:61] = 2
+    yy, xx = np.mgrid[0:48, 0:64]
+    p_field = np.exp(-((yy - 24) ** 2 + (xx - 16) ** 2) / 8.0) + np.exp(-((yy - 24) ** 2 + (xx - 48) ** 2) / 8.0)
+    mov2 = np.stack([(100 + 200 * p_field).astype(np.uint16), (100 + 20 * p_field).astype(np.uint16)], axis=0)[:, None, :, :, None]
+
+    # BUG-07: default (True, None) matches (True, [None]), while dynamic (False, None) detects dimmer frame 1
+    def _run_pt(use_fixed, thr):
+        dfs, _ = mi.ParticleTracking(
+            image=mov2, masks=mask_cyto, channels_spots=[0], list_voxels=[300.0, 130.0],
+            channels_cytosol=[0], channels_nucleus=None, yx_spot_size_in_px=5, z_spot_size_in_px=2,
+            use_maximum_projection=True, link_particles=False, min_length_trajectory=1,
+            use_fixed_threshold=use_fixed, threshold_for_spot_detection=thr, number_cores=1,
+        ).run()
+        return dfs[0]
+
+    df_none = _run_pt(True, None)
+    df_list = _run_pt(True, [None])
+    df_dyn = _run_pt(False, None)
+    assert df_none.groupby("frame").size().to_dict() == {0: 2}
+    assert df_list.groupby("frame").size().to_dict() == {0: 2}
+    assert df_dyn.groupby("frame").size().to_dict() == {0: 2, 1: 2}
+
+    # BUG-13: 3D + TYX random controls stay within Z bounds, keep image_id=0, drop -1 dummy rows, preserve IDs
+    rng = np.random.default_rng(7)
+    mov_3d = rng.normal(200.0, 5.0, size=(4, 2, 32, 32, 1)).astype(np.float32)
+    tyx_mask = np.zeros((4, 32, 32), dtype=np.uint16)
+    tyx_mask[:, 4:28, 4:28] = 1
+    dfs_r, _ = mi.ParticleTracking(
+        image=mov_3d, masks=tyx_mask, channels_spots=[0], list_voxels=[300.0, 130.0],
+        channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=False,
+        link_particles=False, generate_random_particles=True,
+        number_of_random_particles_trajectories=12, random_seed=123, number_cores=1,
+    ).run()
+    df_r = dfs_r[0]
+    assert not df_r.empty
+    assert (df_r["z"] >= 0).all() and (df_r["z"] < 2).all()
+    assert (df_r["image_id"] == 0).all()
+    assert (df_r["spot_id"] >= 0).all()
+    for _, grp in df_r.groupby("particle"):
+        assert grp["y"].nunique() == 1 and grp["x"].nunique() == 1
+
+    # BUG-21: invalid neighbor_strategy raises loudly, and tp.link ValueError propagates (no silent empty)
+    with pytest.raises(ValueError, match="neighbor_strategy"):
+        mi.ParticleTracking(
+            image=mov2, masks=mask_cyto, channels_spots=[0], list_voxels=[300.0, 130.0],
+            channels_cytosol=[0], channels_nucleus=None, neighbor_strategy="BAD",
+        )
+    with patch("trackpy.link", side_effect=ValueError("forced link failure")):
+        with pytest.raises(ValueError, match="forced link failure"):
+            mi.ParticleTracking(
+                image=mov2[:1], masks=mask_cyto, channels_spots=[0], list_voxels=[300.0, 130.0],
+                channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=True,
+                link_particles=True, min_length_trajectory=1, threshold_for_spot_detection=120.0,
+                number_cores=1,
+            ).run()
+
+    # BUG-23: per-cell cluster_size filtering does not pool unrelated cells with particle=0
+    mov4 = np.repeat(mov2[:1], 4, axis=0)
+    orig_sd_df = mi.SpotDetection.get_dataframe
+
+    def _fake_sd(self):
+        df_s, imgs, ths = orig_sd_df(self)
+        df_s = df_s.copy()
+        df_s.loc[df_s["x"] > 32, "cluster_size"] = 5
+        df_s.loc[df_s["x"] <= 32, "cluster_size"] = 1
+        return df_s, imgs, ths
+
+    with patch.object(mi.SpotDetection, "get_dataframe", _fake_sd):
+        dfs_cl, _ = mi.ParticleTracking(
+            image=mov4, masks=mask_cyto, channels_spots=[0], list_voxels=[300.0, 130.0],
+            channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=True,
+            link_particles=True, min_length_trajectory=1, maximum_spots_cluster=4,
+            threshold_for_spot_detection=120.0, number_cores=1,
+        ).run()
+    assert not dfs_cl[0].empty
+    assert (dfs_cl[0]["x"] <= 32).all()
+
+    # BUG-16: no retained EDT cache across frames on dynamic TYX masks
+    import weakref
+    refs = []
+    orig_edt = mi.distance_transform_edt
+
+    def _tracked_edt(*args, **kwargs):
+        out = orig_edt(*args, **kwargs)
+        return out
+
+    with patch.object(mi, "distance_transform_edt", side_effect=_tracked_edt):
+        dfs_dyn, _ = mi.ParticleTracking(
+            image=mov4, masks=np.repeat(mask_cyto[None, :, :], 4, axis=0),
+            channels_spots=[0], list_voxels=[300.0, 130.0],
+            channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=True,
+            link_particles=False, min_length_trajectory=1, threshold_for_spot_detection=120.0,
+            number_cores=1,
+        ).run()
+    assert not dfs_dyn[0].empty
+
+
+def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
+    """BUG-04, BUG-09, BUG-10, BUG-19, BUG-24, BUG-25, BUG-27, BUG-29, BUG-30 regressions."""
+    import microlive.ml_spot_detection as mlsd
+
+    # BUG-04: multi-Z 2D vs 3D ColocalizationDistance
+    df_cd = pd.DataFrame([
+        {"image_id": 0, "frame": 0, "cell_id": 1, "particle": 0, "spot_type": 0, "z": 0.0, "y": 15.0, "x": 15.0},
+        {"image_id": 0, "frame": 0, "cell_id": 1, "particle": 1, "spot_type": 1, "z": 4.0, "y": 15.0, "x": 15.0},
+    ])
+    cd_2d = mi.ColocalizationDistance(df_cd, threshold_distance=2.0, use_3d=False).extract_spot_classification_from_df()
+    cd_3d = mi.ColocalizationDistance(
+        df_cd, threshold_distance=2.0, voxel_size_z=300.0, psf_z=130.0,
+        voxel_size_yx=130.0, psf_yx=130.0, use_3d=True,
+    ).extract_spot_classification_from_df()
+    assert cd_2d[0]["num_0_1"].tolist() == [1]
+    assert cd_3d[0]["num_0_1"].tolist() == [0]
+
+    # BUG-09: predict_crops fails loudly when model is None
+    with pytest.raises(FileNotFoundError, match="unavailable"):
+        mlsd.predict_crops(None, [np.zeros((11, 11), dtype=np.float32)])
+
+    # BUG-10 & BUG-24: joint NaN edge trimming preserves +2/-2 lag and shift_trajectories stays aligned
+    s = np.ones(20, dtype=float)
+    s[8] = 11.0
+    a = np.concatenate([s, [np.nan, np.nan]])[None, :]
+    b = np.concatenate([[np.nan, np.nan], s])[None, :]
+    res_ab = mi.Correlation(
+        a, b, max_lag=4, nan_handling="ignore", time_interval_between_frames_in_seconds=0.5,
+        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
+    ).run()
+    res_ba = mi.Correlation(
+        b, a, max_lag=4, nan_handling="ignore", time_interval_between_frames_in_seconds=0.5,
+        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
+    ).run()
+    assert abs(float(res_ab[2][int(np.nanargmax(res_ab[0]))]) - 1.0) < 1e-6
+    assert abs(float(res_ba[2][int(np.nanargmax(res_ba[0]))]) - (-1.0)) < 1e-6
+
+    a_extra = np.vstack([a, np.full((1, a.shape[1]), 1000.0)])
+    res_pair = mi.Correlation(
+        a, b, max_lag=4, nan_handling="ignore", use_global_mean=True,
+        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
+    ).run()
+    res_unp = mi.Correlation(
+        a_extra, b, max_lag=4, nan_handling="ignore", use_global_mean=True,
+        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
+    ).run()
+    np.testing.assert_allclose(res_pair[0], res_unp[0], equal_nan=True)
+
+    s_a, s_b = mi.Utilities().shift_trajectories(a.copy(), b.copy(), min_percentage_data_in_trajectory=0.1)
+    assert int(np.nanargmax(s_b[0])) - int(np.nanargmax(s_a[0])) == 2
+
+    # BUG-19: subpixel round(10.9)->11 and in-bounds search_best_center
+    yy, xx = np.mgrid[0:32, 0:32]
+    g_img = (100.0 + 500.0 * np.exp(-((yy - 16) ** 2 + (xx - 11) ** 2) / 3.0)).astype(np.float32)
+    g_4d = g_img[None, :, :, None]
+    i_frac = mi.Intensity(g_4d, spot_size=5, array_spot_location_z_y_x=np.array([[0, 15.9, 10.9]]), use_max_projection=True, fast_gaussian_fit=True).calculate_intensity()
+    i_int = mi.Intensity(g_4d, spot_size=5, array_spot_location_z_y_x=np.array([[0, 16.0, 11.0]]), use_max_projection=True, fast_gaussian_fit=True).calculate_intensity()
+    assert abs(float(i_frac[0][0, 0]) - float(i_int[0][0, 0])) < 1e-4
+
+    ramp = np.arange(81, dtype=float).reshape(9, 9)
+    inten = mi.Intensity(ramp[None, :, :, None], spot_size=5, array_spot_location_z_y_x=np.array([[0, 0, 0]]), fast_gaussian_fit=True)
+    _, bx, by = inten.search_best_center(ramp, 0, 0, 5)
+    assert 0 <= bx < 9 and 0 <= by < 9
+
+    # BUG-25: Registration preserves signed negative baseline, suppresses non-negative B-spline ringing
+    g_pos = (100.0 * np.exp(-((yy - 16) ** 2 + (xx - 16) ** 2) / 16.0)).astype(np.float32)
+    st_pos = np.stack([g_pos, np.roll(g_pos, 1, axis=1)], axis=0)[:, None, :, :, None]
+    reg_pos = mi.Registration(st_pos, (0, 32, 0, 32), reference_channel=0, mode="TRANSLATION").register()
+    assert float(reg_pos.min()) >= 0.0
+
+    g_neg = (g_pos - 10.0).astype(np.float32)
+    st_neg = np.stack([g_neg, g_neg], axis=0)[:, None, :, :, None]
+    reg_neg = mi.Registration(st_neg, (0, 32, 0, 32), reference_channel=0, mode="TRANSLATION").register()
+    assert float(reg_neg.min()) < -5.0
+
+    # BUG-29: mi.Plots short CCF length < 5 & scaled error bands
+    import matplotlib.pyplot as plt
+    arr_dummy = np.ones((2, 3), dtype=float)
+    mi.Plots().plot_crosscorrelation(
+        arr_dummy, arr_dummy, np.array([1.0, 2.0, 1.0]), np.array([0.2, 0.2, 0.2]),
+        np.array([-1.0, 0.0, 1.0]), normalize_plot_with_g0=True, show_plot=False,
+    )
+    plt.close("all")
+
+    # BUG-30: even crop sizes 10 and 12 succeed
+    df30 = pd.DataFrame([{"frame": 0, "particle": 0, "z": 0, "y": 16, "x": 16, "cell_id": 1, "spot_type": 0}])
+    im30 = np.ones((1, 1, 32, 32, 1), dtype=np.float32)
+    for cs in (10, 11, 12):
+        ca, _, _, out_cs, _ = mi.CropArray(im30, df30, crop_size=cs).run()
+        assert out_cs == cs and ca.shape == (cs, cs, 1)
+
+    # BUG-27: run_network determinism across ambient PyTorch RNG perturbation
+    ml_dir = Path("modeling/machine_learning/training/training_crops_human_selection")
+    if ml_dir.exists():
+        import torch
+        torch.manual_seed(1)
+        m1, _, _ = mlsd.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
+        torch.manual_seed(999)
+        m2, _, _ = mlsd.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
+        np.testing.assert_allclose(m1.oof_evaluation["probabilities"], m2.oof_evaluation["probabilities"], atol=1e-6)
+

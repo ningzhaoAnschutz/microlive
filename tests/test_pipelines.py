@@ -6,10 +6,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pytest
 import tifffile
 from joblib import parallel_backend
 
+from microlive import microscopy as mi
 from microlive.pipelines import pipeline_FISH, pipeline_FRAP
 from microlive.pipelines.pipeline_folding_efficiency import metadata_folding_efficiency
 from microlive.pipelines.pipeline_particle_tracking import process_single_image
@@ -237,3 +239,120 @@ def test_pipeline_frap_headless_plots_and_flat_scaling(tmp_path):
         t, curve, frap_time=2, save_plot=False, show_plot=False
     )
     assert set(plt.get_fignums()) == before
+
+
+def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, monkeypatch):
+    """BUG-01, BUG-12, BUG-14, BUG-15 regressions across batch pipelines."""
+    from unittest.mock import patch
+    from microlive.pipelines import pipeline_FISH, pipeline_folding_efficiency, pipeline_particle_tracking
+
+    # BUG-01: resolve_thresholds returns LoG score directly via reference_threshold in 3D mode,
+    # and converts to raw intensity in 2D MIP mode.
+    yy, xx = np.mgrid[0:32, 0:32]
+    spot = (500.0 + 400.0 * np.exp(-((yy - 16) ** 2 + (xx - 16) ** 2) / 3.0)).astype(np.uint16)
+    vol = np.repeat(spot[None, :, :], 5, axis=0)[None, :, :, :, None]
+    mask = np.ones((32, 32), dtype=np.uint16)
+    with patch.object(mi.Utilities, "calculate_threshold_for_spot_detection", return_value=[272.0]):
+        res_3d, ref_3d = pipeline_FISH.resolve_thresholds(
+            vol, [0], [None], 5, 2, [300.0, 130.0], 2000,
+            mask_cytosol=mask, use_maximum_projection=False,
+            use_log_filter_for_spot_detection=True, return_reference_thresholds=True,
+        )
+        assert res_3d == [272.0] and ref_3d == [272.0]
+        res_2d, ref_2d = pipeline_FISH.resolve_thresholds(
+            vol, [0], [None], 5, 2, [300.0, 130.0], 2000,
+            mask_cytosol=mask, use_maximum_projection=True,
+            use_log_filter_for_spot_detection=True, return_reference_thresholds=True,
+        )
+        assert ref_2d == [None] and res_2d[0] > 500.0
+
+    # BUG-01: BigFISH propagates LoG ValueError when reference_threshold is explicitly set
+    with (
+        patch.object(mi.stack, "log_filter", side_effect=ValueError("bad sigma")),
+        pytest.raises(ValueError, match="reference_threshold"),
+    ):
+        mi.BigFISH(
+            image=vol[0], channels_spots=0, voxel_size_z=300.0, voxel_size_yx=130.0,
+            z_spot_size_in_px=2, yx_spot_size_in_px=5, reference_threshold=272.0,
+        ).detect()
+
+    # BUG-14: pipeline_FRAP fails loudly on missing custom model path and checksum failure
+    with pytest.raises(FileNotFoundError, match="Custom FRAP segmentation model not found"):
+        pipeline_FRAP.segment_image(
+            np.zeros((4, 16, 16), dtype=np.float32),
+            pretrained_model_segmentation=str(tmp_path / "missing_model.pth"),
+        )
+    monkeypatch.setattr(pipeline_FRAP, "_HAS_MODEL_DOWNLOADER", True)
+    monkeypatch.setattr(
+        pipeline_FRAP, "get_frap_nuclei_model_path",
+        lambda: (_ for _ in ()).throw(ValueError("SHA-256 mismatch")),
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        pipeline_FRAP.segment_image(
+            np.zeros((4, 16, 16), dtype=np.float32),
+            pretrained_model_segmentation="auto",
+        )
+
+    # BUG-12: pipeline_particle_tracking filters on snr_ch_0 (not spot_int_ch_0) with composite keys
+    df_tracks = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 7, "frame": 0, "x": 10, "y": 10, "z": 0, "spot_int_ch_0": 50.0, "snr_ch_0": 0.1},
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 42, "frame": 0, "x": 20, "y": 20, "z": 0, "spot_int_ch_0": 0.2, "snr_ch_0": 3.0},
+    ])
+    import tifffile
+    mask_path = tmp_path / "m.tif"
+    tifffile.imwrite(str(mask_path), np.ones((32, 32), dtype=np.uint16))
+    with (
+        patch.object(mi.ParticleTracking, "run", return_value=([df_tracks.copy()], None)),
+        patch.object(mi.Utilities, "calculate_threshold_for_spot_detection", return_value=[100.0]),
+        patch.object(mi.Plots, "plot_histograms_from_df", return_value=[1.0]),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[1.0]),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Plots, "plot_crops_properties", return_value=None),
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask, None, None)),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+    ):
+        out_df, _, _, _ = pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path, selected_image=0, channels_spots=[0],
+            show_plot=False, list_images=[vol], list_names=["synthetic"],
+            pixel_xy_um=0.13, voxel_z_um=0.30, MINIMAL_SNR=0.5,
+            calculate_MSD=False, calculate_correlations=False,
+            results_folder_path=tmp_path / "out_pt",
+        )
+    assert len(out_df) == 1
+    assert float(out_df["x"].iloc[0]) == 20.0
+
+    # BUG-15: pipeline_folding_efficiency single-frame denominator uses evaluated CropArray particle_ids
+    fold_dir = tmp_path / "results_folding" / "results_synth_cell_id_0"
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "summary").mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(str(fold_dir / "mask_synth_image_0.tif"), np.ones((32, 32), dtype=np.uint8))
+    df_fold = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 0, "frame": 0, "x": 15, "y": 15, "z": 0, "snr_ch_0": 3.0},
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 1, "frame": 1, "x": 20, "y": 20, "z": 0, "snr_ch_0": 3.0},
+    ])
+    mov_fold = np.repeat(vol, 2, axis=0)
+    monkeypatch.setattr(pipeline_folding_efficiency, "FPDF", None)
+    with (
+        patch.object(mi.Utilities, "calculate_threshold_for_spot_detection", return_value=[10.0]),
+        patch.object(mi.ParticleTracking, "run", return_value=([df_fold.copy()], None)),
+        patch.object(mi.Utilities, "is_spot_in_crop", return_value=(True, 5.0)),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[500.0]),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Plots, "plot_crops_properties", return_value=None),
+        patch.object(mi.Plots, "plot_histograms_from_df", return_value=[3.0]),
+        patch.object(mi.Plots, "plot_matrix_pair_crops", return_value=None),
+        patch.object(mi.Plots, "plot_croparray", return_value=None),
+        patch.object(pipeline_folding_efficiency, "imread", return_value=np.ones((32, 32), dtype=np.uint8)),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+    ):
+        pipeline_folding_efficiency.pipeline_folding_efficiency(
+            "synth", [mov_fold], ["scene0"], tmp_path / "synth.lif", tmp_path,
+            [2, 5], [300.0, 130.0], 2000, 0.0, 1, True, 0, 0, ["Ch0"], 11, 10,
+            tmp_path / "summary", 1.0, 0.5, 0, 300.0, [0], None, False, 5, 0, 1,
+            False, None, 0.5, False, 0.13, show_plot=False,
+        )
+    eff_df = pd.read_csv(fold_dir / "results_df_efficiency.csv")
+    assert int(eff_df["spots_ch1"].iloc[0]) == 1
+    assert abs(float(eff_df["efficiency"].iloc[0]) - 1.0) < 1e-6
+

@@ -152,6 +152,8 @@ def predict_crops(model, list_crops, threshold=0.5, batch_size=256):
         Tuple of `(flag_vector, probabilities)` where `flag_vector` is int `{0, 1}`
         and `probabilities` is float32 in `[0.0, 1.0]`.
     """
+    if model is None:
+        raise FileNotFoundError("ML spot detection model is None (weights unavailable).")
     if list_crops is None or len(list_crops) == 0:
         return np.array([], dtype=int), np.array([], dtype=np.float32)
 
@@ -365,86 +367,90 @@ def run_network(
     x_all = np.stack(crops, axis=0)
 
     # Train tiny 11x11 tensors on CPU for fast (~3s) and cross-platform deterministic runs.
-    model = ParticleDetectionCNN(num_folds=n_splits, in_channels=2)
-    criterion = nn.BCEWithLogitsLoss()
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(int(seed))
+        model = ParticleDetectionCNN(num_folds=n_splits, in_channels=2)
+        criterion = nn.BCEWithLogitsLoss()
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
 
-    oof_probs = np.zeros(len(labels), dtype=np.float32)
-    fold_train_histories = []
-    fold_val_histories = []
+        oof_probs = np.zeros(len(labels), dtype=np.float32)
+        fold_train_histories = []
+        fold_val_histories = []
 
-    for fold, (tr_full, te_idx) in enumerate(skf.split(x_all, labels)):
-        rng = np.random.default_rng(seed + fold)
-        pos_tr = tr_full[labels[tr_full] == 1].copy()
-        neg_tr = tr_full[labels[tr_full] == 0].copy()
-        rng.shuffle(pos_tr)
-        rng.shuffle(neg_tr)
+        for fold, (tr_full, te_idx) in enumerate(skf.split(x_all, labels)):
+            rng = np.random.default_rng(seed + fold)
+            pos_tr = tr_full[labels[tr_full] == 1].copy()
+            neg_tr = tr_full[labels[tr_full] == 0].copy()
+            rng.shuffle(pos_tr)
+            rng.shuffle(neg_tr)
 
-        n_va_pos = max(2, len(pos_tr) // 6)
-        n_va_neg = max(2, len(neg_tr) // 6)
-        va_idx = np.concatenate([pos_tr[:n_va_pos], neg_tr[:n_va_neg]])
-        tr_idx = np.setdiff1d(tr_full, va_idx)
+            n_va_pos = max(2, len(pos_tr) // 6)
+            n_va_neg = max(2, len(neg_tr) // 6)
+            va_idx = np.concatenate([pos_tr[:n_va_pos], neg_tr[:n_va_neg]])
+            tr_idx = np.setdiff1d(tr_full, va_idx)
 
-        x_tr_aug, y_tr_aug = _augment_d4_numpy(x_all[tr_idx], labels[tr_idx])
-        x_tr_t = torch.from_numpy(x_tr_aug)
-        y_tr_t = torch.from_numpy(y_tr_aug[:, None])
-        x_va_t = torch.from_numpy(x_all[va_idx])
-        y_va_t = torch.from_numpy(labels[va_idx, None].astype(np.float32))
-        x_te_t = torch.from_numpy(x_all[te_idx])
+            x_tr_aug, y_tr_aug = _augment_d4_numpy(x_all[tr_idx], labels[tr_idx])
+            x_tr_t = torch.from_numpy(x_tr_aug)
+            y_tr_t = torch.from_numpy(y_tr_aug[:, None])
+            x_va_t = torch.from_numpy(x_all[va_idx])
+            y_va_t = torch.from_numpy(labels[va_idx, None].astype(np.float32))
+            x_te_t = torch.from_numpy(x_all[te_idx])
 
-        torch.manual_seed(100 + seed + fold)
-        torch_gen = torch.Generator().manual_seed(100 + seed + fold)
-        fold_net = model.folds[fold]
-        optimizer = optim.AdamW(fold_net.parameters(), lr=learning_rate, weight_decay=1e-2)
+            fold_seed = 100 + int(seed) + fold
+            torch.manual_seed(fold_seed)
+            torch_gen = torch.Generator().manual_seed(fold_seed)
+            fold_net = _SpotFoldNet(in_channels=2)
+            model.folds[fold] = fold_net
+            optimizer = optim.AdamW(fold_net.parameters(), lr=learning_rate, weight_decay=1e-2)
 
-        best_val_loss = float("inf")
-        best_state = None
-        train_hist = []
-        val_hist = []
+            best_val_loss = float("inf")
+            best_state = None
+            train_hist = []
+            val_hist = []
 
-        for _epoch in range(num_epochs):
-            fold_net.train()
-            perm = torch.randperm(len(x_tr_t), generator=torch_gen)
-            running_loss = 0.0
-            n_batches = 0
-            for start in range(0, len(x_tr_t), batch_size):
-                bi = perm[start:start + batch_size]
-                optimizer.zero_grad()
-                logits = model.forward_fold_logits(x_tr_t[bi], fold, d4_average=False)
-                loss = criterion(logits, y_tr_t[bi])
-                loss.backward()
-                optimizer.step()
-                running_loss += loss.item()
-                n_batches += 1
-            train_hist.append(running_loss / max(1, n_batches))
+            for _epoch in range(num_epochs):
+                fold_net.train()
+                perm = torch.randperm(len(x_tr_t), generator=torch_gen)
+                running_loss = 0.0
+                n_batches = 0
+                for start in range(0, len(x_tr_t), batch_size):
+                    bi = perm[start:start + batch_size]
+                    optimizer.zero_grad()
+                    logits = model.forward_fold_logits(x_tr_t[bi], fold, d4_average=False)
+                    loss = criterion(logits, y_tr_t[bi])
+                    loss.backward()
+                    optimizer.step()
+                    running_loss += loss.item()
+                    n_batches += 1
+                train_hist.append(running_loss / max(1, n_batches))
 
-            if perform_validation:
-                fold_net.eval()
-                with torch.no_grad():
-                    val_logits = model.forward_fold_logits(x_va_t, fold, d4_average=True)
-                    val_loss = criterion(val_logits, y_va_t).item()
-                val_hist.append(val_loss)
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-                    best_state = {k: v.detach().clone() for k, v in fold_net.state_dict().items()}
-            else:
-                val_hist.append(0.0)
+                if perform_validation:
+                    fold_net.eval()
+                    with torch.no_grad():
+                        val_logits = model.forward_fold_logits(x_va_t, fold, d4_average=True)
+                        val_loss = criterion(val_logits, y_va_t).item()
+                    val_hist.append(val_loss)
+                    if val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        best_state = {k: v.detach().clone() for k, v in fold_net.state_dict().items()}
+                else:
+                    val_hist.append(0.0)
 
-        if perform_validation and best_state is not None:
-            fold_net.load_state_dict(best_state)
+            if perform_validation and best_state is not None:
+                fold_net.load_state_dict(best_state)
 
-        fold_net.eval()
-        with torch.no_grad():
-            te_logits = model.forward_fold_logits(x_te_t, fold, d4_average=True)
-            oof_probs[te_idx] = torch.sigmoid(te_logits).reshape(-1).detach().cpu().numpy().astype(np.float32)
+            fold_net.eval()
+            with torch.no_grad():
+                te_logits = model.forward_fold_logits(x_te_t, fold, d4_average=True)
+                oof_probs[te_idx] = torch.sigmoid(te_logits).reshape(-1).detach().cpu().numpy().astype(np.float32)
 
-        fold_train_histories.append(train_hist)
-        fold_val_histories.append(val_hist)
-        fold_acc = float(np.mean((oof_probs[te_idx] > 0.5) == labels[te_idx]))
-        print(
-            f"Fold {fold + 1}/{n_splits} | Best Val Loss: {min(val_hist):.4f} "
-            f"| Held-Out Acc@0.50: {fold_acc:.1%}"
-        )
+            fold_train_histories.append(train_hist)
+            fold_val_histories.append(val_hist)
+            fold_acc = float(np.mean((oof_probs[te_idx] > 0.5) == labels[te_idx]))
+            print(
+                f"Fold {fold + 1}/{n_splits} | Best Val Loss: {min(val_hist):.4f} "
+                f"| Held-Out Acc@0.50: {fold_acc:.1%}"
+            )
 
     model.oof_evaluation = {
         "filenames": [os.path.basename(p) for p in files],

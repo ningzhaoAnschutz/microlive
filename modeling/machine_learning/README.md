@@ -79,6 +79,8 @@ Each fold's weights were trained on an inner train split with D4 augmentation, `
 | **Fold-by-Fold Held-Out Accuracy** | `91.7%, 95.8%, 87.5%, 95.8%, 100.0%` |
 | **Checkpoint Size** | **`496.5 KB`** (`508,447` bytes; `16.7×` smaller than legacy `8.47 MB`) |
 
+> **Validation Caveats:** `StratifiedKFold` splits across the 120 unanimous trajectory crops; historical per-cell and per-movie source IDs were not archived alongside those PNGs, so cell/movie-level group independence is unverified. Ensemble outputs are `torch.sigmoid(mean_logits)` evaluated by proper scoring (OOF Brier score `0.0488`) without post-hoc temperature or Platt recalibration.
+
 ## Quick Usage
 
 ```python

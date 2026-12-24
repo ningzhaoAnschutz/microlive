@@ -55,10 +55,11 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                       channel_for_tracking,channel_folding, channel_names,crop_size,max_crops_to_display,results_folder_summary,SNR_SELECTION_FOR_CHANNEL_0,
                       SNR_SELECTION_FOR_CHANNEL_1,selected_time_point,voxel_z_nm,channels_cytosol,channels_nucleus, PLOT_FILTERED_IMAGES,SPOT_SIZE_PX,
                       MEMORY,MIN_LEN_TRAJECTORY,low_quality_pdf,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,pixel_xy_um,
-                      show_plot=True):
+                      show_plot=True, snr_method='peak', fast_gaussian_fit=False):
     data_folder_path = Path(data_folder_path).expanduser()
     current_dir = Path(current_dir).expanduser()
     results_folder_summary = Path(results_folder_summary).expanduser()
+    results_folder_summary.mkdir(parents=True, exist_ok=True)
     safe_lif_name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', '_', str(original_lif_name)).strip(' .') or 'unnamed'
     list_images_quality = []
     list_results_df =[]
@@ -93,8 +94,25 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         mask_file_name = f'mask_{data_folder_path.stem}_image_{selected_image}.tif'
         masks = imread(str(results_folder.joinpath(mask_file_name))).astype(bool)
         threshold_tracking = mi.Utilities().calculate_threshold_for_spot_detection(image_TZYXC, list_psfs, list_voxels, [channel_for_tracking], max_spots_for_threshold, show_plot=show_plot)
-        thr_val = float(threshold_tracking[0]) if isinstance(threshold_tracking, (list, tuple, np.ndarray)) else float(threshold_tracking)
-        print('Threshold for tracking:', thr_val)
+        thr_log = float(threshold_tracking[0]) if isinstance(threshold_tracking, (list, tuple, np.ndarray)) else float(threshold_tracking)
+        # Convert 3D LoG threshold to equivalent raw intensity for histogram display and raw quality gating
+        voxel_z, voxel_yx = list_voxels[0], list_voxels[1]
+        spot_radius_px = mi.detection.get_object_radius_pixel(
+            voxel_size_nm=(voxel_z, voxel_yx, voxel_yx),
+            object_radius_nm=(
+                voxel_z * (list_psfs[0] // 2),
+                voxel_yx * (SPOT_SIZE_PX // 2),
+                voxel_yx * (SPOT_SIZE_PX // 2),
+            ),
+            ndim=3,
+        )
+        ch_frame0 = image_TZYXC[0, :, :, :, channel_for_tracking]
+        bg_raw = mi.AutoThreshold.estimate_background_raw(np.max(ch_frame0, axis=0), mask=masks)
+        gain_3d = mi.AutoThreshold.compute_psf_gain(
+            spot_radius_px, diameter=SPOT_SIZE_PX, is_3d=True, image_dtype=ch_frame0.dtype
+        )
+        thr_val = float(bg_raw + max(0.0, thr_log) / gain_3d)
+        print(f'Threshold for tracking: LoG={thr_log:.2f} (raw~{thr_val:.1f})')
         # Plot histograms and check image quality
         plot_name_histogram = results_folder.joinpath('pixel_histogram_in_cell.png')
         mean_image_zyxc = np.mean(image_TZYXC, axis=0)
@@ -113,7 +131,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
             list_quality_text.append(list_images_names[selected_image] + '    Rejected : Low quality')
             list_tracking_success.append(False)
         else:            
-            # particle tracking
+            # particle tracking (pass 3D LoG threshold via reference_threshold)
             try:
                 list_dataframes_trajectories, _ = mi.ParticleTracking(
                     image=image_TZYXC,
@@ -126,26 +144,35 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     channels_cytosol=channels_cytosol,
                     channels_nucleus=channels_nucleus,
                     min_length_trajectory=MIN_LEN_TRAJECTORY,
-                    threshold_for_spot_detection=[thr_val],
+                    threshold_for_spot_detection=[None],
+                    reference_threshold=[thr_log],
                     maximum_spots_cluster=maximum_spots_cluster,
+                    snr_method=snr_method,
+                    fast_gaussian_fit=fast_gaussian_fit,
                 ).run()
                 df_tracking = list_dataframes_trajectories[0]
             except Exception as exc:
                 warnings.warn(f"ParticleTracking failed for {list_images_names[selected_image]}: {exc}")
-                df_tracking = pd.DataFrame()
+                list_quality_text.append(list_images_names[selected_image] + f'    Failed : {exc}')
+                list_tracking_success.append(False)
+                continue
             if df_tracking.empty:
                 list_quality_text.append(list_images_names[selected_image] + '    Rejected : No spots detected')
                 list_tracking_success.append(False)
             else:
-                # remove low quality tracks below SNR threshold in the tracking channel
+                # remove low quality tracks below SNR threshold using composite track keys
                 field_for_quality = f'snr_ch_{channel_for_tracking}'
-                array_selected_field_track = mi.Utilities().df_trajectories_to_array(dataframe=df_tracking, selected_field=field_for_quality, fill_value='nans')
-                mean_selected_field_quality = np.nanmean(array_selected_field_track, axis=1)
-                indices_low_quality_tracks = np.where(mean_selected_field_quality < SNR_SELECTION_FOR_CHANNEL_1)[0]
-                # removing low quality tracks
-                df_tracking = df_tracking[~df_tracking['particle'].isin(indices_low_quality_tracks)]
-                df_tracking = df_tracking.reset_index(drop=True)
-                df_tracking['particle'] = df_tracking.groupby('particle').ngroup()
+                track_keys = mi.Utilities()._build_unique_particle_series(df_tracking)
+                mean_snr_per_row = df_tracking.groupby(track_keys, sort=False)[field_for_quality].transform('mean')
+                df_tracking = df_tracking[mean_snr_per_row >= SNR_SELECTION_FOR_CHANNEL_1].reset_index(drop=True)
+                if not df_tracking.empty:
+                    group_cols = [c for c in ('cell_id', 'spot_type') if c in df_tracking.columns]
+                    if group_cols:
+                        df_tracking['particle'] = df_tracking.groupby(group_cols, sort=False)['particle'].transform(
+                            lambda s: pd.factorize(s)[0]
+                        )
+                    else:
+                        df_tracking['particle'] = pd.factorize(df_tracking['particle'])[0]
                 if df_tracking.empty:
                     list_quality_text.append(list_images_names[selected_image] + '    Rejected : No spots detected')
                     list_tracking_success.append(False)
@@ -177,20 +204,9 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                 normalize_each_particle = True 
                 if PLOT_FILTERED_IMAGES:
                     filtered_image = mi.Utilities().gaussian_laplace_filter_image(image_TZYXC,list_psfs,list_voxels)
-                    croparray_filtered, mean_crop_filtered, first_appearance, crop_size, _ = mi.CropArray(image=filtered_image, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
+                    croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=filtered_image, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
                 else:
-                    croparray_filtered, mean_crop_filtered, first_appearance, crop_size, _ = mi.CropArray(image=image_TZYXC, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
-                # extracting crops from the croparray
-                number_particles = croparray_filtered.shape[1]//crop_size
-                number_time_points = croparray_filtered.shape[0]//crop_size
-
-                list_crops_selected_particle_all_time_points = []
-                for particle_id in range(number_particles):
-                    list_crops_selected_particle = []
-                    for time_point in range(number_time_points):
-                        crop = croparray_filtered[time_point * crop_size: (time_point + 1) * crop_size, particle_id * crop_size: (particle_id + 1) * crop_size, :]
-                        list_crops_selected_particle.append(crop)
-                    list_crops_selected_particle_all_time_points.append(list_crops_selected_particle)
+                    croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=image_TZYXC, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
                 # detect spots in folding channel
                 if use_ml_for_spot_clasification:
                     list_crops_nomalized = mi.Utilities().normalize_crop_return_list(array_crops_YXC=mean_crop_filtered,crop_size=crop_size,selected_color_channel=channel_folding,normalize_to_255=True)
@@ -202,9 +218,13 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                         flag_vector[crop_id], _ = mi.Utilities().is_spot_in_crop(crop_id, crop_size=crop_size, selected_color_channel=channel_folding, array_crops_YXC=mean_crop_filtered,show_plot=False)
                 plot_name_crops_filter = results_folder.joinpath('crops.png')
                 mi.Plots().plot_matrix_pair_crops (mean_crop_filtered, crop_size,save_plots=True,plot_name=plot_name_crops_filter,flag_vector=flag_vector)
-                # Calculating folding efficiency and saving to dataframe
-                number_of_detected_particles_ch1 = array_selected_field_track.shape[0]
-                if number_of_detected_particles_ch1 < MIN_SPOTS_FOR_BACKGROUND:
+                # Calculating folding efficiency using the evaluated CropArray particle population
+                number_of_detected_particles_ch1 = len(particle_ids)
+                if len(flag_vector) != number_of_detected_particles_ch1:
+                    raise ValueError(
+                        f"Folding flag count ({len(flag_vector)}) does not match evaluated crop count ({number_of_detected_particles_ch1})."
+                    )
+                if number_of_detected_particles_ch1 == 0 or number_of_detected_particles_ch1 < MIN_SPOTS_FOR_BACKGROUND:
                     list_quality_text.append(list_images_names[selected_image] + '    Rejected : less than ' + str(MIN_SPOTS_FOR_BACKGROUND)+ ' spots detected')
                     list_tracking_success.append(False)
                 else:

@@ -615,24 +615,24 @@ When cluster detection is enabled, you get:
 
 ### Automated Threshold Detection
 
-MicroLive provides automated threshold detection using a hybrid approach that combines methods from Big-FISH and TrueSpot. The primary method generates a curve of spot counts versus threshold values and identifies the transition point where the curve changes from a steep decrease to a plateau. For images lacking a distinct transition, a fallback method analyzes the variability in the derivative of the spot count curve. Users can click the **"Auto"** button to calculate and apply the optimal threshold, with independent storage per channel for multi-channel experiments.
+MicroLive provides automated threshold detection using a foreground-masked 2-pass clipped upper-MAD estimator in LoG-filtered space (`AutoThreshold`). It computes the local-maximum noise tail inside the foreground mask, converts the cutoff via the deterministic PSF gain into raw intensity units anchored to the foreground median, and preserves full floating-point precision (including negative baselines on signed images). Users can click the **"Auto"** button to calculate and apply the optimal threshold per channel. Before running single-frame preview, all-frame detection, or linked tracking, a threshold must be explicitly selected (via the slider or **"Auto"**).
 
 ### Fixed Threshold Mode
 
-By default, the detection threshold is normalized per-frame using percentile mapping, which adapts to each frame's intensity range. This works well when signal intensity is relatively constant across time. However, for experiments where signal genuinely decreases over time (e.g., after inhibitor treatment), this adaptive normalization can cause false positives in later frames by boosting sensitivity as intensity drops.
+By default (**Fixed Threshold: On**), the detection threshold is derived from **frame 0 only** and applied unchanged to all subsequent frames. This prevents false positives from escalating when signal intensity genuinely decreases over time (e.g., inhibitor treatment, washout, or photobleaching).
 
-The **"Fixed"** button (next to "Auto") enables fixed threshold mode. When active, the threshold is computed from **frame 0 only** and applied unchanged to all subsequent frames. This ensures that as signal decreases, fewer spots are detected — matching the expected biological behavior.
+Toggle **"Fixed"** off to opt back into per-frame adaptive threshold estimation.
 
-**When to use Fixed Threshold:**
+**When to use Fixed Threshold (Default):**
 
 - Inhibitor treatment experiments where spots decrease over time
 - Drug washout or degradation experiments
 - Any time-lapse where signal is expected to decrease monotonically
 
-**When to use default (adaptive) mode:**
+**When to disable Fixed Threshold (per-frame adaptive):**
 
-- Constant-signal experiments with minor intensity fluctuations
-- Photobleaching-corrected data (intensity already normalized)
+- Constant-signal experiments with minor frame-to-frame intensity fluctuations
+- Photobleaching-corrected data where background/intensity are normalized across frames
 
 ### Linking Parameters
 
@@ -655,12 +655,12 @@ The **"Fixed"** button (next to "Auto") enables fixed threshold mode. When activ
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Threshold** | Image-dependent | Auto (99th percentile) | Intensity cutoff for spot detection |
+| **Threshold** | Image-dependent | Required (Auto or slider) | Intensity cutoff for spot detection (must be set before preview/detect/track) |
 | **YX Spot Size** | 3-15 pixels | 5 | Expected spot diameter in XY |
 | **Z Spot Size** | 1-10 pixels | 2 | Expected spot extent in Z |
 | **Max Spots for Threshold** | 100-10000 | 3000 | Spots used for automatic threshold calculation |
 | **Random Spots** | Boolean | False | Generate control trajectories (see Quality Control section) |
-| **Fixed Threshold** | Boolean | False | Use frame-0 threshold for all frames (for decreasing-signal experiments) |
+| **Fixed Threshold** | Boolean | True | Use frame-0 threshold for all frames (default; disable for per-frame estimation) |
 
 #### Clustering Parameters (3D Mode Only)
 
@@ -725,21 +725,21 @@ For algorithm implementation details, see [API Reference](api_reference.md#track
 
 - **Signal-to-Noise Ratio (SNR)**: MicroLive supports two methods for calculating SNR, selectable via the `snr_method` parameter:
 
-  **Peak Method (Default)** — Standard SNR definition using maximum pixel value as signal:
-
-```text
-  SNR = (max_intensity_spot - mean_intensity_background) / std_background
-```
-
-  This is the standard definition of SNR in microscopy. It measures the contrast between the brightest pixel in the spot (the peak) and the background noise level. Recommended for most applications.
-
-  **Disk-Doughnut Method** — Uses mean disk intensity instead of peak value:
+  **Disk-Doughnut Method (Default)** — Uses mean disk intensity as signal:
 
 ```text
   SNR = (mean_intensity_spot - mean_intensity_background) / std_background
 ```
 
-  This alternative method is more robust when data is very noisy or spots are dim, where the maximum pixel value may be unreliable due to noise spikes. Use this method when working with low-SNR imaging conditions.
+  This default method is more robust when data is noisy or spots are dim, where a single bright pixel may reflect noise spikes.
+
+  **Peak Method** — Standard SNR definition using maximum pixel value as signal:
+
+```text
+  SNR = (max_intensity_spot - mean_intensity_background) / std_background
+```
+
+  Measures the contrast between the brightest pixel in the spot (the peak) and the background noise level. Available by enabling the **SNR Peak** option or passing `snr_method='peak'`. Note that `peak` SNR is typically ~2.5×–5× higher than `disk_doughnut` SNR for diffraction-limited Gaussian spots.
 
 - **Spot Size (FWHM-based)**: Physical size measurements of detected particles calculated using Full Width at Half Maximum principles:
 

@@ -29,24 +29,21 @@ logger = logging.getLogger(__name__)
 def _get_frap_nuclei_model():
     """
     Get the path to the pretrained FRAP nuclei segmentation model.
-    
+
     Downloads from GitHub on first use, caches locally in ~/.microlive/models/.
-    Returns None if download fails, allowing fallback to default Cellpose model.
-    
+    Fails loudly if the downloader is unavailable or integrity verification fails.
+
     Returns:
-        str or None: Path to the model file, or None if unavailable.
+        str: Path to the verified model file.
     """
     if not _HAS_MODEL_DOWNLOADER:
-        logger.debug("Model downloader not available, using default nuclei model")
-        return None
-    
-    try:
-        model_path = get_frap_nuclei_model_path()
-        logger.info(f"Using pretrained FRAP nuclei model: {model_path}")
-        return model_path
-    except Exception as e:
-        logger.warning(f"Could not load FRAP nuclei model: {e}. Using default.")
-        return None
+        raise RuntimeError(
+            "FRAP model downloader is unavailable for pretrained_model_segmentation='auto'."
+        )
+
+    model_path = get_frap_nuclei_model_path()
+    logger.info(f"Using pretrained FRAP nuclei model: {model_path}")
+    return model_path
 
 def read_lif_files_in_folder(folder_path):
     """Return all .lif files in folder_path (case-insensitive, ignoring dotfiles)."""
@@ -240,10 +237,11 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         # Auto-download FRAP-optimized model from GitHub
         pretrained_model_segmentation = _get_frap_nuclei_model()
     
-    # Helper function to run Cellpose with error handling
-    def _run_cellpose_eval(model, image, model_type_fallback=None, **kwargs):
-        """Run Cellpose evaluation with MPS error handling and CPU fallback."""
+    # Helper function to run Cellpose with MPS sparse CPU retry (preserving exact model weights)
+    def _run_cellpose_eval(model_holder, key, image, model_spec, **kwargs):
+        """Run Cellpose evaluation with MPS sparse CPU retry; propagate real errors."""
         nonlocal use_gpu
+        model = model_holder[key]
         try:
             with PatchMPSFloat64():
                 return model.eval(image, **kwargs)[0]
@@ -255,61 +253,48 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
                     with PatchMPSFloat64():
                         return model.eval(image, **kwargs)[0]
                 except RuntimeError as e2:
-                    logger.warning(f"MPS error persisted: {e2}. Falling back to CPU.")
-                    # Reinitialize model on CPU
-                    if model_type_fallback is not None:
-                        model = models.CellposeModel(gpu=False, model_type=model_type_fallback)
-                    else:
-                        model = models.CellposeModel(
+                    logger.warning(f"MPS error persisted: {e2}. Falling back to CPU with the same model weights.")
+                    spec_kind, spec_val = model_spec
+                    if spec_kind == 'pretrained':
+                        cpu_model = models.CellposeModel(
                             gpu=False,
-                            pretrained_model=os.fspath(pathlib.Path(pretrained_model_segmentation).expanduser())
-                            if isinstance(pretrained_model_segmentation, os.PathLike)
-                            else pretrained_model_segmentation,
+                            pretrained_model=os.fspath(pathlib.Path(spec_val).expanduser())
+                            if isinstance(spec_val, os.PathLike)
+                            else spec_val,
                         )
+                    else:
+                        cpu_model = models.CellposeModel(gpu=False, model_type=spec_val)
+                    model_holder[key] = cpu_model
                     use_gpu = False
-                    kwargs.pop('resample', None)  # Reset resample
-                    return model.eval(image, **kwargs)[0]
-            else:
-                logger.error(f"Cellpose RuntimeError: {e}")
-                logger.error(traceback.format_exc())
-                return np.zeros(image.shape[:2], dtype=np.uint16)
-        except Exception as e:
-            logger.error(f"Cellpose error: {e}")
+                    kwargs.pop('resample', None)
+                    return cpu_model.eval(image, **kwargs)[0]
+            logger.error(f"Cellpose RuntimeError: {e}")
             logger.error(traceback.format_exc())
-            return np.zeros(image.shape[:2], dtype=np.uint16)
-    
-    # Initialize models
+            raise
+
+    # Initialize models (never silently substitute generic 'nuclei' for requested custom/auto weights)
     if pretrained_model_segmentation is not None and pretrained_model_segmentation != 'nuclei':
-        # Validate that the custom model file exists before attempting to load
         _model_path = pathlib.Path(pretrained_model_segmentation).expanduser()
         if not _model_path.exists():
-            logger.warning(
-                f"Custom model not found at '{pretrained_model_segmentation}'. "
-                f"Falling back to default Cellpose nuclei model."
+            raise FileNotFoundError(
+                f"Custom FRAP segmentation model not found: '{pretrained_model_segmentation}'."
             )
-            pretrained_model_segmentation = None
-        else:
-            pretrained_model_segmentation = os.fspath(_model_path)
-            try:
-                logger.info(f"Using pretrained model for nuclei segmentation")
-                model_nucleus = models.CellposeModel(
-                    gpu=use_gpu,
-                    pretrained_model=pretrained_model_segmentation
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Failed to load custom model: {e}. "
-                    f"Falling back to default Cellpose nuclei model."
-                )
-                pretrained_model_segmentation = None
-
-    if pretrained_model_segmentation is None or pretrained_model_segmentation == 'nuclei':
+        pretrained_model_segmentation = os.fspath(_model_path)
+        logger.info("Using pretrained model for nuclei segmentation")
+        model_nucleus = models.CellposeModel(
+            gpu=use_gpu,
+            pretrained_model=pretrained_model_segmentation
+        )
+        nuc_model_spec = ('pretrained', pretrained_model_segmentation)
+    else:
         logger.info("Using default Cellpose nuclei model")
         model_nucleus = models.CellposeModel(
             gpu=use_gpu,
             model_type='nuclei'
         )
+        nuc_model_spec = ('builtin', 'nuclei')
     model_cyto = models.CellposeModel(gpu=use_gpu, model_type='cyto2')
+    model_holder = {'nuc': model_nucleus, 'cyto': model_cyto}
     
     num_steps = (image_TXY.shape[0] + step_size - 1) // step_size
     list_masks = []
@@ -324,9 +309,10 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
             raise ValueError("frap_time must be within the range of the image stack.")
         # Segment the image at frap_time
         masks_frap = _run_cellpose_eval(
-            model_nucleus,
+            model_holder,
+            'nuc',
             image_TXY[frap_time],
-            model_type_fallback='nuclei',
+            nuc_model_spec,
             channels=[0, 0],
             normalize=True,
             flow_threshold=1,
@@ -360,9 +346,10 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         i = step * step_size
         # Detecting masks in i-th frame
         masks = _run_cellpose_eval(
-            model_nucleus,
+            model_holder,
+            'nuc',
             image_TXY[i],
-            model_type_fallback='nuclei',
+            nuc_model_spec,
             channels=[0, 0],
             normalize=True,
             flow_threshold=1,
@@ -374,9 +361,10 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         # Detect cytosol masks only every `step_size` frames
         if step % 2 == 0:
             masks_cyto = _run_cellpose_eval(
-                model_cyto,
+                model_holder,
+                'cyto',
                 image_TXY[i],
-                model_type_fallback='cyto2',
+                ('builtin', 'cyto2'),
                 normalize=True,
                 flow_threshold=0.5,
                 diameter=250,

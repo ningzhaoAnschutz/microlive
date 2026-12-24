@@ -288,3 +288,22 @@ def test_model_downloader_enforces_https_and_sha256(tmp_path, monkeypatch):
         "https://example.com/model", str(dst), progress=False, expected_sha256=good_sha
     )
     assert dst.read_bytes() == payload
+
+
+def test_gui_logging_survives_readonly_home(monkeypatch, capsys):
+    """BUG-31: read-only ~/.microlive/micro_gui.log warns to stderr without crashing startup."""
+    import logging
+    from microlive.gui import app as gui_app
+
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    try:
+        root.handlers.clear()
+        monkeypatch.setattr(gui_app.logging, "FileHandler", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("read-only home")))
+        gui_app.configure_logging_and_styles()
+        captured = capsys.readouterr()
+        assert "Could not open log file" in captured.err
+        assert any(isinstance(h, logging.StreamHandler) for h in root.handlers)
+    finally:
+        root.handlers[:] = saved_handlers
+
