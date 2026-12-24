@@ -234,6 +234,8 @@ def save_per_cell_stats(df: pd.DataFrame, output_path: Path):
     plt.close()
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description='Generate visualization PNGs from simulation output.'
     )

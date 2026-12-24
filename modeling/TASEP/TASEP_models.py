@@ -57,7 +57,7 @@ CODON_WEIGHTS_PATH = TASEP_DIR / 'human_codon_weights.json'
 
 
 try:
-    with open(CODON_WEIGHTS_PATH, 'r') as f:
+    with open(CODON_WEIGHTS_PATH, 'r', encoding='utf-8') as f:
         HUMAN_CODON_WEIGHTS = json.load(f)
 except FileNotFoundError:
     raise FileNotFoundError(

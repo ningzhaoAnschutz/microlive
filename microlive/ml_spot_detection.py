@@ -276,7 +276,7 @@ class ParticleDataset(Dataset):
         all_images = sorted(
             os.path.join(self.images_dir, name)
             for name in os.listdir(self.images_dir)
-            if name.endswith(".png")
+            if name.lower().endswith(".png")
         )
         all_labels = [0 if "no_particle" in os.path.basename(p) else 1 for p in all_images]
 
@@ -299,7 +299,8 @@ class ParticleDataset(Dataset):
         return len(self.images)
 
     def __getitem__(self, idx):
-        img = Image.open(self.images[idx]).convert("L")
+        with Image.open(self.images[idx]) as im:
+            img = im.convert("L")
         tensor_np = preprocess_crop(img)
         if self.use_transform:
             tensor_np = random_rotate_image(tensor_np, rng=self._rng)
@@ -349,7 +350,7 @@ def run_network(
     files = sorted(
         os.path.join(image_dir, name)
         for name in os.listdir(image_dir)
-        if name.endswith(".png")
+        if name.lower().endswith(".png")
     )
     if not files:
         raise FileNotFoundError(f"No PNG training crops found in '{image_dir}'.")
@@ -357,7 +358,10 @@ def run_network(
     labels = np.array(
         [0 if "no_particle" in os.path.basename(p) else 1 for p in files], dtype=np.int64
     )
-    crops = [preprocess_crop(Image.open(p).convert("L")) for p in files]
+    crops = []
+    for p in files:
+        with Image.open(p) as im:
+            crops.append(preprocess_crop(im.convert("L")))
     x_all = np.stack(crops, axis=0)
 
     # Train tiny 11x11 tensors on CPU for fast (~3s) and cross-platform deterministic runs.
@@ -432,7 +436,7 @@ def run_network(
         fold_net.eval()
         with torch.no_grad():
             te_logits = model.forward_fold_logits(x_te_t, fold, d4_average=True)
-            oof_probs[te_idx] = torch.sigmoid(te_logits).reshape(-1).numpy().astype(np.float32)
+            oof_probs[te_idx] = torch.sigmoid(te_logits).reshape(-1).detach().cpu().numpy().astype(np.float32)
 
         fold_train_histories.append(train_hist)
         fold_val_histories.append(val_hist)

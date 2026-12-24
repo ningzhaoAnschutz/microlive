@@ -46,7 +46,7 @@ def load_config(config_path: Path) -> Dict:
         Dictionary of configuration parameters.
     """
     import yaml
-    with open(config_path, 'r') as f:
+    with open(config_path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)
 
 
@@ -72,7 +72,7 @@ def parse_metadata(metadata_path: Path) -> Dict[str, Any]:
         return {}
 
     metadata = {}
-    with open(metadata_path, 'r') as f:
+    with open(metadata_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
     # Extract photobleaching decay rates

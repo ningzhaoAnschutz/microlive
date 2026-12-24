@@ -1237,7 +1237,7 @@ def test_gui_syntax() -> Dict:
         
         # Get file stats
         file_size = gui_path.stat().st_size
-        with open(gui_path, 'r') as f:
+        with open(gui_path, 'r', encoding='utf-8') as f:
             line_count = sum(1 for _ in f)
         
         print(f"  File size: {file_size:,} bytes")
@@ -1552,7 +1552,7 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
     content = "\n".join(lines)
     
     # Save report
-    with open(output_path, 'w') as f:
+    with open(output_path, 'w', encoding='utf-8') as f:
         f.write(content)
     
     print(f"\nReport saved to: {output_path}")
@@ -1565,6 +1565,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
 # =============================================================================
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description='MicroLive Simulation Validation Test Suite',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1606,7 +1608,7 @@ Examples:
     print(f"Configuration: {config_path}")
     
     # Load configuration
-    with open(config_path) as f:
+    with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
     
     # Load data

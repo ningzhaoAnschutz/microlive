@@ -460,7 +460,7 @@ def test_msd_metadata_records_fit_range_and_displayed_summary(design_window, tmp
 
     metadata_path = tmp_path / "metadata.txt"
     design_window._export_metadata(metadata_path)
-    metadata_text = metadata_path.read_text()
+    metadata_text = metadata_path.read_text(encoding="utf-8")
 
     assert "Fit Lag Points Requested" in metadata_text and "4" in metadata_text
     assert "Fit Lag Points Used" in metadata_text and "3" in metadata_text
@@ -607,7 +607,7 @@ def test_export_metadata_includes_distance_coloc_and_imported_masks_without_trun
     assert "Error writing metadata" not in captured.out
     assert "Error writing metadata" not in captured.err
 
-    metadata_text = metadata_path.read_text()
+    metadata_text = metadata_path.read_text(encoding="utf-8")
     assert metadata_text.rstrip().endswith("END OF METADATA\n" + "=" * 70)
     assert "Imported Masks" in metadata_text
     assert "Cytosol Mask............................ Yes (2 cells, 4 frames)" in metadata_text

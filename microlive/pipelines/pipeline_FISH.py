@@ -85,7 +85,7 @@ def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
             - voxel_z_nm: float
             - channel_names: list[str] or None
     """
-    data_path = Path(data_path)
+    data_path = Path(data_path).expanduser()
     if not data_path.exists():
         raise FileNotFoundError(f"Data path does not exist: {data_path}")
 
@@ -146,18 +146,27 @@ def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
     )
 
 
-_UNSAFE_FS_CHARS = '/\\:*?"<>|'
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 
-def sanitize_name(name):
-    """Replace filesystem-unsafe characters so the string is safe as a folder
-    name. Scene names in LIF/CZI files can legitimately contain '/', ':' etc.,
-    which would otherwise create nested directories or fail on Windows.
+def sanitize_name(name, max_len=80):
+    """Replace filesystem-unsafe characters, strip Windows-illegal trailing
+    dots/spaces, guard Win32 reserved device names, and bound length.
     """
-    s = str(name)
-    for ch in _UNSAFE_FS_CHARS:
-        s = s.replace(ch, '_')
-    return s.strip() or 'unnamed'
+    s = re.sub(r'[/\\:*?"<>|\x00-\x1f]', '_', str(name)).strip(' .')
+    if not s:
+        return 'unnamed'
+    if s.split('.')[0].upper() in _WIN_RESERVED_NAMES:
+        s = f"_{s}"
+    if max_len and len(s) > max_len:
+        import hashlib
+        digest = hashlib.sha1(s.encode('utf-8')).hexdigest()[:6]
+        s = f"{s[:max_len - 7].rstrip(' .')}_{digest}"
+    return s
 
 
 def load_bioio(reader_cls, path, pixel_size_xy_nm, voxel_size_z_nm):
@@ -1874,7 +1883,7 @@ def pipeline_multicell_spot_detection(
     t0 = time.time()
 
     # --- Normalize inputs ---
-    data_path = Path(data_path)
+    data_path = Path(data_path).expanduser()
     channels_spots = list(channels_spots)
     if len(channels_spots) == 0:
         raise ValueError("channels_spots must be a non-empty list of channel indices.")
@@ -1885,7 +1894,7 @@ def pipeline_multicell_spot_detection(
     if results_folder_path is None:
         stem = data_path.stem if data_path.is_file() else data_path.name
         results_folder_path = data_path.parent / f"results_multicell_{stem}"
-    results_folder_path = Path(results_folder_path)
+    results_folder_path = Path(results_folder_path).expanduser()
     results_folder_path.mkdir(parents=True, exist_ok=True)
 
     # Temporary directory for intermediate PNGs used by the PDF builder.
@@ -1944,9 +1953,10 @@ def pipeline_multicell_spot_detection(
         thresholds_per_image = {}
 
         for idx, (image_TZYXC, name) in enumerate(zip(list_images, list_names)):
-            image_dir = results_folder_path / 'images' / name
+            safe_dir_name = sanitize_name(name)
+            image_dir = results_folder_path / 'images' / safe_dir_name
             image_dir.mkdir(parents=True, exist_ok=True)
-            tmp_image_dir = tmp_dir / name
+            tmp_image_dir = tmp_dir / safe_dir_name
             tmp_image_dir.mkdir(parents=True, exist_ok=True)
             print(f"[{idx + 1}/{len(list_images)}] Processing {name} "
                   f"(shape={image_TZYXC.shape})")

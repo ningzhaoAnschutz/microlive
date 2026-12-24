@@ -1416,8 +1416,10 @@ def compose_pngs(png_path1, png_path2, output_png, spacing=5, target_height=None
     PIL.Image
         Combined image
     """
-    img1 = Image.open(png_path1).convert("RGB")
-    img2 = Image.open(png_path2).convert("RGB")
+    with Image.open(png_path1) as _im1:
+        img1 = _im1.convert("RGB")
+    with Image.open(png_path2) as _im2:
+        img2 = _im2.convert("RGB")
     
     if target_height is None:
         target_height = max(img1.height, img2.height)

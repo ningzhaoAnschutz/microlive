@@ -18,10 +18,10 @@ Theoretical relationships (steady-state autocorrelation of tagged signal):
 where k_e = elongation rate (codons/sec), k_i = initiation rate (1/sec).
 
 Usage:
-    /opt/anaconda3/envs/microlive/bin/python -m pytest -m slow -v -s
+    python -m pytest -m slow -v -s
     # or run directly (also writes JSON/PNG/SVG reports):
-    /opt/anaconda3/envs/microlive/bin/python tests/test_8_correlation_ssa.py
-    /opt/anaconda3/envs/microlive/bin/python tests/test_8_correlation_ssa.py --regenerate
+    python tests/test_8_correlation_ssa.py
+    python tests/test_8_correlation_ssa.py --regenerate
 """
 
 import argparse
@@ -396,7 +396,7 @@ def _save_results(filename, data):
             return float(obj)
         return obj
 
-    with open(filepath, "w") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
         json.dump({k: convert(v) for k, v in data.items()}, f, indent=2)
     print(f"  -> Saved: {filepath}")
 

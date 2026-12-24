@@ -8,7 +8,7 @@ is automatically downloaded from GitHub on first use.
 """
 from microlive.imports import *
 from microlive.microscopy import PatchMPSFloat64
-from microlive.utils.device import is_gpu_available
+from microlive.utils.device import is_gpu_available, is_mps_available
 
 from skimage.feature import canny
 
@@ -51,7 +51,7 @@ def _get_frap_nuclei_model():
 def read_lif_files_in_folder(folder_path):
     """Return all .lif files in folder_path (case-insensitive, ignoring dotfiles)."""
     return sorted([
-        p for p in Path(folder_path).iterdir()
+        p for p in Path(folder_path).expanduser().iterdir()
         if p.is_file() and not p.name.startswith('.') and p.suffix.lower() == '.lif'
     ])
 
@@ -248,7 +248,7 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
             with PatchMPSFloat64():
                 return model.eval(image, **kwargs)[0]
         except RuntimeError as e:
-            if "sparse" in str(e) and torch.backends.mps.is_available():
+            if "sparse" in str(e) and is_mps_available():
                 logger.warning(f"MPS sparse error detected: {e}. Retrying with resample=False.")
                 try:
                     kwargs['resample'] = False
@@ -260,7 +260,12 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
                     if model_type_fallback is not None:
                         model = models.CellposeModel(gpu=False, model_type=model_type_fallback)
                     else:
-                        model = models.CellposeModel(gpu=False, pretrained_model=pretrained_model_segmentation)
+                        model = models.CellposeModel(
+                            gpu=False,
+                            pretrained_model=os.fspath(pathlib.Path(pretrained_model_segmentation).expanduser())
+                            if isinstance(pretrained_model_segmentation, os.PathLike)
+                            else pretrained_model_segmentation,
+                        )
                     use_gpu = False
                     kwargs.pop('resample', None)  # Reset resample
                     return model.eval(image, **kwargs)[0]
@@ -276,7 +281,7 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
     # Initialize models
     if pretrained_model_segmentation is not None and pretrained_model_segmentation != 'nuclei':
         # Validate that the custom model file exists before attempting to load
-        _model_path = pathlib.Path(pretrained_model_segmentation)
+        _model_path = pathlib.Path(pretrained_model_segmentation).expanduser()
         if not _model_path.exists():
             logger.warning(
                 f"Custom model not found at '{pretrained_model_segmentation}'. "
@@ -284,6 +289,7 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
             )
             pretrained_model_segmentation = None
         else:
+            pretrained_model_segmentation = os.fspath(_model_path)
             try:
                 logger.info(f"Using pretrained model for nuclei segmentation")
                 model_nucleus = models.CellposeModel(
@@ -1148,6 +1154,7 @@ def create_pdf(list_combined_image_paths, pdf_name, remove_original_images=False
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.set_font("Arial", size=12)
     for image_path in list_combined_image_paths:
+        image_path = Path(image_path).expanduser()
         # if image_path exists, add it to the pdf
         if image_path.exists():
             pdf.add_page()

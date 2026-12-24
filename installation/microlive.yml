@@ -1,8 +1,7 @@
 name: microlive
 channels:
   - conda-forge
-  - pytorch
-  - defaults
+  - nodefaults
 dependencies:
   - python=3.10
   - pip
@@ -17,8 +16,8 @@ dependencies:
   - llvmlite=0.43
   - dask=2024.8
   - distributed=2024.8
-  # PyTorch for Cellpose (MPS acceleration on Apple Silicon)
-  - pytorch::pytorch=2.4
   - pip:
+    # PyTorch installed via pip (supports Apple Silicon MPS, Intel macOS, and Windows/Linux CPU)
+    - torch>=2.2,<2.5
     # Install MicroLive package (which pulls remaining dependencies)
     - microlive

@@ -1079,7 +1079,11 @@ to export only LIF scenes that have a matching `results_*` folder containing
 tracking data. The notebook writes sequentially renamed OME-TIFF files and an
 `export_manifest.csv` table that maps each new name to its original LIF scene.
 
-1. Start Jupyter Lab with `/opt/anaconda3/bin/jupyter lab`.
+1. Activate the environment and start Jupyter Lab:
+   ```bash
+   conda activate microlive
+   jupyter lab
+   ```
 2. Open the notebook and select the existing `microlive` kernel.
 3. In the configuration cell, set `DATA_ROOT_DIR`, `DATASETS`, and
    `OUTPUT_BASE_DIR` for your data.

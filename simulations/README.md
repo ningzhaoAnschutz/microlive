@@ -75,7 +75,7 @@ the `microlive` conda environment, the current working tree, and the checked-in
 
 ```bash
 conda run -n microlive python simulations/tests/run_test.py \
-    --report /tmp/microlive-simulation-report.md
+    --report simulation_report.md
 ```
 
 | Result | Count |
@@ -95,9 +95,7 @@ is calculated as `exp(-k*T)`:
 | Ch1 | 0.000600 | 0.000476 | 0.700 | 0.753 | 0.053 | Pass |
 | Ch2 | 0.000718 | 0.000660 | 0.652 | 0.675 | 0.023 | Pass |
 
-This validation used the current photobleaching implementation unchanged; the
-offset-aware changes proposed in `../kk_corrections/corrections_photobleaching.md`
-were not applied for this run.
+This validation used the current photobleaching implementation unchanged.
 
 ## File Structure
 
@@ -138,7 +136,7 @@ simulations/
 │   ├── mask_cytosol.tif
 │   ├── mask_nucleus.tif
 │   └── ground_truth.csv
-└── kk_results_simulated_spots/ # Multi-cell GUI export
+└── results_multicell_gui/      # Multi-cell GUI export (user-exported)
     ├── Metadata_simulated_spots.txt
     ├── tracking_simulated_spots.csv
     └── ...
@@ -374,7 +372,7 @@ To validate a multi-cell GUI export, specify the directories explicitly:
 
 ```bash
 python run_test_gui.py \
-    --gui-dir ../kk_results_simulated_spots \
+    --gui-dir ../results_multicell_gui \
     --gt-dir ../results_multicell \
     --config ../config_multicell.yaml
 ```

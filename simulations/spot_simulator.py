@@ -155,7 +155,7 @@ class SpotSimulator:
         
     def _load_config(self) -> None:
         """Load and validate YAML configuration."""
-        with open(self.config_path) as f:
+        with open(self.config_path, "r", encoding="utf-8") as f:
             self.config = yaml.safe_load(f)
         
         # Extract key parameters with defaults
@@ -1150,7 +1150,7 @@ class SpotSimulator:
             f"Nucleus: {self.baseline_nucleus}",
         ]
         
-        with open(output_dir / 'simulation_metadata.txt', 'w') as f:
+        with open(output_dir / 'simulation_metadata.txt', 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines))
         print("  Saved simulation_metadata.txt")
 

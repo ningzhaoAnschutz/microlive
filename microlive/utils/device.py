@@ -15,7 +15,17 @@ Example:
     print(f"GPU: {info['name']}")
 """
 
+import sys
 import torch
+
+
+def is_mps_available():
+    """Check if Apple Silicon MPS backend is built and available."""
+    return (
+        hasattr(torch.backends, 'mps')
+        and torch.backends.mps.is_built()
+        and torch.backends.mps.is_available()
+    )
 
 
 def get_device():
@@ -28,7 +38,7 @@ def get_device():
     """
     if torch.cuda.is_available():
         return torch.device('cuda')
-    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+    if is_mps_available():
         return torch.device('mps')
     return torch.device('cpu')
 
@@ -39,9 +49,7 @@ def is_gpu_available():
     Returns:
         bool: True if CUDA or MPS GPU is available.
     """
-    return torch.cuda.is_available() or (
-        hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
-    )
+    return torch.cuda.is_available() or is_mps_available()
 
 
 def get_device_info():
@@ -72,6 +80,15 @@ def get_device_info():
     return info
 
 
+def _safe_print(text):
+    """Print text safely even on non-UTF-8 Windows consoles/pipes."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def check_gpu_status():
     """Print GPU status information.
     
@@ -80,17 +97,17 @@ def check_gpu_status():
     Returns:
         str: Device type ('cuda', 'mps', or 'cpu')
     """
-    print(f"PyTorch version: {torch.__version__}")
+    _safe_print(f"PyTorch version: {torch.__version__}")
     
     info = get_device_info()
     
     if info["type"] == "cuda":
-        print(f"✅ CUDA available: {info['name']}")
-        print(f"   Memory: {info['memory_gb']} GB")
+        _safe_print(f"✅ CUDA available: {info['name']}")
+        _safe_print(f"   Memory: {info['memory_gb']} GB")
     elif info["type"] == "mps":
-        print(f"✅ MPS available: {info['name']}")
+        _safe_print(f"✅ MPS available: {info['name']}")
     else:
-        print("⚠️  No GPU detected, using CPU")
+        _safe_print("⚠️  No GPU detected, using CPU")
     
     return info["type"]
 

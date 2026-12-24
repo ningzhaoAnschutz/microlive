@@ -35,47 +35,58 @@ import platform
 import sys
 from pathlib import Path
 
-# Auto-relaunch in microlive conda environment if not already active
-if platform.system() == 'Windows':
-    # Auto-detect microlive environment in common Windows installation paths
+# Auto-relaunch in microlive conda environment when run as a script (never on import)
+def _relaunch_in_microlive_env_if_needed():
+    if "microlive" in Path(sys.prefix).name.lower():
+        return
     user_home_dir = Path.home()
-    common_env_dirs = [
-        user_home_dir / 'anaconda3' / 'envs' / 'microlive',
-        user_home_dir / 'miniconda3' / 'envs' / 'microlive',
-        user_home_dir / 'miniforge3' / 'envs' / 'microlive',
-        user_home_dir / 'AppData' / 'Local' / 'anaconda3' / 'envs' / 'microlive',
-        user_home_dir / 'AppData' / 'Local' / 'miniconda3' / 'envs' / 'microlive',
-        Path(r'C:\ProgramData\anaconda3\envs\microlive'),
-        Path(r'C:\ProgramData\miniconda3\envs\microlive'),
-    ]
-    MICROLIVE_ENV_DIR = next(
-        (env_dir for env_dir in common_env_dirs if (env_dir / 'python.exe').is_file()),
-        user_home_dir / 'anaconda3' / 'envs' / 'microlive',
-    )
-    _python_executable_path = MICROLIVE_ENV_DIR / 'python.exe'
-else:
-    MICROLIVE_ENV_DIR = Path('/opt/anaconda3/envs/microlive')
-    _python_executable_path = MICROLIVE_ENV_DIR / 'bin' / 'python'
+    if platform.system() == 'Windows':
+        common_env_dirs = [
+            user_home_dir / 'anaconda3' / 'envs' / 'microlive',
+            user_home_dir / 'miniconda3' / 'envs' / 'microlive',
+            user_home_dir / 'miniforge3' / 'envs' / 'microlive',
+            user_home_dir / 'mambaforge' / 'envs' / 'microlive',
+            user_home_dir / 'AppData' / 'Local' / 'anaconda3' / 'envs' / 'microlive',
+            user_home_dir / 'AppData' / 'Local' / 'miniconda3' / 'envs' / 'microlive',
+            user_home_dir / 'AppData' / 'Local' / 'miniforge3' / 'envs' / 'microlive',
+            Path(r'C:\ProgramData\anaconda3\envs\microlive'),
+            Path(r'C:\ProgramData\miniconda3\envs\microlive'),
+            Path(r'C:\ProgramData\miniforge3\envs\microlive'),
+        ]
+        env_dir = next(
+            (d for d in common_env_dirs if (d / 'python.exe').is_file()),
+            user_home_dir / 'anaconda3' / 'envs' / 'microlive',
+        )
+        python_exe = env_dir / 'python.exe'
+    else:
+        common_env_dirs = [
+            user_home_dir / 'miniconda3' / 'envs' / 'microlive',
+            user_home_dir / 'anaconda3' / 'envs' / 'microlive',
+            user_home_dir / 'miniforge3' / 'envs' / 'microlive',
+            user_home_dir / 'mambaforge' / 'envs' / 'microlive',
+            Path('/opt/anaconda3/envs/microlive'),
+            Path('/opt/miniconda3/envs/microlive'),
+            Path('/opt/homebrew/Caskroom/miniconda/base/envs/microlive'),
+            Path('/opt/homebrew/Caskroom/miniforge/base/envs/microlive'),
+        ]
+        env_dir = next(
+            (d for d in common_env_dirs if (d / 'bin' / 'python').is_file()),
+            user_home_dir / 'miniconda3' / 'envs' / 'microlive',
+        )
+        python_exe = env_dir / 'bin' / 'python'
 
-if Path(sys.prefix).resolve() != MICROLIVE_ENV_DIR.resolve():
-    if _python_executable_path.is_file():
+    if Path(sys.prefix).resolve() == env_dir.resolve():
+        return
+    if python_exe.is_file():
         print("Relaunching script using the microlive environment Python...\n")
         if platform.system() == 'Windows':
-            os.execv(
-                str(_python_executable_path),
-                [str(_python_executable_path), *sys.argv],
-            )
-        else:
-            os.execl(
-                str(_python_executable_path),
-                str(_python_executable_path),
-                *sys.argv,
-            )
-    else:
-        print(f"Warning: microlive environment not found at {MICROLIVE_ENV_DIR}.")
-        print(f"  Expected Python at: {_python_executable_path}")
-        print(f"  Run: conda activate microlive && python -c \"import sys; print(sys.prefix)\"")
-        print(f"  Then update MICROLIVE_ENV_DIR in this script.\n")
+            import subprocess
+            raise SystemExit(subprocess.call([str(python_exe), *sys.argv]))
+        os.execl(str(python_exe), str(python_exe), *sys.argv)
+    print(f"Warning: microlive environment not found at {env_dir}.")
+    print(f"  Expected Python at: {python_exe}")
+    print('  Run: conda activate microlive && python -c "import sys; print(sys.prefix)"')
+    print("  Then update the environment path or activate microlive before running.\n")
 
 # Ensure export_lif_data is importable from the same directory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -489,4 +500,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _relaunch_in_microlive_env_if_needed()
     main()

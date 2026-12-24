@@ -910,7 +910,7 @@ def generate_report(results: Dict, output_path: Path, config: Dict) -> str:
     
     content = "\n".join(lines)
     
-    with open(output_path, 'w') as f:
+    with open(output_path, 'w', encoding='utf-8') as f:
         f.write(content)
     
     print(f"\nReport saved to: {output_path}")
@@ -923,6 +923,8 @@ def generate_report(results: Dict, output_path: Path, config: Dict) -> str:
 # =============================================================================
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description='Validate MicroLive GUI output against simulation ground truth.'
     )

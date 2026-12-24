@@ -94,7 +94,7 @@ import aicspylibczi
 from pystackreg import StackReg
 import xml.etree.ElementTree as ET
 import torch
-from microlive.utils.device import is_gpu_available
+from microlive.utils.device import is_gpu_available, is_mps_available
         
 
 
@@ -105,7 +105,7 @@ class PatchMPSFloat64:
     """
     def __init__(self):
         self.original_zeros = torch.zeros
-        self.is_mps = torch.backends.mps.is_available() and torch.backends.mps.is_built()
+        self.is_mps = is_mps_available()
 
     def __enter__(self):
         if not self.is_mps:
@@ -310,7 +310,12 @@ class Banner:
         for i in range(total_rows):
             t   = self.text_lines[i]  if i < len(self.text_lines)  else ""
             img = self.image_lines[i] if i < len(self.image_lines) else ""
-            print(t.ljust(text_width) + self.padding + img)
+            line = t.ljust(text_width) + self.padding + img
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                print(line.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 # =============================================================================
 # 2. FILE READERS & FORMAT CONVERSION
@@ -321,10 +326,7 @@ class _BioImageSceneReader:
 
     def _init_bioimage_reader(self, path, show_metadata=True, save_tif=False,
                               save_png=False, format='TZYXC', lazy=False):
-        if isinstance(path, str):
-            self.path = Utilities.convert_str_to_path(path)
-        else:
-            self.path = Path(path)
+        self.path = Utilities.convert_str_to_path(path)
 
         self.show_metadata = show_metadata
         self.save_tif = save_tif
@@ -1117,10 +1119,7 @@ class ReadTif:
         lazy=False,
         axes=None,
     ):
-        if isinstance(path, str):
-            self.path = Utilities.convert_str_to_path(path)
-        else:
-            self.path = Path(path)
+        self.path = Utilities.convert_str_to_path(path)
 
         fmt_str = "".join(format).upper() if not isinstance(format, str) else format.upper()
         if len(fmt_str) != 5 or set(fmt_str) != {"T", "Z", "Y", "X", "C"}:
@@ -2418,7 +2417,16 @@ class Cellpose():
                     logging.debug('Cellpose: Model cyto3 loaded')
                     return loaded_model
                 return models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto' or 'nuclei'
-            return models.CellposeModel(gpu=gpu_flag, pretrained_model=self.pretrained_model)
+            pretrained = (
+                os.fspath(Path(self.pretrained_model).expanduser())
+                if isinstance(self.pretrained_model, os.PathLike)
+                else (
+                    os.fspath(Path(self.pretrained_model).expanduser())
+                    if isinstance(self.pretrained_model, str) and self.pretrained_model.startswith("~")
+                    else self.pretrained_model
+                )
+            )
+            return models.CellposeModel(gpu=gpu_flag, pretrained_model=pretrained)
 
         model = _build_cellpose_model(use_gpu)
 
@@ -2462,7 +2470,7 @@ class Cellpose():
                 masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
             except (RuntimeError, Exception) as e:
                 err_msg = str(e)
-                is_mps_error = torch.backends.mps.is_available() and (
+                is_mps_error = is_mps_available() and (
                     "sparse" in err_msg or "out of bounds" in err_msg
                     or "expanded size" in err_msg
                 )
@@ -2529,7 +2537,7 @@ class Cellpose():
                 logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
             except (RuntimeError, Exception) as e:
                 err_msg = str(e)
-                is_mps_error = torch.backends.mps.is_available() and (
+                is_mps_error = is_mps_available() and (
                     "sparse" in err_msg or "out of bounds" in err_msg
                     or "expanded size" in err_msg
                 )
@@ -2567,8 +2575,8 @@ class Cellpose():
                     logging.error(f"Error during cellpose evaluation: {e}")
                     raise e
         else:
-            # Evaluate parameter combinations
-            if self.NUMBER_OF_CORES <= 1:
+            # Evaluate parameter combinations (skip process spawning when GPU model is active)
+            if self.NUMBER_OF_CORES <= 1 or use_gpu:
                 results = [evaluate_masks(params) for params in param_grid]
             else:
                 results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
@@ -2908,12 +2916,22 @@ class CellposeTimeSeries:
                 mode='w+',
                 shape=(self.T, self.Y, self.X),
             )
-            def _cleanup_memmap_file(path):
+            def _cleanup_memmap_file(path, mmap_obj):
+                try:
+                    if mmap_obj is not None and not mmap_obj.closed:
+                        mmap_obj.close()
+                except OSError:
+                    pass
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-            weakref.finalize(full_masks, _cleanup_memmap_file, tmp_path)
+            weakref.finalize(
+                full_masks,
+                _cleanup_memmap_file,
+                tmp_path,
+                getattr(full_masks, '_mmap', None),
+            )
         else:
             full_masks = np.zeros((self.T, self.Y, self.X), dtype=np.uint16)
         
@@ -3653,10 +3671,13 @@ class CellSegmentation():
                 list_masks_nuclei.append(masks_nuclei_max)
                 list_masks_cytosol_no_nuclei.append(masks_cytosol_no_nuclei_max)
                 array_number_paired_masks[0] = metric_max
-                # Process slices in parallel
-                results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
-                    delayed(process_slice)(idx_value) for idx_value in list_idx
-                )
+                # Process slices (sequential when GPU is active or single core to avoid spawn/VRAM issues)
+                if self.NUMBER_OF_CORES <= 1 or is_gpu_available():
+                    results = [process_slice(idx_value) for idx_value in list_idx]
+                else:
+                    results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                        delayed(process_slice)(idx_value) for idx_value in list_idx
+                    )
                 # Collect results
                 for idx, (masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei, metric) in enumerate(results):
                     list_masks_complete_cells.append(masks_complete_cells)
@@ -6496,9 +6517,12 @@ class ParticleTracking:
                 df_processed['frame'] = t
                 return df_processed
 
-            processed_frames = Parallel(n_jobs=self.NUMBER_OF_CORES)(
-                delayed(process_frame)(t) for t in range(T)
-            )
+            if self.NUMBER_OF_CORES <= 1 or T <= 1:
+                processed_frames = [process_frame(t) for t in range(T)]
+            else:
+                processed_frames = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                    delayed(process_frame)(t) for t in range(T)
+                )
             # Filter out None results and check for empty list
             processed_frames = [df for df in processed_frames if df is not None and len(df) > 0]
             if not processed_frames:
@@ -6558,9 +6582,12 @@ class ParticleTracking:
                 dataframe['frame'] = i
                 return dataframe
 
-            dataframes = Parallel(n_jobs=self.NUMBER_OF_CORES)(
-                delayed(process_time_point)(i) for i in range(self.number_time_points)
-            )
+            if self.NUMBER_OF_CORES <= 1 or self.number_time_points <= 1:
+                dataframes = [process_time_point(i) for i in range(self.number_time_points)]
+            else:
+                dataframes = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                    delayed(process_time_point)(i) for i in range(self.number_time_points)
+                )
             df_all = pd.concat(dataframes, ignore_index=True)
             df_all['time'] = df_all['frame'] * self.step_size_in_sec
             
@@ -8263,7 +8290,7 @@ class Correlation:
                     print(f"Error in process_sample_linear for sample {i}: {e}")
                     return np.full(L, np.nan), np.zeros(L)
 
-            results = Parallel(n_jobs=-1)(
+            results = Parallel(n_jobs=-1, prefer="threads")(
                 delayed(process_sample_linear)(i) for i in range(self.primary_data.shape[0])
             )
             correlations_array = np.stack([r[0] for r in results], axis=0)
@@ -8416,7 +8443,7 @@ class Correlation:
                 except Exception as e:
                     print(f"Error in process_sample_multi_tau for sample {i}: {e}")
                     return np.full(len(global_lags_idx), np.nan), np.zeros(len(global_lags_idx))
-            results = Parallel(n_jobs=-1)(
+            results = Parallel(n_jobs=-1, prefer="threads")(
                 delayed(process_sample_multi_tau)(i) for i in range(self.primary_data.shape[0])
             )
             correlations_array = np.stack([r[0] for r in results], axis=0)
@@ -8506,7 +8533,7 @@ class Correlation:
                 m, _ = apply_baseline(m, lag_weights_total)
                 return m
             all_means = np.array(
-                Parallel(n_jobs=-1)(
+                Parallel(n_jobs=-1, prefer="threads")(
                     delayed(single_bootstrap_iteration)(_) for _ in range(self.BOOTSTRAP_ITERATIONS)
                 ),
                 dtype=np.float64
@@ -9467,9 +9494,14 @@ class Utilities():
     @staticmethod
     def get_one_drive_dir():
         if sys.platform.startswith('win'):
-            return Path(os.environ.get("OneDrive"))
-        else:
-            base = Path.home() / "Library" / "CloudStorage"
+            od = (
+                os.environ.get("OneDrive")
+                or os.environ.get("OneDriveCommercial")
+                or os.environ.get("OneDriveConsumer")
+            )
+            return Path(od) if od else None
+        base = Path.home() / "Library" / "CloudStorage"
+        if base.is_dir():
             for folder in base.iterdir():
                 if folder.is_dir() and "OneDrive" in folder.name:
                     return folder
@@ -9477,11 +9509,9 @@ class Utilities():
 
     @staticmethod
     def convert_str_to_path(file_path):
-        if type(file_path)== pathlib.PosixPath or type(file_path)== pathlib.WindowsPath:
-            file_path = file_path
-        else:
-            file_path = pathlib.Path(file_path)
-        return file_path
+        if isinstance(file_path, Path):
+            return file_path.expanduser()
+        return Path(file_path).expanduser()
 
     def clear_folder_except_substring(self, directory, substring):
         """
@@ -9577,7 +9607,7 @@ class Utilities():
                     else:
                         metadata_file = f"{func.__name__}_metadata.txt"
                     metadata_file_path = metadata_folder_path / metadata_file
-                    with open(metadata_file_path, 'w') as f:
+                    with open(metadata_file_path, 'w', encoding='utf-8') as f:
                         for key, value in metadata.items():
                             f.write(f"{key}: {value}\n")
                 return result
@@ -9591,10 +9621,10 @@ class Utilities():
         selected_image = kwargs.get('selected_image', args[1] if len(args) >= 2 else None)
         if data_folder_path is None or selected_image is None:
             raise ValueError("Missing required arguments: 'data_folder_path' and 'selected_image'")
-        results_name = f"results_{Path(data_folder_path).stem}_cell_id_{selected_image}"
+        results_name = f"results_{Path(data_folder_path).expanduser().stem}_cell_id_{selected_image}"
         results_folder_path = kwargs.get('results_folder_path')
         if results_folder_path is not None:
-            return Path(results_folder_path) / results_name
+            return Path(results_folder_path).expanduser() / results_name
         return Path().absolute() / 'results_live_cell' / results_name
 
 # =============================================================================

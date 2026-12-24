@@ -35,7 +35,7 @@ MODEL_URLS = {
 # Local cache directory (similar to Cellpose's ~/.cellpose/models/)
 _MODEL_DIR_ENV = os.environ.get("MICROLIVE_LOCAL_MODELS_PATH")
 _MODEL_DIR_DEFAULT = Path.home() / ".microlive" / "models"
-MODEL_DIR = Path(_MODEL_DIR_ENV) if _MODEL_DIR_ENV else _MODEL_DIR_DEFAULT
+MODEL_DIR = Path(_MODEL_DIR_ENV).expanduser() if _MODEL_DIR_ENV else _MODEL_DIR_DEFAULT
 
 
 # =============================================================================
@@ -125,7 +125,7 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
                 f.write(buffer)
         
         f.close()
-        shutil.move(f.name, dst)
+        os.replace(f.name, dst)
         logger.info(f"Successfully downloaded model to {dst}")
         
     except Exception as e:

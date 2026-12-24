@@ -177,6 +177,11 @@ def pipeline_particle_tracking(
         ... )
         >>> print(f"Found {len(df)} spots, D = {D[0]:.4f} um²/s")
     """
+    # Normalize path inputs (accept str or Path, expand '~')
+    data_folder_path = pathlib.Path(data_folder_path).expanduser()
+    if results_folder_path is not None:
+        results_folder_path = pathlib.Path(results_folder_path).expanduser()
+
     # Read images and metadata from LIF file
     (
         list_images,
@@ -452,6 +457,11 @@ def process_single_image(
     Raises:
         ValueError: If list_images or list_names is None.
     """
+    # Normalize path inputs (accept str or Path, expand '~')
+    data_folder_path = pathlib.Path(data_folder_path).expanduser()
+    if results_folder_path is not None:
+        results_folder_path = pathlib.Path(results_folder_path).expanduser()
+
     # Ensure lists are properly formatted
     channels_spots = [channels_spots] if not isinstance(channels_spots, list) else channels_spots
     channels_cytosol = [channels_cytosol] if not isinstance(channels_cytosol, list) else channels_cytosol

@@ -39,7 +39,7 @@ def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, S
         "use_ml_for_spot_clasification": use_ml_for_spot_clasification
     }
 
-    with open(filename, 'w') as file:
+    with open(filename, 'w', encoding='utf-8') as file:
         max_key_length = max(len(key) for key in metadata.keys())
         for key, value in metadata.items():
             file.write(f"{key.ljust(max_key_length)} : {value}\n")
@@ -56,16 +56,20 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                       SNR_SELECTION_FOR_CHANNEL_1,selected_time_point,voxel_z_nm,channels_cytosol,channels_nucleus, PLOT_FILTERED_IMAGES,SPOT_SIZE_PX,
                       MEMORY,MIN_LEN_TRAJECTORY,low_quality_pdf,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,pixel_xy_um,
                       show_plot=True):
+    data_folder_path = Path(data_folder_path).expanduser()
+    current_dir = Path(current_dir).expanduser()
+    results_folder_summary = Path(results_folder_summary).expanduser()
+    safe_lif_name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', '_', str(original_lif_name)).strip(' .') or 'unnamed'
     list_images_quality = []
     list_results_df =[]
     date_lif = data_folder_path.stem[:8]
     construct_lif = data_folder_path.stem[9:]
     list_image_paths_for_pdf = []
-    path_summary_df = results_folder_summary.joinpath('results_quantification_'+original_lif_name+ '.csv')
-    path_summary_pdf= results_folder_summary.joinpath('results_quantification_'+original_lif_name+'.pdf')
-    path_summary_metadata = results_folder_summary.joinpath('metadata_'+original_lif_name+'.txt')
-    path_summary_wisker_plot = results_folder_summary.joinpath('results_efficiency_'+original_lif_name+ '.png')
-    path_summary_croparray = results_folder_summary.joinpath('croparray_'+original_lif_name+'.pdf')
+    path_summary_df = results_folder_summary.joinpath('results_quantification_' + safe_lif_name + '.csv')
+    path_summary_pdf = results_folder_summary.joinpath('results_quantification_' + safe_lif_name + '.pdf')
+    path_summary_metadata = results_folder_summary.joinpath('metadata_' + safe_lif_name + '.txt')
+    path_summary_wisker_plot = results_folder_summary.joinpath('results_efficiency_' + safe_lif_name + '.png')
+    path_summary_croparray = results_folder_summary.joinpath('croparray_' + safe_lif_name + '.pdf')
     list_quality_text = []
     list_crop_array_paths = []
     list_tracking_success = []  
@@ -273,24 +277,25 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         for i, image_path in enumerate(list_image_paths_for_pdf):
             pdf.add_page()
             pdf.set_xy(10, 10)
-            pdf.cell(0, 10, list_quality_text[i], 0, 1, 'L')
+            safe_quality = str(list_quality_text[i]).encode('latin-1', errors='replace').decode('latin-1')
+            pdf.cell(0, 10, safe_quality, 0, 1, 'L')
             if low_quality_pdf:
-                img = Image.open(image_path)
-                base_width = 150  # Desired width in mm in the PDF
-                w_percent = (base_width / float(img.size[0]))
-                h_size = int((float(img.size[1]) * float(w_percent)))  # Height in mm to maintain aspect ratio
-                # Temporarily save resized image for quality adjustment
-                temp_path = Path(image_path).with_name(Path(image_path).stem + '_temp').with_suffix('.jpg')
-                img.save(temp_path, 'JPEG', quality=85)  # You can adjust quality to manage file size
+                with Image.open(image_path) as img:
+                    base_width = 150  # Desired width in mm in the PDF
+                    w_percent = (base_width / float(img.size[0]))
+                    h_size = int((float(img.size[1]) * float(w_percent)))  # Height in mm to maintain aspect ratio
+                    # Temporarily save resized image for quality adjustment
+                    temp_path = Path(image_path).with_name(Path(image_path).stem + '_temp').with_suffix('.jpg')
+                    img.save(temp_path, 'JPEG', quality=85)  # You can adjust quality to manage file size
                 pdf.image(str(temp_path), x=25, y=25, w=base_width, h=h_size)  # Now specifying both width and height
                 temp_path.unlink()  # Delete the temporary file
             else:
                 # Directly embed the image at specified dimensions without resizing beforehand
-                img = Image.open(image_path)
-                w_percent = (150 / float(img.size[0]))
-                h_size = int((float(img.size[1]) * float(w_percent)))  # Calculate height to maintain aspect ratio
+                with Image.open(image_path) as img:
+                    w_percent = (150 / float(img.size[0]))
+                    h_size = int((float(img.size[1]) * float(w_percent)))  # Calculate height to maintain aspect ratio
                 pdf.image(str(image_path), x=25, y=25, w=150, h=h_size)
-        pdf.output(path_summary_pdf)
+        pdf.output(str(path_summary_pdf))
     else:
         print(f"Warning: fpdf not installed. Skipping PDF creation: {path_summary_pdf}")
         print("Install with: pip install fpdf2")

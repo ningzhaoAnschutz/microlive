@@ -11,6 +11,7 @@ and the Aurora presentation layer used by the final :class:`GUI` window.
 import sys
 import os
 import gc
+import hashlib
 import html
 from joblib import cpu_count
 NUMBER_OF_CORES = cpu_count()
@@ -147,6 +148,84 @@ def _aurora_metric(default, windows):
 # UI DIALOGS, WIDGET, PLOTTING CLASSES
 # =============================================================================
 
+_WIN_RESERVED_STEMS = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _same_local_path(path_a, path_b):
+    """Compare two filesystem paths using native OS normalization."""
+    if not path_a or not path_b:
+        return False
+    try:
+        return Path(path_a).expanduser() == Path(path_b).expanduser()
+    except Exception:
+        return str(path_a) == str(path_b)
+
+
+def _ensure_dialog_extension(file_path, selected_filter="", default_ext=""):
+    """Append an appropriate extension when a save dialog returns none."""
+    if not file_path or Path(file_path).suffix:
+        return file_path
+    match = re.search(r"\*\.([A-Za-z0-9]+)", str(selected_filter or ""))
+    ext = match.group(1).lower() if match else str(default_ext or "").lstrip(".").lower()
+    return f"{file_path}.{ext}" if ext else file_path
+
+
+def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
+    """Write RGB/gray frames via OpenCV safely across Windows and macOS."""
+    height, width = frames[0].shape[:2]
+    pad_h, pad_w = height % 2, width % 2
+    even_h, even_w = height + pad_h, width + pad_w
+    native_path = os.fspath(Path(file_path))
+    tmp_path = None
+    write_target = native_path
+    # OpenCV VideoWriter on Windows can fail on non-ASCII ANSI paths.
+    if sys.platform == "win32" and not native_path.isascii():
+        fd = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+        tmp_path = fd.name
+        fd.close()
+        write_target = tmp_path
+
+    codecs = ("avc1", "mp4v") if ext == ".mp4" else ("MJPG",)
+    out = None
+    try:
+        for codec in codecs:
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            candidate = cv2.VideoWriter(write_target, fourcc, fps, (even_w, even_h), isColor=is_color)
+            if candidate.isOpened():
+                out = candidate
+                break
+            candidate.release()
+        if out is None:
+            return False
+        for frame in frames:
+            if pad_h or pad_w:
+                pad_spec = ((0, pad_h), (0, pad_w), (0, 0)) if frame.ndim == 3 else ((0, pad_h), (0, pad_w))
+                frame = np.pad(frame, pad_spec, mode='edge')
+            if is_color and frame.ndim == 3:
+                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            elif frame.ndim == 2:
+                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+            out.write(frame)
+        out.release()
+        out = None
+        if tmp_path is not None:
+            os.replace(tmp_path, native_path)
+            tmp_path = None
+        return True
+    finally:
+        if out is not None:
+            out.release()
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 # Warnings and logging configuration
 def configure_logging_and_styles():
     """
@@ -161,7 +240,7 @@ def configure_logging_and_styles():
         level=logging.INFO,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
         handlers=[
-            logging.FileHandler(log_file),
+            logging.FileHandler(log_file, encoding='utf-8'),
             logging.StreamHandler()
         ]
     )
@@ -173,7 +252,11 @@ def configure_logging_and_styles():
     def qt_message_handler(msg_type, context, message):
         msg = str(message)
         if "parse stylesheet" not in msg.lower():
-            sys.__stderr__.write(msg + "\n")
+            if sys.__stderr__ is not None:
+                try:
+                    sys.__stderr__.write(msg + "\n")
+                except (OSError, UnicodeEncodeError):
+                    pass
             if msg_type == QtMsgType.QtWarningMsg:
                 logging.warning(f"Qt Warning: {msg}")
             elif msg_type == QtMsgType.QtCriticalMsg:
@@ -2765,7 +2848,8 @@ class MicroLiveGUI(QMainWindow):
         )
         if not file_paths:
             return
-        for path in file_paths:
+        for raw_path in file_paths:
+            path = os.fspath(Path(raw_path))
             if path in self.loaded_lif_files:
                 continue
             lower_path = path.lower()
@@ -2828,7 +2912,7 @@ class MicroLiveGUI(QMainWindow):
         info = item.data(0, Qt.UserRole) or {}
         if info.get('tif'):
             # Load as single-scene TIFF
-            if getattr(self, 'data_folder_path', None) == info['file']:
+            if self.image_stack is not None and _same_local_path(getattr(self, 'data_folder_path', None), info.get('file')):
                 return
             ok = self.load_tif_image(info['file'])
             if ok is False:
@@ -3449,6 +3533,7 @@ class MicroLiveGUI(QMainWindow):
         self.source_total_frames = 0
         self.active_frame_range = None
         self.data_folder_path = None
+        self.lif_reader = None
         self.colocalization_results = None
         self.current_total_plots = None
 
@@ -3540,10 +3625,13 @@ class MicroLiveGUI(QMainWindow):
         if not file_path:
             return
         self.loaded_lif_files.pop(file_path, None)
+        for existing_key in list(self.loaded_lif_files.keys()):
+            if _same_local_path(existing_key, file_path):
+                self.loaded_lif_files.pop(existing_key, None)
         idx = self.image_tree.indexOfTopLevelItem(item)
         if idx >= 0:
             self.image_tree.takeTopLevelItem(idx)
-        if hasattr(self, 'data_folder_path') and str(self.data_folder_path) == file_path:
+        if _same_local_path(getattr(self, 'data_folder_path', None), file_path):
             self._clear_loaded_image_ui_state()
 
     def close_all_files(self):
@@ -13340,14 +13428,12 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.warning(self, "No Data", "No MSD data to export. Calculate MSD first.")
             return
         
-        # Generate filename
-        base_name = self.file_label.text().split('.')[0] if hasattr(self, 'file_label') else 'data'
-        base_name = re.sub(r'[^\w\-_\. ]', '_', base_name)
-        default_name = f"msd_dataframe_{base_name}.csv"
+        default_name = self.get_default_export_filename(prefix="msd_dataframe", extension="csv")
         
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Export MSD DataFrame", default_name, "CSV Files (*.csv);;All Files (*)"
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "csv")
         
         if file_path:
             self.msd_per_trajectory.to_csv(file_path, index=False)
@@ -13358,13 +13444,12 @@ class MicroLiveGUI(QMainWindow):
         if getattr(self, 'msd_fit_summary', None) is None:
             QMessageBox.warning(self, "No Data", "No MSD fit summary available. Calculate MSD first.")
             return
-        base_name = self.file_label.text().split('.')[0] if hasattr(self, 'file_label') else 'data'
-        base_name = re.sub(r'[^\w\-_\. ]', '_', base_name)
-        default_name = f"msd_fit_summary_{base_name}.csv"
-        file_path, _ = QFileDialog.getSaveFileName(
+        default_name = self.get_default_export_filename(prefix="msd_fit_summary", extension="csv")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Export MSD Fit Summary", default_name,
             "CSV Files (*.csv);;All Files (*)"
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "csv")
         if file_path:
             self.msd_fit_summary.to_csv(file_path, index=False)
             QMessageBox.information(self, "Export Complete", f"MSD fit summary exported to:\n{file_path}")
@@ -13375,14 +13460,12 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.warning(self, "No Data", "No MSD plot to export. Calculate MSD first.")
             return
         
-        # Generate filename
-        base_name = self.file_label.text().split('.')[0] if hasattr(self, 'file_label') else 'data'
-        base_name = re.sub(r'[^\w\-_\. ]', '_', base_name)
-        default_name = f"msd_plot_{base_name}.png"
+        default_name = self.get_default_export_filename(prefix="msd_plot", extension="png")
         
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Export MSD Plot", default_name, "PNG Files (*.png);;All Files (*)"
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "png")
         
         if file_path:
             self.figure_msd.savefig(file_path, dpi=300, bbox_inches='tight')
@@ -17323,8 +17406,10 @@ class MicroLiveGUI(QMainWindow):
                                 "Please run Distance colocalization first.")
             return
 
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Distance Colocalization Data", "", "CSV Files (*.csv)")
+        default_name = self.get_default_export_filename(prefix="distance_colocalization_data", extension="csv")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export Distance Colocalization Data", default_name, "CSV Files (*.csv)")
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "csv")
         if not file_path:
             return
 
@@ -17345,8 +17430,10 @@ class MicroLiveGUI(QMainWindow):
                                 "Please run Distance colocalization first.")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Distance Colocalization Image", "", "PNG Files (*.png);;PDF Files (*.pdf)")
+        default_name = self.get_default_export_filename(prefix="distance_colocalization", extension="png")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export Distance Colocalization Image", default_name, "PNG Files (*.png);;PDF Files (*.pdf)")
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "png")
         
         if not file_path:
             return
@@ -17904,8 +17991,10 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.warning(self, "No Data", "No verification data to export.")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Visual Verification Data", "", "CSV Files (*.csv)")
+        default_name = self.get_default_export_filename(prefix="verify_visual_data", extension="csv")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export Visual Verification Data", default_name, "CSV Files (*.csv)")
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "csv")
         
         if not file_path:
             return
@@ -18227,8 +18316,10 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.warning(self, "No Data", "No verification data to export.")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Distance Verification Data", "", "CSV Files (*.csv)")
+        default_name = self.get_default_export_filename(prefix="verify_distance_data", extension="csv")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export Distance Verification Data", default_name, "CSV Files (*.csv)")
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "csv")
         
         if not file_path:
             return
@@ -19347,29 +19438,42 @@ class MicroLiveGUI(QMainWindow):
 
     def get_default_export_filename(self, prefix=None, extension=None):
         # Base file name comes from file_label if available
-        base_file_name = self.file_label.text() if hasattr(self, 'file_label') else 'tracking_data'
-        base_file_name = base_file_name.split('.')[0]
+        raw_base = self.file_label.text() if hasattr(self, 'file_label') else ''
+        raw_base = raw_base.strip() or 'tracking_data'
+        base_file_name = re.sub(r'\.ome$', '', Path(raw_base).stem, flags=re.IGNORECASE) or raw_base.split('.')[0]
         # Selected image name if available
-        selected_image_name = self.selected_image_name if hasattr(self, 'selected_image_name') else ''
-        # Sanitize strings
-        safe_base_file_name = re.sub(r'[^\w\-_\. ]', '_', base_file_name)
-        safe_image_name = re.sub(r'[^\w\-_\. ]', '_', selected_image_name)
-        # Build name components
+        selected_image_name = getattr(self, 'selected_image_name', '') or ''
+        # Sanitize strings (strip Windows-illegal trailing dots/spaces)
+        safe_base_file_name = re.sub(r'[^\w\-_\. ]', '_', base_file_name).strip(' .')
+        safe_image_name = re.sub(r'[^\w\-_\. ]', '_', str(selected_image_name)).strip(' .')
+        # Build dataset stem and bound length for Windows MAX_PATH safety
+        dataset_parts = []
+        if safe_base_file_name:
+            dataset_parts.append(safe_base_file_name)
+        if safe_image_name and safe_image_name != safe_base_file_name:
+            dataset_parts.append(safe_image_name)
+        dataset_stem = '_'.join(dataset_parts) or 'tracking_data'
+        if len(dataset_stem) > 80:
+            digest = hashlib.sha1(dataset_stem.encode('utf-8')).hexdigest()[:6]
+            dataset_stem = f"{dataset_stem[:73].rstrip(' .')}_{digest}"
+        # Build name components (always preserve prefix and frame range)
         name_components = []
         if prefix:
-            name_components.append(prefix)
-        name_components.append(safe_base_file_name)
-        # Only add image name if different from base file name (avoid duplication)
-        if safe_image_name and safe_image_name != safe_base_file_name:
-            name_components.append(safe_image_name)
+            name_components.append(str(prefix).strip(' .'))
+        name_components.append(dataset_stem)
         # Mark the exported frame range when a crop is active.
         fr = getattr(self, 'active_frame_range', None)
         if fr is not None and not fr.is_full:
             name_components.append(f"frames_{fr.start:03d}-{fr.end:03d}")
-        final_name = '_'.join([comp for comp in name_components if comp])
+        final_name = '_'.join([comp for comp in name_components if comp]).strip(' .') or 'tracking_data'
+        # Neutralize Win32 reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+        if final_name.split('.')[0].upper() in _WIN_RESERVED_STEMS:
+            final_name = f"_{final_name}"
         # Append extension if provided
         if extension:
-            final_name += f".{extension}"
+            ext_clean = str(extension).lstrip('.')
+            if ext_clean:
+                final_name += f".{ext_clean}"
         return final_name
 
     def on_comments_combo_changed(self, index):
@@ -20315,13 +20419,14 @@ class MicroLiveGUI(QMainWindow):
             return
         default_filename = self.get_default_export_filename(prefix=default_prefix, extension="avi")
         options = QFileDialog.Options()
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             dialog_title,
             default_filename,
             "AVI Video (*.avi);;MP4 Video (*.mp4);;GIF (*.gif)",
             options=options,
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "avi")
         if not file_path:
             return
         _, ext = os.path.splitext(file_path)
@@ -20354,34 +20459,24 @@ class MicroLiveGUI(QMainWindow):
             plot_fn()
             canvas.draw_idle()
 
-        if ext == ".gif":
-            imageio.mimsave(file_path, frames, duration=0.1)
-        elif ext in (".mp4", ".avi"):
-            height, width = frames[0].shape[:2]
-            pad_h, pad_w = height % 2, width % 2
-            even_h, even_w = height + pad_h, width + pad_w
-            fourcc = cv2.VideoWriter_fourcc(*('mp4v' if ext == '.mp4' else 'MJPG'))
-            is_color = frames[0].ndim == 3 and frames[0].shape[2] == 3
-            out = cv2.VideoWriter(file_path, fourcc, 10, (even_w, even_h), isColor=is_color)
-            if not out.isOpened():
-                out.release()
-                QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
-                return
-            for frame in frames:
-                if pad_h or pad_w:
-                    pad_spec = ((0, pad_h), (0, pad_w), (0, 0)) if frame.ndim == 3 else ((0, pad_h), (0, pad_w))
-                    frame = np.pad(frame, pad_spec, mode='edge')
-                if is_color:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                elif frame.ndim == 2:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                out.write(frame)
-            out.release()
-        out_p = Path(file_path)
-        if not out_p.is_file() or out_p.stat().st_size == 0:
-            QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
+        if not frames:
+            QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
             return
-        QMessageBox.information(self, "Export Video", f"{done_label} exported successfully to:\n{file_path}")
+        try:
+            if ext == ".gif":
+                imageio.mimsave(file_path, frames, duration=0.1)
+            elif ext in (".mp4", ".avi"):
+                is_color = frames[0].ndim == 3 and frames[0].shape[2] == 3
+                if not _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=is_color):
+                    QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
+                    return
+            out_p = Path(file_path)
+            if not out_p.is_file() or out_p.stat().st_size == 0:
+                QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
+                return
+            QMessageBox.information(self, "Export Video", f"{done_label} exported successfully to:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export Failed", f"An error occurred while exporting video:\n{e}")
 
     def export_tracking_video(self):
         """Export the tracking visualization as a video (AVI, MP4, or GIF)."""
@@ -20703,10 +20798,11 @@ class MicroLiveGUI(QMainWindow):
             return
         default_filename = self.get_default_export_filename(prefix="tracking_visualization_video", extension="avi")
         options = QFileDialog.Options()
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Export Tracking Visualization Video", default_filename,
             "AVI Video (*.avi);;MP4 Video (*.mp4);;GIF (*.gif)", options=options
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "avi")
         if not file_path:
             return
         ext = os.path.splitext(file_path)[1].lower()
@@ -20758,24 +20854,16 @@ class MicroLiveGUI(QMainWindow):
             self.current_frame = saved_frame
             self._sync_tyx_masks_for_frame(saved_frame)
             self.display_tracking_visualization()
+        if not frames:
+            QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
+            return
         try:
             if ext == ".gif":
                 imageio.mimsave(file_path, frames, duration=0.1)
             elif ext in (".mp4", ".avi"):
-                height, width, _ = frames[0].shape
-                pad_h, pad_w = height % 2, width % 2
-                even_h, even_w = height + pad_h, width + pad_w
-                fourcc = cv2.VideoWriter_fourcc(*('mp4v' if ext == '.mp4' else 'MJPG'))
-                out = cv2.VideoWriter(file_path, fourcc, 10, (even_w, even_h))
-                if not out.isOpened():
-                    out.release()
+                if not _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
                     QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
                     return
-                for frame in frames:
-                    if pad_h or pad_w:
-                        frame = np.pad(frame, ((0, pad_h), (0, pad_w), (0, 0)), mode='edge')
-                    out.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-                out.release()
             out_p = Path(file_path)
             if not out_p.is_file() or out_p.stat().st_size == 0:
                 QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
@@ -20928,6 +21016,9 @@ class MicroLiveGUI(QMainWindow):
 
     def closeEvent(self, event):
         """Stop active timers and release pyplot-registered figures on window close."""
+        if hasattr(self, 'loaded_lif_files') and isinstance(self.loaded_lif_files, dict):
+            self.loaded_lif_files.clear()
+        self.lif_reader = None
         if hasattr(self, 'stop_all_playback'):
             try:
                 self.stop_all_playback()
@@ -21396,7 +21487,7 @@ class AuroraGUI(MicroLiveGUI):
         for index in range(self.image_tree.topLevelItemCount()):
             info = self.image_tree.topLevelItem(index).data(0, Qt.UserRole) or {}
             if info.get("file"):
-                existing_paths.add(str(info["file"]))
+                existing_paths.add(Path(info["file"]).expanduser())
 
         super().open_image()
 
@@ -21404,7 +21495,7 @@ class AuroraGUI(MicroLiveGUI):
         for index in range(self.image_tree.topLevelItemCount()):
             item = self.image_tree.topLevelItem(index)
             info = item.data(0, Qt.UserRole) or {}
-            if info.get("file") and str(info["file"]) not in existing_paths:
+            if info.get("file") and Path(info["file"]).expanduser() not in existing_paths:
                 new_items.append(item)
         if not new_items:
             return
@@ -21415,9 +21506,10 @@ class AuroraGUI(MicroLiveGUI):
 
         info = target.data(0, Qt.UserRole) or {}
         target_path = str(info.get("file", ""))
-        loaded_path = str(getattr(self, "data_folder_path", "") or "")
         already_loaded = bool(
-            target_path and self.image_stack is not None and loaded_path == target_path
+            target_path
+            and self.image_stack is not None
+            and _same_local_path(getattr(self, "data_folder_path", None), target_path)
         )
         if already_loaded:
             signals_were_blocked = self.image_tree.blockSignals(True)
@@ -21426,8 +21518,10 @@ class AuroraGUI(MicroLiveGUI):
         else:
             self.image_tree.setCurrentItem(target)
 
-        loaded_path = str(getattr(self, "data_folder_path", "") or "")
-        if target_path and (self.image_stack is None or loaded_path != target_path):
+        if target_path and (
+            self.image_stack is None
+            or not _same_local_path(getattr(self, "data_folder_path", None), target_path)
+        ):
             self.on_tree_item_clicked(target, 0)
 
     def _add_workspace_header(self, icon_path):
@@ -22181,6 +22275,12 @@ def main():
         os.environ.setdefault("QT_MAC_WANTS_LAYER", "1")
 
     _configure_windows_high_dpi_scaling()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("zhaolab.microlive.aurora")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     if sys.platform == "win32":

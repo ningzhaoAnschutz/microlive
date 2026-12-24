@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Live-cell microscopy image analysis and single-molecule measurements"
 readme = "README.md"
 license = "GPL-3.0-or-later"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 authors = [
     { name = "Luis U. Aguilera" },
     { name = "William S. Raymond" },
@@ -155,6 +155,7 @@ exclude = [
     "**/micro_gui.log",
     "**/__pycache__",
     "**/*.pyc",
+    "**/.DS_Store",
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
@@ -163,6 +164,7 @@ exclude = [
 "microlive/data/icons/icon_aurora_app.png" = "microlive/data/icons/icon_aurora_app.png"
 "microlive/data/icons/icon_aurora_app.icns" = "microlive/data/icons/icon_aurora_app.icns"
 "microlive/data/icons/icon_aurora_app.ico" = "microlive/data/icons/icon_aurora_app.ico"
+"microlive/data/icons/icon_micro.png" = "microlive/data/icons/icon_micro.png"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -190,10 +192,17 @@ exclude = [
     "__pycache__",
     "*.pyc",
     "*.log",
+    ".DS_Store",
+    "**/.DS_Store",
 ]
 
 [tool.hatch.build.targets.sdist.force-include]
 "microlive/data/models/spot_detection_cnn.pth" = "microlive/data/models/spot_detection_cnn.pth"
+"microlive/data/icons/icon_gui.png" = "microlive/data/icons/icon_gui.png"
+"microlive/data/icons/icon_aurora_app.png" = "microlive/data/icons/icon_aurora_app.png"
+"microlive/data/icons/icon_aurora_app.icns" = "microlive/data/icons/icon_aurora_app.icns"
+"microlive/data/icons/icon_aurora_app.ico" = "microlive/data/icons/icon_aurora_app.ico"
+"microlive/data/icons/icon_micro.png" = "microlive/data/icons/icon_micro.png"
 
 # =============================================================================
 # Tool Configuration

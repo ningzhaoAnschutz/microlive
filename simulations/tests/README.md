@@ -22,7 +22,7 @@ python run_test.py --sim-dir ../results_multicell --config ../config_multicell.y
 |:---|:---|
 | Ground Truth Quality | <10% particles in background |
 | Colocalization | ≤25% error on Ch1/Ch2 rates |
-| Photobleaching | ≤30% error on decay rate k |
+| Photobleaching | ≤0.10 retained intensity error |
 | Spot Detection | ≥80% true positive rate |
 | Position Accuracy | ≥50% recall or <5px mean error |
 | Compartment Assignment | ≥75% nucleus/cytosol accuracy |
@@ -46,7 +46,7 @@ python run_test_gui.py
 
 # Multi-cell
 python run_test_gui.py \
-    --gui-dir ../kk_results_simulated_spots \
+    --gui-dir ../results_multicell_gui \
     --gt-dir ../results_multicell \
     --config ../config_multicell.yaml
 ```
@@ -56,7 +56,7 @@ python run_test_gui.py \
 | Segmentation | Exact cell count match |
 | Spot Count per Cell | ≤60% error per cell |
 | Compartment Assignment | ≥70% accuracy |
-| Photobleaching | ≤30% error per channel |
+| Photobleaching | ≤0.10 retained intensity error per channel |
 | MSD | ≤80% error on D |
 | Colocalization | ≤25% absolute error |
 | is_colocalized Tracking | ≥75% per-particle accuracy |
@@ -102,6 +102,6 @@ Common utilities imported by both test scripts:
 
 | Argument | `run_test.py` | `run_test_gui.py` |
 |:---|:---|:---|
-| Simulation / GUI dir | `../results` | `../results_single_cell_gui` |
+| Simulation / GUI dir | `../results_single_cell` | `../results_single_cell_gui` |
 | Ground truth dir | (same as sim dir) | `../results_single_cell` |
 | Config | `../config_simple.yaml` | `../config_simple.yaml` |
