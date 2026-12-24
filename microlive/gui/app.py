@@ -7229,9 +7229,11 @@ class MicroLiveGUI(QMainWindow):
             "Drag the slider below to detect cell boundaries.<br>"
             "<i>Segmentation updates automatically.</i>"
         )
+        watershed_instructions.setObjectName("watershedInstructions")
         watershed_instructions.setTextFormat(Qt.RichText)
         watershed_instructions.setWordWrap(True)
-        watershed_instructions.setStyleSheet("color: #cccccc; font-size: 10px; padding: 4px; background-color: #2a2a2a; border-radius: 4px;")
+        watershed_instructions.setStyleSheet("")
+        self.watershed_instructions_label = watershed_instructions
         watershed_tab_layout.addWidget(watershed_instructions)
         
         # === MAIN THRESHOLD SLIDER (Prominent, Green, Large) ===
@@ -21885,6 +21887,8 @@ class AuroraGUI(MicroLiveGUI):
             self.channelControlsTabs.setStyleSheet("")
         if hasattr(self, "tracked_channels_list"):
             self.tracked_channels_list.setStyleSheet("")
+        if hasattr(self, "watershed_instructions_label"):
+            self.watershed_instructions_label.setStyleSheet("")
         icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
         for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
             if hasattr(toolbar, "apply_icon_color"):
@@ -21917,6 +21921,7 @@ class AuroraGUI(MicroLiveGUI):
             QMainWindow, QWidget {{ background: {c['base']}; color: {c['text']}; font-size: {base_font}; }}
             QLabel, QCheckBox, QRadioButton, QWidget#transparentContainer {{ background: transparent; }}
             QListWidget#trackedChannelsList {{ background: {c['field']}; color: {'#00d4aa' if dark else '#00796b'}; border: 1px solid {c['border']}; border-radius: 5px; font-size: {small_font}; }}
+            QLabel#watershedInstructions {{ background: {c['raised']}; color: {c['muted']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 6px 8px; font-size: {small_font}; }}
             QFrame#auroraHeader {{ background: {c['surface']}; border-bottom: 1px solid {c['border']}; }}
             QLabel#auroraLogo {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; }}
             QFrame#auroraDivider {{ color: {c['border_hi']}; }}

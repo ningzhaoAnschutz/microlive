@@ -1924,6 +1924,22 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         assert qapp.palette().color(QPalette.Window).lightness() < 60
         dark_icon_lum = _mean_visible_rgb(first_btn.icon())
         assert dark_icon_lum > 150, f"Dark-mode toolbar icon too dark: {dark_icon_lum}"
+
+        # 6. Watershed instructions banner follows Dark/Light theme without inline dark box
+        win.tabs.setCurrentIndex(2)
+        win.segmentation_method_tabs.setCurrentIndex(0)
+        qapp.processEvents()
+        ws_lbl = win.watershed_instructions_label
+        assert ws_lbl.objectName() == "watershedInstructions"
+        assert ws_lbl.styleSheet() == ""
+
+        win.applyTheme(False)
+        qapp.processEvents()
+        assert ws_lbl.grab().toImage().pixelColor(4, 4).lightness() > 220
+
+        win.applyTheme(True)
+        qapp.processEvents()
+        assert ws_lbl.grab().toImage().pixelColor(4, 4).lightness() < 60
     finally:
         win.close()
         win.deleteLater()
