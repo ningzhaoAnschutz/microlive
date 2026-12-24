@@ -1,6 +1,19 @@
 """Session-scoped synthetic test fixtures shared across MicroLive test modules."""
 
+import os
+import sys
 from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if sys.platform == "win32":
+    # Import PyQt5 before cv2 (imported by test modules) so OpenCV's DLL path setup
+    # cannot interfere with Qt's platform plugin discovery on Windows.
+    import PyQt5
+
+    if not os.environ.get("QT_PLUGIN_PATH") and not os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
+        _qt_plugins = os.path.join(os.path.dirname(PyQt5.__file__), "Qt5", "plugins")
+        if os.path.isdir(_qt_plugins):
+            os.environ["QT_PLUGIN_PATH"] = _qt_plugins
 
 import numpy as np
 import pytest
