@@ -53,6 +53,14 @@ def read_lif_files_in_folder(folder_path):
     list_folders = list(folder_path.glob('*.lif'))
     return list_folders
 
+def _scale_to_255(arr):
+    """Scale array linearly to [0, 255], returning zeros for constant inputs."""
+    amin, amax = np.min(arr), np.max(arr)
+    if amax > amin:
+        return (arr - amin) / (amax - amin) * 255.0
+    return np.zeros_like(arr, dtype=np.float32)
+
+
 def find_nearest(array, value):
     # function to find the index of the nearest value in an array
     array = np.asarray(array)
@@ -447,7 +455,7 @@ def create_image_arrays(list_concatenated_images, selected_image=0, FRAP_channel
     
     
     image_TXY = image_TZXYC[:,0,:,:,FRAP_channel_to_quantify] # shape (T X Y)
-    image_TXY_8bit = (image_TXY - np.min(image_TXY)) / (np.max(image_TXY) - np.min(image_TXY)) * 255
+    image_TXY_8bit = _scale_to_255(image_TXY)
 
     # Determine stable reference channel for segmentation
     num_channels = image_TZXYC.shape[-1]
@@ -460,7 +468,7 @@ def create_image_arrays(list_concatenated_images, selected_image=0, FRAP_channel
     else:
         stable_FRAP_channel = 0
     image_TXY_stable_FRAP = image_TZXYC[:,0,:,:,stable_FRAP_channel] # shape (T X Y)
-    image_TXY_stable_FRAP_8bit = (image_TXY_stable_FRAP - np.min(image_TXY_stable_FRAP)) / (np.max(image_TXY_stable_FRAP) - np.min(image_TXY_stable_FRAP)) * 255
+    image_TXY_stable_FRAP_8bit = _scale_to_255(image_TXY_stable_FRAP)
 
     masks_TXY, background_mask, pseudo_cytosol_masks_TXY = segment_image(image_TXY_stable_FRAP_8bit, step_size=segmentation_step_size, pretrained_model_segmentation=pretrained_model_segmentation,frap_time=frap_time,stable_FRAP_channel=FRAP_channel_to_quantify,min_diameter=min_diameter)
    
@@ -530,9 +538,10 @@ def concatenate_images(list_images, list_names, convert_to_8bit=False, list_time
         if convert_to_8bit:
             # number of channels
             number_channels = image.shape[-1]
+            image_8bit = np.zeros(image.shape, dtype=np.uint8)
             for ch in range(number_channels):
-                image[..., ch] = (image[..., ch] - np.min(image[..., ch])) / (np.max(image[..., ch]) - np.min(image[..., ch])) * 255
-                image[..., ch] = image[..., ch].astype(np.uint8)
+                image_8bit[..., ch] = _scale_to_255(image[..., ch]).astype(np.uint8)
+            image = image_8bit
         list_concatenated_images.append(image)
         list_names_concatenated_images.append(cell_id)
         list_time_concatenated.append(list_time)
@@ -785,13 +794,15 @@ def detect_roi_by_tracking(
     max_roi_displacement_px,
     FRAP_channel_to_quantify=0,
     show_binary_plot=False,
-    list_selected_frames=[0, 10, 40, 100, 139],
+    list_selected_frames=None,
     list_selected_frame_values_real_time=None,
     mask_intensity_background=None,
 ):
     """
     Fallback: TrackPy-based detection, wrap in try/except.
     """
+    if list_selected_frames is None:
+        list_selected_frames = [0, 10, 40, 100, 139]
     try:
         # Use similar logic as in find_frap_roi's else branch
         list_max_percentile = np.linspace(95, 100, 5, dtype=int)
@@ -875,7 +886,7 @@ def find_frap_roi(
     FRAP_channel_to_quantify=0,
     stable_FRAP_channel=0,
     show_binary_plot=False,
-    list_selected_frames=[0, 10, 40, 100, 139],
+    list_selected_frames=None,
     list_selected_frame_values_real_time=None,
     mask_intensity_background=None,
     use_frap_time_for_roi_detection=True,
@@ -970,9 +981,11 @@ def remove_cell_without_roi_detection(df_tracking_all, threhsold=0.08):
 
 
 
-def plot_images_frap(image_TZXYC, list_selected_frames=[0, 10, 40, 100, 139], subtitle= None, show_grid=False,
+def plot_images_frap(image_TZXYC, list_selected_frames=None, subtitle= None, show_grid=False,
                       cmap='viridis', selected_color_channel=None, coordinates_roi=None, radius_roi_size_px=10,
-                      save_plot=False, plot_name='temp.png',list_selected_frame_values_real_time=None, masks_TXY=None, pseudo_cytosol_masks_TXY=None):
+                      save_plot=False, plot_name='temp.png',list_selected_frame_values_real_time=None, masks_TXY=None, pseudo_cytosol_masks_TXY=None, show_plot=True):
+    if list_selected_frames is None:
+        list_selected_frames = [0, 10, 40, 100, 139]
     if selected_color_channel is not None:
         # Reducing dimensions to only selected color channel if specified
         image_TZXYC = image_TZXYC[..., selected_color_channel]
@@ -1021,10 +1034,13 @@ def plot_images_frap(image_TZXYC, list_selected_frames=[0, 10, 40, 100, 139], su
     plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
 
 
-def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_frap, mask_intensity_nucleus, mask_intensity_pseudo_cytosol, mask_intensity_background, frap_time,save_plot=False, plot_name='temp.png'):
+def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_frap, mask_intensity_nucleus, mask_intensity_pseudo_cytosol, mask_intensity_background, frap_time,save_plot=False, plot_name='temp.png', show_plot=True):
     use_normalized_frap_int = False
     # plot the intensity of the mask for all frames. 
     fig, ax = plt.subplots(1, 4, figsize=(10, 2.5))
@@ -1067,11 +1083,14 @@ def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_fra
     plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
     return None
 
 
-def plot_frap_quantification_all_images(df_tracking_all, save_plot=False, plot_name='temp.png'):
+def plot_frap_quantification_all_images(df_tracking_all, save_plot=False, plot_name='temp.png', show_plot=True):
     # Create a figure and two horizontal subplots
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
     # Plot from the dataframe the mean_roi_frap_normalized vs the frame for each image_name 
@@ -1097,7 +1116,10 @@ def plot_frap_quantification_all_images(df_tracking_all, save_plot=False, plot_n
     plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
     return  np.array(frames),  np.array(mean_values), np.array(std_values)
 
 
@@ -1141,7 +1163,7 @@ def create_pdf(list_combined_image_paths, pdf_name, remove_original_images=False
     return None
 
 
-def plot_t_half_values(df_fit, r2_threshold=0.5, suptitle=None,save_plot=True, plot_name='temp.png'):
+def plot_t_half_values(df_fit, r2_threshold=0.5, suptitle=None,save_plot=True, plot_name='temp.png', show_plot=True):
     """
     Plot the half-time values (t_half_single, t_half_double_1st_process, t_half_double_2nd_process) as box plots.
 
@@ -1174,10 +1196,13 @@ def plot_t_half_values(df_fit, r2_threshold=0.5, suptitle=None,save_plot=True, p
         #axes[i].set_title(f'Box Plot of {labels[i]}')
     if suptitle is not None:
         fig.suptitle(suptitle, fontsize=16)
+    plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
-    plt.tight_layout()
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
 
 
 
@@ -1208,6 +1233,7 @@ def _compute_r_squared_and_plot_frap(
     save_plot=True,
     plot_name='temp.png',
     data_before_fit=False,
+    show_plot=True,
 ):
     """Compute R² for single/double exponential FRAP fits and render a 2-panel figure."""
     def compute_r_squared(data, fit):
@@ -1258,11 +1284,14 @@ def _compute_r_squared_and_plot_frap(
     plt.tight_layout()
     if save_plot:
         plt.savefig(plot_name, dpi=300)
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
     return r_squared_single, r_squared_double
 
 
-def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True, save_plot=True, plot_name='temp.png'):
+def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True, save_plot=True, plot_name='temp.png', show_plot=True):
     # time and intensity before the bleach
     time_before = time[:frap_time]
     intensity_before = intensity[:frap_time]
@@ -1302,12 +1331,12 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
         params_single, params_double, flag_single, flag_double,
         t_half_single, t_half_double_1st_process, t_half_double_2nd_process,
         suptitle=suptitle, show_time_before_bleaching=show_time_before_bleaching,
-        save_plot=save_plot, plot_name=plot_name, data_before_fit=False,
+        save_plot=save_plot, plot_name=plot_name, data_before_fit=False, show_plot=show_plot,
     )
     return t_half_single, t_half_double_1st_process, t_half_double_2nd_process, r_squared_single, r_squared_double
 
 
-def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True,save_plot=True, plot_name='temp.png'):
+def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True,save_plot=True, plot_name='temp.png', show_plot=True):
     # time and intensity before the bleach
     time_before = time[:frap_time]
     intensity_before = intensity[:frap_time]
@@ -1352,6 +1381,6 @@ def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None
         params_single, params_double, flag_single, flag_double,
         t_half_single, t_half_double_1st_process, t_half_double_2nd_process,
         suptitle=suptitle, show_time_before_bleaching=show_time_before_bleaching,
-        save_plot=save_plot, plot_name=plot_name, data_before_fit=True,
+        save_plot=save_plot, plot_name=plot_name, data_before_fit=True, show_plot=show_plot,
     )
     return t_half_single, t_half_double_1st_process, t_half_double_2nd_process, r_squared_single, r_squared_double

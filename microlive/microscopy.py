@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import weakref
 
 import sys
 import warnings
@@ -1909,7 +1910,7 @@ class Photobleaching:
                 I0_fit = np.exp(intercept)
             
             params.extend([k_fit, I0_fit])
-        if self.show_plot or (self.plot_name is not None):
+        if self.show_plot:
             fig, axes = plt.subplots(1, C, figsize=(5*C, 5))
             if C == 1:
                 axes = [axes]
@@ -2270,15 +2271,18 @@ class Cellpose():
         os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
         use_gpu = is_gpu_available()
         # Initialize Cellpose model
-        if self.pretrained_model is None:
-            if self.model_type == 'cyto3':
-                model = denoise.CellposeDenoiseModel(gpu=use_gpu, model_type="cyto3",
-                                     restore_type="denoise_cyto3")
-                logging.debug('Cellpose: Model cyto3 loaded')
-            else:
-                model = models.Cellpose(gpu=use_gpu, model_type=self.model_type)  # model_type = 'cyto' or 'nuclei'
-        else:
-            model = models.CellposeModel(gpu=use_gpu, pretrained_model=self.pretrained_model)
+        def _build_cellpose_model(gpu_flag):
+            if self.pretrained_model is None:
+                if self.model_type == 'cyto3':
+                    loaded_model = denoise.CellposeDenoiseModel(
+                        gpu=gpu_flag, model_type="cyto3", restore_type="denoise_cyto3"
+                    )
+                    logging.debug('Cellpose: Model cyto3 loaded')
+                    return loaded_model
+                return models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto' or 'nuclei'
+            return models.CellposeModel(gpu=gpu_flag, pretrained_model=self.pretrained_model)
+
+        model = _build_cellpose_model(use_gpu)
 
         if self.selection_method is not None:
              # Define parameter ranges
@@ -2342,11 +2346,8 @@ class Cellpose():
                         masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
                     except Exception as e2:
                         logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
-                        # Re-initialize on CPU
-                        if self.model_type == 'cyto3':
-                            model = denoise.CellposeDenoiseModel(gpu=False, model_type="cyto3", restore_type="denoise_cyto3")
-                        else:
-                            model = models.Cellpose(gpu=False, model_type=self.model_type)
+                        # Re-initialize on CPU (preserving custom pretrained_model if set)
+                        model = _build_cellpose_model(False)
                         # Retry on CPU (with default resample=True)
                         masks = model.eval(
                             image_input,
@@ -2411,11 +2412,8 @@ class Cellpose():
                         logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
                     except Exception as e2:
                         logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
-                        # Re-initialize on CPU
-                        if self.model_type == 'cyto3':
-                            model = denoise.CellposeDenoiseModel(gpu=False, model_type="cyto3", restore_type="denoise_cyto3")
-                        else:
-                            model = models.Cellpose(gpu=False, model_type=self.model_type)
+                        # Re-initialize on CPU (preserving custom pretrained_model if set)
+                        model = _build_cellpose_model(False)
                         # Retry on CPU
                         selected_masks = model.eval(
                             image_input,
@@ -2764,12 +2762,20 @@ class CellposeTimeSeries:
         # Create output array
         if self.use_memmap:
             tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.dat')
+            tmp_path = tmp_file.name
+            tmp_file.close()
             full_masks = np.memmap(
-                tmp_file.name, 
-                dtype=np.uint16, 
-                mode='w+', 
-                shape=(self.T, self.Y, self.X)
+                tmp_path,
+                dtype=np.uint16,
+                mode='w+',
+                shape=(self.T, self.Y, self.X),
             )
+            def _cleanup_memmap_file(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            weakref.finalize(full_masks, _cleanup_memmap_file, tmp_path)
         else:
             full_masks = np.zeros((self.T, self.Y, self.X), dtype=np.uint16)
         
@@ -3679,7 +3685,12 @@ class ManualSegmentation():
 
         def process_image(image):
             processed_image = RemoveExtrema(image, min_percentile=0.1, max_percentile=99).remove_outliers()
-            processed_image = (processed_image - processed_image.min())/(processed_image.max() - processed_image.min()) * 255
+            pmin, pmax = processed_image.min(), processed_image.max()
+            processed_image = (
+                (processed_image - pmin) / (pmax - pmin) * 255
+                if pmax > pmin
+                else np.zeros_like(processed_image, dtype=float)
+            )
             return processed_image
         self.image = process_image(image)
         self.polygon_color = polygon_color
@@ -4873,20 +4884,33 @@ class Intensity():
                 - psfs_sigma: Average PSF sigma in pixels (or NaN if fit failed).
                 - intensities_total: Total integrated intensity (sum of disk pixels).
         """
-        def return_crop(image: np.ndarray, x: int, y: int, spot_range):
-            # Ensure indices are integers
-            x, y = int(x), int(y)
-            return image[y+spot_range[0]:y+(spot_range[-1]+1), x+spot_range[0]:x+(spot_range[-1]+1)].copy()
+        def _estimate_2d_moments(spot_patch):
+            bg_val = np.percentile(spot_patch, 5)
+            img_sub = spot_patch - bg_val
+            img_sub[img_sub < 0] = 0
+            total_mass = np.sum(img_sub) + 1e-9
 
-        def return_donut(image, spot_size):
-            tem_img = image.copy().astype(float)
-            center = tem_img.shape[0] // 2
-            half_size = spot_size // 2
-            min_index = center - half_size
-            max_index = center + half_size + 1
-            tem_img[min_index:max_index, min_index:max_index] = np.nan
-            donut_values = tem_img[~np.isnan(tem_img)].astype('uint16')
-            return donut_values
+            h_crop, w_crop = img_sub.shape
+            Y, X = np.indices((h_crop, w_crop))
+            com_x = np.sum(X * img_sub) / total_mass
+            com_y = np.sum(Y * img_sub) / total_mass
+
+            var_x = np.sum((X - com_x)**2 * img_sub) / total_mass
+            var_y = np.sum((Y - com_y)**2 * img_sub) / total_mass
+
+            sigma_x_est = max(np.sqrt(var_x), 0.8)
+            sigma_y_est = max(np.sqrt(var_y), 0.8)
+            # True Gaussian amplitude: A = Total / (2π × σ_x × σ_y)
+            # This gives the peak height of the equivalent 2D Gaussian
+            amplitude_est = total_mass / (2 * np.pi * sigma_x_est * sigma_y_est)
+            return {
+                'amplitude': amplitude_est,
+                'x_position': com_x,
+                'y_position': com_y,
+                'sigma_x': sigma_x_est,
+                'sigma_y': sigma_y_est,
+                'offset': bg_val,
+            }
 
         def signal_to_noise_ratio(values_disk, values_donut, snr_method='peak'):
             """Calculate signal-to-noise ratio for a spot.
@@ -4900,6 +4924,8 @@ class Intensity():
             Returns:
                 tuple: (SNR, mean_background, std_background)
             """
+            if values_disk.size == 0 or values_donut.size == 0:
+                return 0.0, 0.0, 0.0
             mean_donut = np.mean(values_donut.astype(float))
             std_donut = np.std(values_donut.astype(float))
             
@@ -4916,6 +4942,8 @@ class Intensity():
             return SNR, mean_donut, std_donut
 
         def disk_donut(values_disk, values_donut, spot_size):
+            if values_disk.size == 0 or values_donut.size == 0:
+                return 0.0, 0.0
             mean_disk = np.mean(values_disk.astype(float))
             std_disk = np.std(values_disk.astype(float))
             mean_donut = np.mean(values_donut.astype(float))
@@ -4931,14 +4959,12 @@ class Intensity():
         psfs_amplitude = np.zeros((self.number_spots, self.number_channels ))*np.nan
         psfs_sigma = np.zeros((self.number_spots, self.number_channels ))*np.nan
 
+        mip_frame_data = np.max(self.original_image[:, :, :, :], axis=0) if self.use_maximum_projection else None
         for sp in range(self.number_spots):
             z_pos = int(self.array_spot_location_z_y_x[sp,0])
             y_pos = int(self.array_spot_location_z_y_x[sp,1])
             x_pos = int(self.array_spot_location_z_y_x[sp,2])
-            if self.use_maximum_projection:
-                frame_data = np.max(self.original_image[:,:,:, :], axis=0)
-            else:
-                frame_data = self.original_image[z_pos, :, :, :]
+            frame_data = mip_frame_data if self.use_maximum_projection else self.original_image[z_pos, :, :, :]
             for i in range(self.number_channels):
                 # Save the original coordinates for this spot for each channel
                 orig_x, orig_y = x_pos, y_pos
@@ -4962,65 +4988,14 @@ class Intensity():
                     try:
                         if self.fast_gaussian_fit:
                             # FAST PATH: Moment-based estimation (faster but less accurate)
-                            bg_val = np.percentile(spot_data, 5)
-                            img_sub = spot_data - bg_val
-                            img_sub[img_sub < 0] = 0
-                            total_mass = np.sum(img_sub) + 1e-9
-                            
-                            h_crop, w_crop = img_sub.shape
-                            Y, X = np.indices((h_crop, w_crop))
-                            com_x = np.sum(X * img_sub) / total_mass
-                            com_y = np.sum(Y * img_sub) / total_mass
-                            
-                            var_x = np.sum((X - com_x)**2 * img_sub) / total_mass
-                            var_y = np.sum((Y - com_y)**2 * img_sub) / total_mass
-                            
-                            sigma_x_est = max(np.sqrt(var_x), 0.8)
-                            sigma_y_est = max(np.sqrt(var_y), 0.8)
-                            # True Gaussian amplitude: A = Total / (2π × σ_x × σ_y)
-                            # This gives the peak height of the equivalent 2D Gaussian
-                            amplitude_est = total_mass / (2 * np.pi * sigma_x_est * sigma_y_est)
-                            
-                            best_fit = {
-                                'amplitude': amplitude_est,
-                                'x_position': com_x, 
-                                'y_position': com_y,
-                                'sigma_x': sigma_x_est, 
-                                'sigma_y': sigma_y_est,
-                                'offset': bg_val
-                            }
+                            best_fit = _estimate_2d_moments(spot_data)
                         else:
                             # ACCURATE PATH: Full 2D Gaussian fitting (slower but accurate)
                             best_fit, _ = self.fit_2D_gaussian(spot_data)
                             
                             # If Gaussian fit failed, fall back to moment-based estimation
                             if best_fit is None:
-                                bg_val = np.percentile(spot_data, 5)
-                                img_sub = spot_data - bg_val
-                                img_sub[img_sub < 0] = 0
-                                total_mass = np.sum(img_sub) + 1e-9
-                                
-                                h_crop, w_crop = img_sub.shape
-                                Y, X = np.indices((h_crop, w_crop))
-                                com_x = np.sum(X * img_sub) / total_mass
-                                com_y = np.sum(Y * img_sub) / total_mass
-                                
-                                var_x = np.sum((X - com_x)**2 * img_sub) / total_mass
-                                var_y = np.sum((Y - com_y)**2 * img_sub) / total_mass
-                                
-                                sigma_x_est = max(np.sqrt(var_x), 0.8)
-                                sigma_y_est = max(np.sqrt(var_y), 0.8)
-                                # True Gaussian amplitude: A = Total / (2π × σ_x × σ_y)
-                                amplitude_est = total_mass / (2 * np.pi * sigma_x_est * sigma_y_est)
-                                
-                                best_fit = {
-                                    'amplitude': amplitude_est,
-                                    'x_position': com_x, 
-                                    'y_position': com_y,
-                                    'sigma_x': sigma_x_est, 
-                                    'sigma_y': sigma_y_est,
-                                    'offset': bg_val
-                                }
+                                best_fit = _estimate_2d_moments(spot_data)
                     except Exception:
                         best_fit = None
                 # --- OPTIMIZATION END ---
@@ -5074,12 +5049,15 @@ class Intensity():
                 x_max = min(current_x_int + half + 1, frame_data.shape[1])
                 
                 values_disk = frame_data[y_min:y_max, x_min:x_max, i]
-                crop_size = best_size + self.PIXELS_AROUND_SPOT
-                crop_range = np.arange(-(crop_size - 1)/2,(crop_size-1)/2+1,1,dtype=int)
-                
-                # Use the updated integer positions for the final intensity crop
-                crop_disk_and_donut = return_crop(frame_data[:,:,i], current_x_int, current_y_int, spot_range=crop_range)
-                values_donut = return_donut(crop_disk_and_donut, spot_size=best_size)
+                half_outer = (best_size + self.PIXELS_AROUND_SPOT - 1) // 2
+                oy_min = max(current_y_int - half_outer, 0)
+                oy_max = min(current_y_int + half_outer + 1, frame_data.shape[0])
+                ox_min = max(current_x_int - half_outer, 0)
+                ox_max = min(current_x_int + half_outer + 1, frame_data.shape[1])
+                outer_patch = frame_data[oy_min:oy_max, ox_min:ox_max, i]
+                donut_mask = np.ones(outer_patch.shape, dtype=bool)
+                donut_mask[y_min - oy_min:y_max - oy_min, x_min - ox_min:x_max - ox_min] = False
+                values_donut = outer_patch[donut_mask]
                 intensities_snr[sp,i], intensities_background_mean[sp,i], intensities_background_std[sp,i] = signal_to_noise_ratio(values_disk, values_donut, self.snr_method)
                 # disk_donut calculation
                 intensities[sp,i], intensities_std[sp,i] = disk_donut(values_disk, values_donut, spot_size=best_size)
@@ -6220,7 +6198,9 @@ class ParticleTracking:
             
 
             def particle_linking(df, search_range=np.linspace(0.5, 5, 5),
-                    min_length_trajectory=10, memory=0, pos_columns=['x', 'y', 'z']):
+                    min_length_trajectory=10, memory=0, pos_columns=None):
+                if pos_columns is None:
+                    pos_columns = ['x', 'y', 'z']
                 list_df = []
                 quality_metrics = []
                 metric_threshold = 3  # minimal threshold just to remove noise
@@ -6254,7 +6234,9 @@ class ParticleTracking:
                 return tp.filter_stubs(best_linked, threshold=min_length_trajectory)
 
             def linking_2D(df, search_distance=10, min_length_trajectory=10,
-                        memory=0, pos_columns=['x', 'y']):
+                        memory=0, pos_columns=None):
+                if pos_columns is None:
+                    pos_columns = ['x', 'y']
                 try:
                     linked = tp.link(df, search_distance, pos_columns=pos_columns,
                                     memory=memory, neighbor_strategy=self.neighbor_strategy,
@@ -6275,7 +6257,7 @@ class ParticleTracking:
                 df_spot = df_all[df_all['spot_type'] == spot_type]
                 # Use masks_tyx for per-frame cell assignment when available
                 reference_mask = self.masks_tyx[0] if self.masks_tyx is not None else self.masks
-                number_masks = np.max(reference_mask)
+                number_masks = np.max(self.masks_tyx) if self.masks_tyx is not None else np.max(reference_mask)
                 if number_masks > 0:
                     # --- Vectorized mask assignment (replaces per-frame per-mask loop) ---
                     edge_exclusion_px = 2
@@ -7056,7 +7038,7 @@ class ParticleMotion:
         fit_line_times = np.linspace(0.0, float(fit_times[-1]) * 1.2, 50)
         fit_line_msd = slope * fit_line_times + intercept
         # Plot
-        if self.show_plot:
+        if self.show_plot or self.plot_name is not None:
             plt.style.use(['default', 'fivethirtyeight'])
             fig, ax = plt.subplots(figsize=(6, 4))
             em_um2.plot(style='o', label=rf'D = {D_um2_s:.4f} µm²/s', ax=ax, alpha=0.6)
@@ -7084,7 +7066,10 @@ class ParticleMotion:
             ax.grid(True, alpha=0.3)
             if self.plot_name is not None:
                 fig.savefig(self.plot_name, transparent=False, dpi=360, bbox_inches='tight', format='png')
-            plt.show()
+            if self.show_plot:
+                plt.show()
+            else:
+                plt.close(fig)
 
         return D_um2_s, D_px2_s, em_um2, em_px2, fit_times, fit_line_msd, trackpy_df
 
@@ -7114,7 +7099,6 @@ class CropArray():
         if len(image.shape) != 5:
             raise ValueError('The image must have 5 dimensions [T, Z, Y, X, C]. If the image has only 4 dimensions, expand the image axis to the desired shape using np.expand_dims(image, axis=0) or as needed')
         
-        self.max_frame = df_crops['frame'].max()
         self.crop_size = crop_size
         self.half_spot = crop_size // 2
         self.number_color_channels = image.shape[-1]
@@ -7123,7 +7107,7 @@ class CropArray():
         if selected_time_point is not None:
             image = image[selected_time_point]
             image = np.expand_dims(image, axis=0)
-            df_crops = df_crops[df_crops['frame'] == selected_time_point]
+            df_crops = df_crops[df_crops['frame'] == selected_time_point].copy()
             df_crops['frame'] = 0
         self.df_crops = df_crops
         self.image = image
@@ -7150,49 +7134,85 @@ class CropArray():
         else:
             self.particle_col = 'particle'
         
-        self.number_particles = len(self.df_crops[self.particle_col].unique())
+        self.max_frame = int(self.df_crops['frame'].max()) if not self.df_crops.empty else -1
+        self.number_particles = len(self.df_crops[self.particle_col].unique()) if not self.df_crops.empty else 0
         self.normalize_each_particle = normalize_each_particle
     
     def run(self):
+        if self.number_particles == 0 or self.max_frame < 0:
+            return (
+                np.empty((0, 0, self.number_color_channels)),
+                np.empty((0, self.crop_size, self.number_color_channels)),
+                np.empty((0, self.crop_size, self.number_color_channels)),
+                self.crop_size,
+                [],
+            )
+
         croparray = np.full((self.number_particles * self.crop_size, (self.max_frame + 1) * self.crop_size, self.number_color_channels), np.nan)
         mean_crop = np.full((self.crop_size * self.number_particles, self.crop_size, self.number_color_channels), np.nan)
         first_snapshots = np.full((self.crop_size * self.number_particles, self.crop_size, self.number_color_channels), np.nan)
 
-        for particle_idx, particle_id in enumerate(self.df_crops[self.particle_col].unique()):
-            df_particle = self.df_crops[self.df_crops[self.particle_col] == particle_id]
+        particle_ids = list(self.df_crops[self.particle_col].unique())
+        # Pre-index first (x, y, z) per (particle_id, frame) in a single pass
+        lookup = {}
+        for pid, frame_val, x_val, y_val, z_val in zip(
+            self.df_crops[self.particle_col],
+            self.df_crops['frame'],
+            self.df_crops['x'],
+            self.df_crops['y'],
+            self.df_crops['z'],
+        ):
+            key = (pid, int(frame_val))
+            if key not in lookup:
+                lookup[key] = (int(x_val), int(y_val), int(z_val))
+
+        max_z_idx = self.image.shape[1] - 1
+        img_h, img_w = self.image.shape[2], self.image.shape[3]
+
+        for particle_idx, particle_id in enumerate(particle_ids):
             list_crops = [[] for _ in range(self.number_color_channels)]
             found_first_appearance = [False] * self.number_color_channels  # Track first appearance for each channel
 
             for i in range(self.max_frame + 1):
-                df_frame = df_particle[df_particle['frame'] == i]
-                if len(df_frame) > 0:
-                    x_center, y_center, z_value = int(df_frame['x']), int(df_frame['y']), int(df_frame['z'])
-                else:
-                    x_center, y_center, z_value = None, None, None
+                coords = lookup.get((particle_id, i))
+                if coords is None:
+                    continue
+                x_center, y_center, z_value = coords
+                z_value = int(np.clip(z_value, 0, max_z_idx))
+                y_raw_start = y_center - self.half_spot
+                x_raw_start = x_center - self.half_spot
+                x_start, y_start = max(0, x_raw_start), max(0, y_raw_start)
+                x_end, y_end = min(img_w, x_center + self.half_spot + 1), min(img_h, y_center + self.half_spot + 1)
+                if x_end > x_start and y_end > y_start:
+                    dy0 = y_start - y_raw_start
+                    dx0 = x_start - x_raw_start
+                    h_slice = y_end - y_start
+                    w_slice = x_end - x_start
+                    y_croparray_start = particle_idx * self.crop_size
+                    x_croparray_start = i * self.crop_size
+                    for ch in range(self.number_color_channels):
+                        raw_slice = self.image[i, z_value, y_start:y_end, x_start:x_end, ch]
+                        if h_slice == self.crop_size and w_slice == self.crop_size:
+                            crop = raw_slice
+                        else:
+                            crop = np.full((self.crop_size, self.crop_size), np.nan, dtype=np.float64)
+                            crop[dy0:dy0 + h_slice, dx0:dx0 + w_slice] = raw_slice
+                        if self.normalize_each_particle:
+                            pct_val = np.nanpercentile(crop, self.max_percentile)
+                            if pct_val > 0:
+                                crop = crop / pct_val * 255
+                        croparray[y_croparray_start:y_croparray_start + self.crop_size, x_croparray_start:x_croparray_start + self.crop_size, ch] = crop
+                        list_crops[ch].append(crop)
 
-                if x_center is not None and y_center is not None:
-                    x_start, y_start = max(0, x_center - self.half_spot), max(0, y_center - self.half_spot)
-                    x_end, y_end = min(self.image.shape[3], x_center + self.half_spot + 1), min(self.image.shape[2], y_center + self.half_spot + 1)
-                    if x_end > x_start and y_end > y_start:
-                        y_croparray_start = particle_idx * self.crop_size
-                        x_croparray_start = i * self.crop_size
-                        for ch in range(self.number_color_channels):
-                            crop = self.image[i, z_value, y_start:y_end, x_start:x_end, ch]
-                            if self.normalize_each_particle:
-                                pct_val = np.nanpercentile(crop, self.max_percentile)
-                                if pct_val > 0:
-                                    crop = crop / pct_val * 255
-                            croparray[y_croparray_start:y_croparray_start + self.crop_size, x_croparray_start:x_croparray_start + self.crop_size, ch] = crop
-                            list_crops[ch].append(crop)
-
-                            if not found_first_appearance[ch]:
-                                first_snapshots[particle_idx * self.crop_size:(particle_idx + 1) * self.crop_size, :, ch] = crop.T
-                                found_first_appearance[ch] = True
+                        if not found_first_appearance[ch]:
+                            first_snapshots[particle_idx * self.crop_size:(particle_idx + 1) * self.crop_size, :, ch] = crop.T
+                            found_first_appearance[ch] = True
 
             for ch in range(self.number_color_channels):
-                stacked_arrays = np.stack(list_crops[ch], axis=0)
-                mean_array = np.nanmean(stacked_arrays, axis=0) # use the median to avoid artifacts caused by outliers.
-                mean_crop[particle_idx * self.crop_size:(particle_idx + 1) * self.crop_size, :, ch] = mean_array.T
+                if len(list_crops[ch]) > 0:
+                    stacked_arrays = np.stack(list_crops[ch], axis=0)
+                    mean_array = np.nanmean(stacked_arrays, axis=0) # use the median to avoid artifacts caused by outliers.
+                    mean_crop[particle_idx * self.crop_size:(particle_idx + 1) * self.crop_size, :, ch] = mean_array.T
 
         if self.remove_outliers:
             croparray_non_nan = np.nan_to_num(croparray)
@@ -7206,7 +7226,6 @@ class CropArray():
             mean_crop[mean_crop == 0] = np.nan
             first_snapshots[first_snapshots == 0] = np.nan
 
-        particle_ids = list(self.df_crops[self.particle_col].unique())
         return croparray, mean_crop, first_snapshots, self.crop_size, particle_ids
 
 
@@ -7240,9 +7259,11 @@ class ColocalizationDistance():
     report_codetected_spots_in_both_channels : bool, optional
         This option report the number of co-detected spots in channel both channels. Notice that this represents the total number of codetected spots in ch0 and ch1. The default is True.
     '''
-    def __init__(self, df,list_spot_type_to_compare =[0,1], time_point=0,threshold_intensity_0=0,threshold_intensity_1=0,threshold_distance=2,show_plot = False,voxel_size_z=None,psf_z=None,voxel_size_yx=None,psf_yx=None,report_codetected_spots_in_both_channels=False):
+    def __init__(self, df, list_spot_type_to_compare=None, time_point=0, threshold_intensity_0=0, threshold_intensity_1=0, threshold_distance=2, show_plot=False, voxel_size_z=None, psf_z=None, voxel_size_yx=None, psf_yx=None, report_codetected_spots_in_both_channels=False):
+        if list_spot_type_to_compare is None:
+            list_spot_type_to_compare = [0, 1]
         self.df = df
-        self.time_point= time_point
+        self.time_point = time_point
         self.threshold_intensity_0 = threshold_intensity_0
         self.threshold_intensity_1 = threshold_intensity_1
         self.threshold_distance = threshold_distance
@@ -7273,20 +7294,31 @@ class ColocalizationDistance():
                 
         '''
         # cdist is imported at module level (from scipy.spatial.distance import cdist)
-        
-        number_cells = self.df['cell_id'].nunique()
-        array_spot_type_per_cell = np.zeros((number_cells, 14)).astype(int)
+        list_labels = ['time', 'ts_intensity_0', 'ts_intensity_1', 'ts_distance', 'image_id', 'cell_id',
+                       'num_0_only', 'num_1_only', 'num_0_1', 'num_0', 'num_1', 'num_0_total', 'num_1_total', 'total']
+        list_labels_coordinates = ['z', 'y', 'x', 'cell_id']
+        new_dtypes = {'cell_id': int, 'z': int, 'y': int, 'x': int}
+
+        if self.df is None or self.df.empty:
+            empty_class = pd.DataFrame(columns=list_labels)
+            empty_coords = pd.DataFrame(columns=list_labels_coordinates).astype(new_dtypes)
+            return empty_class, empty_coords.copy(), empty_coords.copy(), empty_coords.copy(), empty_coords.copy(), empty_coords.copy()
+
+        unique_cell_ids = sorted(self.df['cell_id'].dropna().unique())
+        array_spot_type_per_cell = np.zeros((len(unique_cell_ids), 14)).astype(int)
         list_coordinates_colocalized_spots = []
         list_coordinates_spots_0_only = []
         list_coordinates_spots_1_only = []
         list_coordinates_spots_0_all = []
         list_coordinates_spots_1_all = []
 
-        for cell_id in range(number_cells):
+        spot_type_0 = self.list_spot_type_to_compare[0]
+        spot_type_1 = self.list_spot_type_to_compare[1]
+
+        for row_idx, cell_id in enumerate(unique_cell_ids):
             cell_data = self.df[self.df["cell_id"] == cell_id]
             if cell_data.empty:
-                # No data for this cell - fill with zeros
-                array_spot_type_per_cell[cell_id, :] = np.array([
+                array_spot_type_per_cell[row_idx, :] = np.array([
                     self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
                     self.threshold_distance, 0, cell_id, 0, 0, 0, 0, 0, 0, 0, 0
                 ])
@@ -7295,15 +7327,8 @@ class ColocalizationDistance():
             image_id = cell_data['image_id'].values[0]
             
             # Retrieving the coordinates for spots type 0 and 1 for each cell 
-            spot_type_0 = self.list_spot_type_to_compare[0]
-            spot_type_1 = self.list_spot_type_to_compare[1]
-            
-            array_spots_0 = np.asarray(self.df[['z', 'y', 'x']][
-                (self.df["cell_id"] == cell_id) & (self.df["spot_type"] == spot_type_0)
-            ])
-            array_spots_1 = np.asarray(self.df[['z', 'y', 'x']][
-                (self.df["cell_id"] == cell_id) & (self.df["spot_type"] == spot_type_1)
-            ])
+            array_spots_0 = np.asarray(cell_data.loc[cell_data["spot_type"] == spot_type_0, ['z', 'y', 'x']])
+            array_spots_1 = np.asarray(cell_data.loc[cell_data["spot_type"] == spot_type_1, ['z', 'y', 'x']])
             
             total_spots0 = array_spots_0.shape[0]
             total_spots1 = array_spots_1.shape[0]
@@ -7311,7 +7336,7 @@ class ColocalizationDistance():
             # Handle empty arrays
             if total_spots0 == 0 and total_spots1 == 0:
                 # No spots in either channel
-                array_spot_type_per_cell[cell_id, :] = np.array([
+                array_spot_type_per_cell[row_idx, :] = np.array([
                     self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
                     self.threshold_distance, image_id, cell_id, 0, 0, 0, 0, 0, 0, 0, 0
                 ])
@@ -7328,7 +7353,7 @@ class ColocalizationDistance():
                 list_coordinates_spots_1_only.append(np.hstack((array_spots_1, column_cell_id)))
                 list_coordinates_spots_1_all.append(np.hstack((array_spots_1, column_cell_id)))
                 
-                array_spot_type_per_cell[cell_id, :] = np.array([
+                array_spot_type_per_cell[row_idx, :] = np.array([
                     self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
                     self.threshold_distance, image_id, cell_id,
                     num_type_0_only, num_type_1_only, num_type_0_1,
@@ -7348,7 +7373,7 @@ class ColocalizationDistance():
                 list_coordinates_spots_0_only.append(np.hstack((array_spots_0, column_cell_id)))
                 list_coordinates_spots_0_all.append(np.hstack((array_spots_0, column_cell_id)))
                 
-                array_spot_type_per_cell[cell_id, :] = np.array([
+                array_spot_type_per_cell[row_idx, :] = np.array([
                     self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
                     self.threshold_distance, image_id, cell_id,
                     num_type_0_only, num_type_1_only, num_type_0_1,
@@ -7424,7 +7449,7 @@ class ColocalizationDistance():
             
             total_spots = num_type_0_only + num_type_1_only + num_type_0_1
             
-            array_spot_type_per_cell[cell_id, :] = np.array([
+            array_spot_type_per_cell[row_idx, :] = np.array([
                 self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
                 self.threshold_distance, image_id, cell_id,
                 num_type_0_only, num_type_1_only, num_type_0_1,
@@ -7433,13 +7458,7 @@ class ColocalizationDistance():
             ])
         
         # Create summary dataframe
-        list_labels = ['time', 'ts_intensity_0', 'ts_intensity_1', 'ts_distance', 'image_id', 'cell_id',
-                       'num_0_only', 'num_1_only', 'num_0_1', 'num_0', 'num_1', 'num_0_total', 'num_1_total', 'total']
         df_spots_classification = pd.DataFrame(data=array_spot_type_per_cell, columns=list_labels)
-        
-        # Creating dataframes for coordinates
-        list_labels_coordinates = ['z', 'y', 'x', 'cell_id']
-        new_dtypes = {'cell_id': int, 'z': int, 'y': int, 'x': int}
         
         # Helper to safely concatenate coordinate lists
         def safe_concat(coord_list, labels, dtypes):
@@ -8157,7 +8176,7 @@ class Correlation:
             lags = lags[center_idx:]
         # ----- Plot (unchanged) -----
         dwell_time = None
-        if self.show_plot:
+        if self.show_plot or (self.save_plots and self.plot_name is not None):
             if self.secondary_data is None:
                 dwell_time = Plots().plot_autocorrelation(
                     mean_correlation=mean_correlation,
@@ -8179,6 +8198,7 @@ class Correlation:
                     y_axes_min_max_list_values=self.y_axes_min_max_list_values,
                     x_axes_min_max_list_values=self.x_axes_min_max_list_values,
                     figsize=self.figsize,
+                    show_plot=self.show_plot,
                 )
             else:
                 dwell_time = Plots().plot_crosscorrelation(
@@ -8195,7 +8215,7 @@ class Correlation:
                     normalize_plot_with_g0=self.normalize_plot_with_g0,
                     y_axes_min_max_list_values=self.y_axes_min_max_list_values,
                     x_axes_min_max_list_values=self.x_axes_min_max_list_values,
-
+                    show_plot=self.show_plot,
                 )
 
         return mean_correlation, error_correlation, lags, correlations_array, dwell_time
@@ -8679,7 +8699,7 @@ class Utilities():
             thresholds_per_channel.append(threshold)
 
             # Plotting the average data
-            if show_plot:
+            if show_plot or (plot_name is not None):
                 fig, ax = plt.subplots(1, 2, figsize=(8, 3))
                 ax[0].plot(thresholds_common, average_counts_spots, color='gray', linewidth=3)
                 ax[0].set_title(f'Number Spots - Channel {channel}')
@@ -8695,11 +8715,18 @@ class Utilities():
                 ax[1].set_title(f' d(Number Spots) - Channel {channel}')
                 ax[1].legend()
                 plt.tight_layout()
-                plt.show()
                 if plot_name is not None:
-                    # Modify plot_name to include channel number
-                    plot_name_channel = f"{plot_name}_channel_{channel}.png"
+                    p = Path(plot_name)
+                    plot_name_channel = (
+                        p.with_name(f"{p.stem}_channel_{channel}{p.suffix}")
+                        if p.suffix
+                        else Path(f"{plot_name}_channel_{channel}.png")
+                    )
                     fig.savefig(plot_name_channel)
+                if show_plot:
+                    plt.show()
+                else:
+                    plt.close(fig)
         return thresholds_per_channel
 
     def gaussian_laplace_filter_image(self,image_TZYXC,list_spot_size_px,list_voxels):
@@ -8788,7 +8815,9 @@ class Utilities():
         number_crops = array_crops_YXC.shape[0] // crop_size
         for crop_id in range(number_crops):
             crop = array_crops_YXC[crop_id * crop_size:(crop_id + 1) * crop_size, :, selected_color_channel]
-            crop = (crop - np.min(crop)) / (np.max(crop) - np.min(crop))
+            crop = np.nan_to_num(crop.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+            cmin, cmax = float(np.min(crop)), float(np.max(crop))
+            crop = (crop - cmin) / (cmax - cmin) if cmax > cmin else np.zeros_like(crop, dtype=np.float32)
             if normalize_to_255:
                 crop = (crop * 255).astype(np.uint8)
             list_crops.append(crop)
@@ -8808,10 +8837,11 @@ class Utilities():
             snr_threshold (float, optional): The SNR threshold a blob must exceed.
         
         Returns:
-            bool: True if at least one blob is detected with SNR >= snr_threshold.
+            tuple: (detected_spot (bool), max_snr (float))
         """
-        # Extract the crop for analysis
+        # Extract the crop for analysis and sanitize non-finite values
         crop = array_crops_YXC[selected_crop_id * crop_size : (selected_crop_id + 1) * crop_size, :, selected_color_channel]
+        crop = np.nan_to_num(crop.astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
         # Optionally smooth the crop to reduce noise
         crop_smooth = gaussian(crop, sigma=1)
         # Use Laplacian-of-Gaussian blob detection.
@@ -8819,6 +8849,7 @@ class Utilities():
         blobs = blob_log(crop_smooth, min_sigma=1, max_sigma=crop_size/4, num_sigma=10, threshold=0.1)
         # blob_log returns an array with each row: [y, x, sigma].
         detected_spot = False
+        max_snr = 0.0
         detected_blobs = []
         for blob in blobs:
             y, x, sigma = blob
@@ -8836,7 +8867,8 @@ class Utilities():
             mean_blob = np.mean(crop[mask_blob])
             mean_bg = np.mean(crop[mask_annulus])
             std_bg = np.std(crop[mask_annulus])
-            snr = (mean_blob - mean_bg) / std_bg if std_bg > 0 else 0
+            snr = (mean_blob - mean_bg) / std_bg if std_bg > 0 else 0.0
+            max_snr = max(max_snr, float(snr))
             if snr >= snr_threshold:
                 detected_spot = True
                 detected_blobs.append((x, y, sigma, snr))
@@ -8850,7 +8882,7 @@ class Utilities():
             plt.title("Detected Blobs")
             plt.show()
         
-        return detected_spot, snr
+        return detected_spot, max_snr
 
 
     # -------------------------------------------------------------------------
@@ -9173,7 +9205,7 @@ class Plots:
     def plot_images(self, image, df=None, masks=None, figsize=(8.5, 5), selected_time=None, 
                 suptitle=None, show_trajectories=False, save_plots=False, plot_name='temp', 
                 show_plot=True, use_maximum_projection=False, use_gaussian_filter=False, gaussian_sigma=1,microns_per_pixel=None,
-                cmap='Spectral', min_max_percentile=[0.5, 99.5], show_gird=False, vmax=None):
+                cmap='Spectral', min_max_percentile=None, show_gird=False, vmax=None):
         '''
         This method is intended to plot all the channels from an image.
         
@@ -9200,6 +9232,8 @@ class Plots:
         else:
             raise ValueError("Image must be either 4D ([Z, Y, X, C]) or 5D ([T, Z, X, Y, C]).")
         
+        if min_max_percentile is None:
+            min_max_percentile = [0.5, 99.5]
         number_channels = image_ZYXC.shape[3]
         number_z_slices = image_ZYXC.shape[0]
         if number_z_slices == 1:
@@ -9305,9 +9339,9 @@ class Plots:
         title=None,
         image_name=None,
         microns_per_pixel=None,
-        list_channel_order_to_plot=[0, 1, 2],
+        list_channel_order_to_plot=None,
         min_percentile=0.01,
-        list_max_percentile=[99.9],
+        list_max_percentile=None,
         save_image=False,
         zoom_coords=None,
         zoom_size=11,
@@ -9317,11 +9351,17 @@ class Plots:
         use_max_projection=False,
         facecolor='black',
         show_legend=True,
-        width_ratios=[1, 3],
+        width_ratios=None,
         frame_rate_sec=1,
         frame_units='s',
         show_histogram=False,  # Show intensity distribution histogram (rightmost panel)
     ):
+        if list_channel_order_to_plot is None:
+            list_channel_order_to_plot = [0, 1, 2]
+        if list_max_percentile is None:
+            list_max_percentile = [99.9]
+        if width_ratios is None:
+            width_ratios = [1, 3]
 
         font_props = {'size': 20}
         n_ch = image_TZYXC.shape[-1]
@@ -9657,7 +9697,7 @@ class Plots:
     # Spot & Trajectory Views
     # -------------------------------------------------------------------------
 
-    def plot_trajectories_and_mask(self, df, masks=None, filtered_image=None, plot_type='both', figsize=(20, 6),x_range=None,y_range=None, z_range=None,show_legend=True,z_view=None,time_point=None,voxel_xy_um=None,max_percentile=99.7,save_plots=False,plot_name='temp_trajectories.png'):
+    def plot_trajectories_and_mask(self, df, masks=None, filtered_image=None, plot_type='both', figsize=(20, 6),x_range=None,y_range=None, z_range=None,show_legend=True,z_view=None,time_point=None,voxel_xy_um=None,max_percentile=99.7,save_plots=False,plot_name='temp_trajectories.png', show_plot=True):
         plt.rcdefaults()
         if 'Cell_ID' in df.columns:
             elements_to_group = ['Cell_ID','particle']
@@ -9814,12 +9854,15 @@ class Plots:
         plt.tight_layout()
         if save_plots == True:
             plt.savefig(plot_name, dpi=300, bbox_inches='tight')
-        plt.show()
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
         return None
 
     def plot_croparray(self, croparray, crop_size, plot_name=None, suptitle=None, save_plots=False,
                    show_particle_labels=True, cmap='binary_r', max_percentile=99.5,
-                   flag_vector=None, selected_channel=None, axes=None):
+                   flag_vector=None, selected_channel=None, axes=None, show_plot=True):
         # 1) eliminate NaNs
         croparray = np.nan_to_num(croparray, nan=0.0)
 
@@ -9837,7 +9880,8 @@ class Plots:
             pad = np.zeros((h, h - w, chans), dtype=croparray.dtype)
             croparray = np.hstack((croparray, pad))
             w = h
-        if axes is None:
+        created_fig = axes is None
+        if created_fig:
             n_axes = 1 if selected_channel is not None else chans + 1
             fig, axes = plt.subplots(1, n_axes, figsize=(5 * n_axes, 5), dpi=150)
             if n_axes == 1:
@@ -9897,8 +9941,11 @@ class Plots:
                     ax.text(-5, y, str(i), color=color, fontsize=5, va='center', ha='right')
         if save_plots and plot_name:
             plt.savefig(plot_name, dpi=300, bbox_inches='tight')
-        if axes is None:
-            plt.show()
+        if created_fig:
+            if show_plot:
+                plt.show()
+            else:
+                plt.close(fig)
 
     def plot_matrix_pair_crops(self, mean_crop, crop_size=11, plot_name=None, save_plots=False, plot_title=None,
                             max_crops_to_display=None, flag_vector=None, selected_channels=(0, 1), number_columns=20,
@@ -10033,7 +10080,7 @@ class Plots:
         if save_plots and plot_name:
             fig.savefig(plot_name, bbox_inches='tight', dpi=300)
 
-    def plot_crops_properties(self,list_particles_arrays,figsize=(15, 4), plot_name='temp_spot_intensity.png', save_plots=False,selection_threshold=None,label='Mean Intensity',log_scale=False,list_colors = ['r', 'g', 'b', 'm', 'c']):
+    def plot_crops_properties(self,list_particles_arrays,figsize=(15, 4), plot_name='temp_spot_intensity.png', save_plots=False,selection_threshold=None,label='Mean Intensity',log_scale=False,list_colors=None, show_plot=True):
         """
         Plot mean intensities of spots across multiple channels.
 
@@ -10045,6 +10092,8 @@ class Plots:
         Returns:
         None
         """
+        if list_colors is None:
+            list_colors = ['r', 'g', 'b', 'm', 'c']
         plt.rcdefaults()
         fig, ax = plt.subplots(figsize=figsize)
         for idx, intensity_array in enumerate(list_particles_arrays):
@@ -10068,7 +10117,10 @@ class Plots:
         plt.tight_layout()        
         if save_plots:
             plt.savefig(plot_name, dpi=300)
-        plt.show()
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
         return None
 
 
@@ -10098,6 +10150,7 @@ class Plots:
                             x_axes_min_max_list_values = None,
                             figsize=(8,4),
                             verbose=False,
+                            show_plot=True,
                             ):
         # restore default matplotlib parameters
         plt.rcdefaults()
@@ -10292,7 +10345,10 @@ class Plots:
         fig.tight_layout()
         if save_plots and plot_name is not None:
             plt.savefig(plot_name, dpi=300)
-        plt.show()
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
         self._last_fit_params = fit_params_  # accessible via instance; return value stays backward-compatible
         return dwell_time
 
@@ -10302,6 +10358,7 @@ class Plots:
                             #plot_individual_trajectories=False,
                             y_axes_min_max_list_values = None,
                             x_axes_min_max_list_values = None,
+                            show_plot=True,
                               ):
 
         fig, axes = plt.subplots(1, 3, figsize=(14, 3))
@@ -10377,9 +10434,12 @@ class Plots:
         #axes[2].text(0.95, 0.9, s=text, color='black', bbox=props, fontsize=10,
         #             ha='right', va='center')  
         #axes[2].grid(False)
-        plt.show()
-        if save_plots:
+        if save_plots and plot_name is not None:
             fig.savefig(plot_name, dpi=300)
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
         return max_lag
 
     def plot_histograms_from_df(
@@ -10391,9 +10451,12 @@ class Plots:
         plot_name='temp.png',
         save_plot=False,
         bin_count=100,
-        list_colors=['r', 'g', 'b', 'm', 'c'],
-        remove_outliers=False
+        list_colors=None,
+        remove_outliers=False,
+        show_plot=True,
         ):
+        if list_colors is None:
+            list_colors = ['r', 'g', 'b', 'm', 'c']
         plt.rcdefaults()
         pattern = re.compile(r'{}_ch_(\d+)'.format(selected_field))
         channel_indices = sorted(set(
@@ -10418,7 +10481,8 @@ class Plots:
             print("No valid channels found.")
             return []
         number_of_channels = len(array_list)
-        if axes is None:
+        created_fig = axes is None
+        if created_fig:
             fig, axes = plt.subplots(1, number_of_channels, figsize=figsize)
             if number_of_channels == 1:
                 axes = [axes]  # Make it iterable if there's only one plot.
@@ -10455,14 +10519,19 @@ class Plots:
         plt.tight_layout()
         if save_plot:
             plt.savefig(plot_name, dpi=96)
-        if axes is None:
-            plt.show()
+        if created_fig:
+            if show_plot:
+                plt.show()
+            else:
+                plt.close(fig)
         return list_mean_values
 
-    def plot_image_pixel_intensity_distribution(self, image, figsize=(8, 4),bins=50,remove_outliers=True,remove_zeros=False, single_color=None,maximum_percentile=99.95,save_plots=False,show_plot=True,plot_name='temp.pdf',list_colors=['r','g','b','m','c','k'],tracking_channel = None,threshold_tracking=None):
+    def plot_image_pixel_intensity_distribution(self, image, figsize=(8, 4),bins=50,remove_outliers=True,remove_zeros=False, single_color=None,maximum_percentile=99.95,save_plots=False,show_plot=True,plot_name='temp.pdf',list_colors=None,tracking_channel = None,threshold_tracking=None):
         '''
         Plot the pixel intensity distribution of an image. The accepted formats are YX, YXC, ZYX, ZYXC and TZYXC.
         '''
+        if list_colors is None:
+            list_colors = ['r', 'g', 'b', 'm', 'c', 'k']
         plt.rcdefaults()
         if len(image.shape) >2 :
             number_color_channels = image.shape[-1]      
@@ -10515,7 +10584,7 @@ class Plots:
             plt.close()
         return list_median_intensity
 
-    def plot_matrix_sample_time(self, array1, array2=None, plot_name=None,cmap='hot'):
+    def plot_matrix_sample_time(self, array1, array2=None, plot_name=None, cmap='hot', show_plot=True):
         """
         Plots one or two matrices. If the second matrix is None, only the first matrix is plotted.
         
@@ -10542,4 +10611,7 @@ class Plots:
         plt.tight_layout()  # Adjust layout to prevent overlap
         if plot_name is not None:
             plt.savefig(plot_name, transparent=False, dpi=360, bbox_inches='tight', format='png')
-        plt.show()
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)

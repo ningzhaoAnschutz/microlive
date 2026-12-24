@@ -333,7 +333,7 @@ def sliding_window_cai(sequence, window_size=30, step=1):
             cai = compute_CAI(window_seq)
             positions.append(start_codon + window_size / 2)  # center of window
             cai_values.append(cai)
-        except:
+        except Exception:
             continue
     return np.array(positions), np.array(cai_values)
 

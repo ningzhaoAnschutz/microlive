@@ -581,7 +581,7 @@ def process_single_image(
             list_voxels,
             channels_spots,
             max_spots_for_threshold=max_spots_for_threshold,
-            show_plot=True,
+            show_plot=show_plot,
             plot_name=plot_name_threshold
         )
     else:
@@ -636,7 +636,8 @@ def process_single_image(
         bin_count=60,
         save_plot=True,
         list_colors=channel_names,
-        remove_outliers=True
+        remove_outliers=True,
+        show_plot=show_plot,
     )
 
     # Plot histograms for spot intensity
@@ -650,7 +651,8 @@ def process_single_image(
         bin_count=60,
         save_plot=True,
         list_colors=channel_names,
-        remove_outliers=True
+        remove_outliers=True,
+        show_plot=show_plot,
     )
 
     # Remove tracks with low SNR in the tracking channel
@@ -667,18 +669,20 @@ def process_single_image(
         df_tracking['particle'] = df_tracking.groupby('particle').ngroup()
 
     # Plot image intensity histogram
-    masked_data = corrected_image * masks[np.newaxis, np.newaxis, :, :, np.newaxis].astype(float)
+    mean_image_yxc = np.mean(corrected_image, axis=(0, 1))
+    masked_mean_yxc = np.where((masks > 0)[:, :, np.newaxis], mean_image_yxc, 0)
     for i in range(len(channels_spots)):
         plot_name_histogram = results_folder.joinpath(
             f'pixel_histogram_in_cell_{channels_spots[i]}.png'
         )
         mi.Plots().plot_image_pixel_intensity_distribution(
-            image=np.mean(masked_data, axis=(0, 1)),
+            image=masked_mean_yxc,
             figsize=(8, 2),
             bins=100,
             remove_outliers=True,
             remove_zeros=True,
             save_plots=True,
+            show_plot=show_plot,
             plot_name=plot_name_histogram,
             single_color=None,
             list_colors=channel_names,
@@ -699,7 +703,7 @@ def process_single_image(
         show_trajectories=True,
         suptitle=suptitle,
         figsize=(12, 3),
-        show_plot=True,
+        show_plot=show_plot,
         selected_time=0,
         use_maximum_projection=True,
         use_gaussian_filter=True,
@@ -752,7 +756,8 @@ def process_single_image(
             suptitle=None,
             show_particle_labels=True,
             cmap='binary_r',
-            max_percentile=DEFAULT_MAX_CROP_PERCENTILE
+            max_percentile=DEFAULT_MAX_CROP_PERCENTILE,
+            show_plot=show_plot,
         )
 
     # Plot pair of crops
@@ -791,7 +796,7 @@ def process_single_image(
             microns_per_pixel=pixel_xy_um,
             step_size_in_sec=image_time_interval,
             max_lagtime=max_lag_for_MSD,
-            show_plot=True,
+            show_plot=show_plot,
             remove_drift=False,
             plot_name=plot_name_MSD
         ).calculate_msd()
@@ -829,7 +834,8 @@ def process_single_image(
         mi.Plots().plot_matrix_sample_time(
             intensity_array_ch0_short,
             intensity_array_ch1_short,
-            plot_name=plot_name_intensity_matrix
+            plot_name=plot_name_intensity_matrix,
+            show_plot=show_plot,
         )
 
         plot_name_AC_ch0 = results_folder.joinpath('AC_plot_ch0.png')
@@ -846,7 +852,7 @@ def process_single_image(
             shift_data=True,
             return_full=False,
             time_interval_between_frames_in_seconds=image_time_interval,
-            show_plot=True,
+            show_plot=show_plot,
             start_lag=1,
             fit_type='exponential',
             use_linear_projection_for_lag_0=True,
@@ -869,7 +875,7 @@ def process_single_image(
                 shift_data=True,
                 return_full=False,
                 time_interval_between_frames_in_seconds=image_time_interval,
-                show_plot=True,
+                show_plot=show_plot,
                 start_lag=1,
                 fit_type='exponential',
                 use_linear_projection_for_lag_0=True,
@@ -893,7 +899,7 @@ def process_single_image(
                 shift_data=False,
                 return_full=True,
                 time_interval_between_frames_in_seconds=image_time_interval,
-                show_plot=True,
+                show_plot=show_plot,
                 save_plots=True,
                 plot_name=plot_name_cross_correlation
             ).run()

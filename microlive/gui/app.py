@@ -2366,13 +2366,6 @@ class MicroLiveGUI(QMainWindow):
             self.populate_distance_channel_combos()
             
             self.display_colocalization_plot()
-            if hasattr(self, 'canvas_colocalization'):
-                if hasattr(self, 'cid_zoom_coloc'):
-                    try:
-                        self.canvas_colocalization.mpl_disconnect(self.cid_zoom_coloc)
-                    except Exception:
-                        pass
-                self.cid_zoom_coloc = self.canvas_colocalization.mpl_connect('motion_notify_event', self.on_colocalization_hover)
         elif index == 10:  # Tracking Visualization
             if not (getattr(self, 'has_tracked', False)) or self.df_tracking.empty:
                 # Silently reset the visualization tab without warning
@@ -2625,6 +2618,7 @@ class MicroLiveGUI(QMainWindow):
             if clear_existing:
                 for btn in getattr(self, attr_name, []):
                     btn.setParent(None)
+                    btn.deleteLater()
             buttons = []
             for idx in range(self.number_color_channels):
                 button = QPushButton(f"Ch {idx}", self)
@@ -3373,6 +3367,7 @@ class MicroLiveGUI(QMainWindow):
             for btn in btn_list:
                 if btn:
                     btn.setParent(None)
+                    btn.deleteLater()
 
         self.channel_buttons_display = []
         self.channel_buttons_tracking = []
@@ -3385,6 +3380,7 @@ class MicroLiveGUI(QMainWindow):
             for cb in self.channel_checkboxes:
                 if cb:
                     cb.setParent(None)
+                    cb.deleteLater()
             self.channel_checkboxes = []
 
         for combo_name in ('intensity_channel_combo', 'time_course_channel_combo',
@@ -3415,6 +3411,7 @@ class MicroLiveGUI(QMainWindow):
         self.current_frame = 0
         self.current_channel = 0
         self.merged_mode = False
+        gc.collect()
 
     def close_selected_file(self):
         """
@@ -4815,6 +4812,7 @@ class MicroLiveGUI(QMainWindow):
             for btn in self.channel_buttons_reg:
                 if btn:
                     btn.setParent(None)
+                    btn.deleteLater()
             self.channel_buttons_reg = []
 
     # =============================================================================
@@ -6145,6 +6143,7 @@ class MicroLiveGUI(QMainWindow):
         """Create per-channel selection buttons for the Segmentation tab."""
         for btn in self.segmentation_channel_buttons:
             btn.setParent(None)
+            btn.deleteLater()
         self.segmentation_channel_buttons = []
         for idx in range(self.number_color_channels):
             btn = QPushButton(f"Ch {idx}", self)
@@ -14098,6 +14097,7 @@ class MicroLiveGUI(QMainWindow):
         for cb in self.channel_checkboxes:
             self.channel_selection_layout.removeWidget(cb)
             cb.setParent(None)
+            cb.deleteLater()
         self.channel_checkboxes = []
         for idx in range(self.number_color_channels):
             checkbox = QCheckBox(f"Ch {idx}")
@@ -16119,12 +16119,14 @@ class MicroLiveGUI(QMainWindow):
                     QMessageBox.critical(self, "Export Failed", f"Error: {e}")
 
     def display_colocalization_plot(self):
-        if hasattr(self, 'cid_zoom_coloc'):
-            try:
-                self.canvas_colocalization.mpl_disconnect(self.cid_zoom_coloc)
-            except Exception:
-                pass
-            self.cid_zoom_coloc = None
+        for cid_attr in ('cid_zoom_coloc', 'cid_leave_coloc'):
+            cid = getattr(self, cid_attr, None)
+            if cid is not None:
+                try:
+                    self.canvas_colocalization.mpl_disconnect(cid)
+                except Exception:
+                    pass
+                setattr(self, cid_attr, None)
         for ax in self.figure_colocalization.axes[1:]:
             try:
                 ax.remove()
@@ -17243,13 +17245,15 @@ class MicroLiveGUI(QMainWindow):
             total_ch1_only = int(df_class['num_1_only'].sum())
             total_unique = total_ch0_only + total_ch1_only + total_coloc
         
-        pct_coloc = 100 * total_coloc / total_unique if total_unique > 0 else 0
+        pct_coloc = 100 * total_coloc / total_unique if total_unique > 0 else 0.0
+        pct_ch0_only = 100 * total_ch0_only / total_unique if total_unique > 0 else 0.0
+        pct_ch1_only = 100 * total_ch1_only / total_unique if total_unique > 0 else 0.0
         
         # Update summary label
         self.dist_results_label.setText(
             f"Colocalized: {total_coloc}/{total_unique} ({pct_coloc:.1f}%)  |  "
-            f"Ch{ch0} only: {total_ch0_only} ({100*total_ch0_only/total_unique:.1f}%)  |  "
-            f"Ch{ch1} only: {total_ch1_only} ({100*total_ch1_only/total_unique:.1f}%)"
+            f"Ch{ch0} only: {total_ch0_only} ({pct_ch0_only:.1f}%)  |  "
+            f"Ch{ch1} only: {total_ch1_only} ({pct_ch1_only:.1f}%)"
         )
         
         # Update per-cell table from frame-correct tracking data
@@ -20660,6 +20664,38 @@ class MicroLiveGUI(QMainWindow):
         self.user_comment_textedit.setEnabled(True)
         self.user_comment_textedit.clear()
         self.user_comment_textedit.setPlaceholderText("Enter any notes or comments here...")
+
+    def closeEvent(self, event):
+        """Stop active timers and release pyplot-registered figures on window close."""
+        if hasattr(self, 'stop_all_playback'):
+            try:
+                self.stop_all_playback()
+            except Exception:
+                pass
+        for timer_attr in ('reg_timer', '_correlation_recompute_timer', 'dist_play_timer'):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        for fig_attr in (
+            'figure_display',
+            'figure_segmentation',
+            'figure_tracking',
+            'figure_threshold_hist',
+            'figure_msd',
+            'figure_distribution',
+            'figure_time_course',
+            'figure_tracking_vis',
+        ):
+            fig = getattr(self, fig_attr, None)
+            if fig is not None:
+                try:
+                    plt.close(fig)
+                except Exception:
+                    pass
+        super().closeEvent(event)
 
 
 # =============================================================================

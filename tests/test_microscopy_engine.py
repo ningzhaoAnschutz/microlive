@@ -599,7 +599,9 @@ def test_calculate_threshold_for_spot_detection_is_deterministic():
 
 
 def test_cellpose_timeseries_expand_to_full_time_memmap():
-    """_expand_to_full_time(use_memmap=True) must work without NameError on tempfile."""
+    """_expand_to_full_time(use_memmap=True) works and cleans up its temp .dat file on GC."""
+    import gc
+
     dummy = np.zeros((5, 1, 16, 16, 1), dtype=np.uint16)
     cts = mi.CellposeTimeSeries(dummy, use_memmap=True)
     m0 = np.zeros((16, 16), dtype=np.uint16)
@@ -607,13 +609,185 @@ def test_cellpose_timeseries_expand_to_full_time_memmap():
     m4 = np.zeros((16, 16), dtype=np.uint16)
     m4[6:10, 6:10] = 1
     full = cts._expand_to_full_time([m0, m4], [0, 4])
-    try:
-        assert isinstance(full, np.memmap)
-        assert full.shape == (5, 16, 16)
-        assert np.array_equal(full[0], m0)
-        assert np.array_equal(full[4], m4)
-    finally:
-        memmap_path = full.filename
-        del full
-        if memmap_path and os.path.exists(memmap_path):
-            os.remove(memmap_path)
+    memmap_path = full.filename
+    assert isinstance(full, np.memmap)
+    assert full.shape == (5, 16, 16)
+    assert np.array_equal(full[0], m0)
+    assert np.array_equal(full[4], m4)
+    assert os.path.exists(memmap_path)
+    del full
+    gc.collect()
+    assert not os.path.exists(memmap_path)
+
+
+def test_colocalization_distance_handles_non_contiguous_and_empty_cells():
+    """ColocalizationDistance must preserve 1-based, gapped, single, and empty cell IDs."""
+    cols = ['image_id', 'cell_id', 'spot_id', 'z', 'y', 'x', 'spot_type']
+    empty_df = pd.DataFrame(columns=cols)
+    res_empty = mi.ColocalizationDistance(empty_df).extract_spot_classification_from_df()
+    assert res_empty[0].empty
+    assert list(res_empty[1].columns) == ['z', 'y', 'x', 'cell_id']
+
+    df_cells = pd.DataFrame([
+        {'image_id': 0, 'cell_id': 1, 'spot_id': 0, 'z': 0, 'y': 10, 'x': 10, 'spot_type': 0},
+        {'image_id': 0, 'cell_id': 1, 'spot_id': 1, 'z': 0, 'y': 10, 'x': 11, 'spot_type': 1},
+        {'image_id': 0, 'cell_id': 4, 'spot_id': 0, 'z': 0, 'y': 20, 'x': 20, 'spot_type': 0},
+        {'image_id': 0, 'cell_id': 4, 'spot_id': 1, 'z': 0, 'y': 40, 'x': 40, 'spot_type': 1},
+    ])
+    df_class, df_coloc, df_0, df_1, _, _ = mi.ColocalizationDistance(
+        df_cells, list_spot_type_to_compare=[0, 1], threshold_distance=2.0
+    ).extract_spot_classification_from_df()
+    assert list(df_class['cell_id']) == [1, 4]
+    assert list(df_class['num_0_1']) == [1, 0]
+    assert list(df_class['num_0_only']) == [0, 1]
+    assert list(df_class['num_1_only']) == [0, 1]
+    assert list(df_coloc['cell_id']) == [1]
+    assert list(df_0['cell_id']) == [4]
+    assert list(df_1['cell_id']) == [4]
+
+    # Single non-zero cell_id
+    df_single = df_cells[df_cells['cell_id'] == 4].copy()
+    df_class_single = mi.ColocalizationDistance(
+        df_single, list_spot_type_to_compare=[0, 1], threshold_distance=2.0
+    ).extract_spot_classification_from_df()[0]
+    assert list(df_class_single['cell_id']) == [4]
+    assert int(df_class_single['num_0_only'].iloc[0]) == 1
+
+
+def test_is_spot_in_crop_and_normalize_handle_nan_uniform_and_multi_blob():
+    """Uniform/NaN crops must not crash or propagate NaN; multi-blob returns peak SNR."""
+    util = mi.Utilities()
+    crop_size = 21
+    uniform_crops = np.full((crop_size, crop_size, 1), 50.0, dtype=np.float32)
+    nan_crops = np.full((crop_size, crop_size, 1), np.nan, dtype=np.float32)
+
+    norm_uniform = util.normalize_crop_return_list(uniform_crops, crop_size, 0, normalize_to_255=True)
+    norm_nan = util.normalize_crop_return_list(nan_crops, crop_size, 0, normalize_to_255=True)
+    assert np.all(np.isfinite(norm_uniform[0])) and norm_uniform[0].dtype == np.uint8
+    assert np.all(np.isfinite(norm_nan[0])) and norm_nan[0].dtype == np.uint8
+
+    assert util.is_spot_in_crop(0, crop_size, 0, uniform_crops) == (False, 0.0)
+    assert util.is_spot_in_crop(0, crop_size, 0, nan_crops) == (False, 0.0)
+
+    # Multi-blob crop: strong bright blob + weaker blob -> returns peak SNR >= weaker SNR
+    yy, xx = np.ogrid[:31, :31]
+    multi = np.full((31, 31, 1), 10.0, dtype=np.float64)
+    multi[..., 0] += 500.0 * np.exp(-((yy - 8) ** 2 + (xx - 8) ** 2) / (2 * 1.5 ** 2))
+    multi[..., 0] += 50.0 * np.exp(-((yy - 22) ** 2 + (xx - 22) ** 2) / (2 * 1.5 ** 2))
+    detected, peak_snr = util.is_spot_in_crop(0, 31, 0, multi, snr_threshold=1.0)
+    assert detected is True
+    assert peak_snr > 2.0
+
+
+def test_intensity_calculate_corner_and_float_image():
+    """Intensity.calculate_intensity handles corner spots and normalized [0, 1] float32 images."""
+    rng = np.random.default_rng(7)
+    vol = rng.uniform(0.05, 0.15, size=(2, 32, 32, 1)).astype(np.float32)
+    vol[0, 0, 0, 0] = 0.95  # corner spot at (z=0, y=0, x=0)
+    vol[0, 16, 16, 0] = 0.95  # interior spot in float [0, 1] image
+    spots = np.array([[0, 0, 0], [0, 16, 16]])
+
+    calc = mi.Intensity(
+        original_image=vol,
+        array_spot_location_z_y_x=spots,
+        spot_size=[5, 5],
+        use_max_projection=True,
+        fast_gaussian_fit=True,
+    )
+    intensities, _, snr, bg_mean, bg_std, _, _, _ = calc.calculate_intensity()
+    assert np.all(np.isfinite(intensities))
+    assert np.all(np.isfinite(snr))
+    assert snr[0, 0] > 0.0
+    assert snr[1, 0] > 0.0
+    assert bg_mean[1, 0] > 0.0 and bg_std[1, 0] > 0.0
+
+
+def test_croparray_border_empty_and_no_future_warning():
+    """CropArray handles empty df, near-border spots, and duplicate (particle, frame) without FutureWarning."""
+    import warnings
+
+    movie = np.ones((3, 2, 20, 20, 1), dtype=np.float32) * 10.0
+    movie[:, :, 0, 0, 0] = 200.0
+    empty_df = pd.DataFrame(columns=['particle', 'frame', 'z', 'y', 'x'])
+    ca_empty = mi.CropArray(movie, empty_df, crop_size=7).run()
+    assert ca_empty[0].shape == (0, 0, 1) and ca_empty[4] == []
+
+    df_border = pd.DataFrame([
+        {'particle': 0, 'frame': 0, 'z': 0, 'y': 0, 'x': 0},
+        {'particle': 0, 'frame': 0, 'z': 0, 'y': 1, 'x': 1},  # duplicate (particle, frame)
+        {'particle': 0, 'frame': 1, 'z': 1, 'y': 19, 'x': 19},
+    ])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FutureWarning)
+        croparray, mean_crop, first_snap, csize, pids = mi.CropArray(
+            movie, df_border, crop_size=7, remove_outliers=False
+        ).run()
+    assert not any("Calling int on a single element Series" in str(w.message) for w in caught)
+    assert csize == 7 and pids == [0]
+    assert croparray.shape == (7, 14, 1)
+    assert mean_crop.shape == (7, 7, 1)
+    assert first_snap.shape == (7, 7, 1)
+
+
+def test_ml_predict_crops_batched_equivalence_and_empty():
+    """ML.predict_crops mini-batching matches across batch sizes and handles empty lists."""
+    from microlive import ml_spot_detection as ML
+
+    model = ML.ParticleDetectionCNN()
+    empty_flags, empty_probs = ML.predict_crops(model, [])
+    assert len(empty_flags) == 0 and len(empty_probs) == 0
+
+    rng = np.random.default_rng(42)
+    crops = [rng.integers(0, 256, size=(11, 11), dtype=np.uint8) for _ in range(7)]
+    f_small, p_small = ML.predict_crops(model, crops, threshold=0.5, batch_size=2)
+    f_large, p_large = ML.predict_crops(model, crops, threshold=0.5, batch_size=256)
+    assert np.allclose(p_small, p_large, atol=1e-6)
+    assert np.array_equal(f_small, f_large)
+
+
+def test_headless_plotting_closes_figures(tmp_path):
+    """show_plot=False across microscopy plotting helpers must not leak pyplot figures."""
+    plt.close("all")
+    before = set(plt.get_fignums())
+
+    arr = np.linspace(0.0, 1.0, 24).reshape(2, 12)
+    mi.Plots().plot_crops_properties([arr], show_plot=False)
+    mi.Plots().plot_matrix_sample_time(arr, arr, show_plot=False)
+    lags = np.arange(8, dtype=float)
+    corr = np.exp(-lags / 3.0)
+    err = np.full_like(corr, 0.05)
+    mi.Plots().plot_autocorrelation(corr, err, lags, show_plot=False, save_plots=False)
+    mi.Plots().plot_crosscorrelation(arr, arr, corr, err, lags, show_plot=False, save_plots=False)
+    df_hist = pd.DataFrame({'particle': [0, 0, 1, 1], 'frame': [0, 1, 0, 1], 'snr_ch_0': [2.0, 2.5, 3.0, 3.5]})
+    mi.Plots().plot_histograms_from_df(df_hist, 'snr', show_plot=False, save_plot=False)
+    croparray = np.zeros((11, 22, 1), dtype=np.float32)
+    mi.Plots().plot_croparray(croparray, crop_size=11, show_plot=False, save_plots=False)
+
+    # ParticleMotion.calculate_msd with plot_name and show_plot=False
+    df_msd = pd.DataFrame({
+        'particle': np.repeat([0, 1, 2], 10),
+        'frame': np.tile(np.arange(10), 3),
+        'x': np.tile(np.arange(10, dtype=float), 3),
+        'y': np.zeros(30),
+        'time': np.tile(np.arange(10, dtype=float), 3),
+    })
+    msd_png = tmp_path / "msd_headless.png"
+    mi.ParticleMotion(
+        df_msd, microns_per_pixel=0.13, step_size_in_sec=1.0, max_lagtime=5,
+        show_plot=False, plot_name=msd_png,
+    ).calculate_msd()
+    assert msd_png.exists()
+
+    # Utilities.calculate_threshold_for_spot_detection with plot_name and show_plot=False
+    rng = np.random.default_rng(1)
+    synth = np.clip(rng.normal(100.0, 8.0, size=(3, 2, 32, 32, 1)), 0, 65535).astype(np.uint16)
+    synth[:, 0, 16, 16, 0] = 2000
+    ts_prefix = tmp_path / "ts_headless"
+    mi.Utilities().calculate_threshold_for_spot_detection(
+        synth, list_spot_size_px=[2, 4], list_voxels=[300, 130], channels_spots=[0],
+        show_plot=False, plot_name=ts_prefix,
+    )
+    assert (tmp_path / "ts_headless_channel_0.png").exists()
+
+    after = set(plt.get_fignums())
+    assert after == before

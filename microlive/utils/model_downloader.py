@@ -73,6 +73,7 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
     except ImportError:
         ssl_context = ssl.create_default_context()
 
+    u = None
     try:
         u = urlopen(url, context=ssl_context)
     except URLError as e:
@@ -88,22 +89,23 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
         else:
             raise URLError(f"Failed to connect to {url}: {e}")
     
-    meta = u.info()
-    if hasattr(meta, "getheaders"):
-        content_length = meta.getheaders("Content-Length")
-    else:
-        content_length = meta.get_all("Content-Length")
-    
-    if content_length is not None and len(content_length) > 0:
-        file_size = int(content_length[0])
-    
-    # Save to temp file first, then move (atomic operation)
-    dst = os.path.expanduser(dst)
-    dst_dir = os.path.dirname(dst)
-    os.makedirs(dst_dir, exist_ok=True)
-    
-    f = tempfile.NamedTemporaryFile(delete=False, dir=dst_dir)
+    f = None
     try:
+        meta = u.info()
+        if hasattr(meta, "getheaders"):
+            content_length = meta.getheaders("Content-Length")
+        else:
+            content_length = meta.get_all("Content-Length")
+        
+        if content_length is not None and len(content_length) > 0:
+            file_size = int(content_length[0])
+        
+        # Save to temp file first, then move (atomic operation)
+        dst = os.path.expanduser(dst)
+        dst_dir = os.path.dirname(dst)
+        os.makedirs(dst_dir, exist_ok=True)
+        
+        f = tempfile.NamedTemporaryFile(delete=False, dir=dst_dir)
         if HAS_TQDM and progress:
             with tqdm(total=file_size, disable=not progress, unit="B", 
                       unit_scale=True, unit_divisor=1024,
@@ -127,12 +129,18 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
         logger.info(f"Successfully downloaded model to {dst}")
         
     except Exception as e:
-        f.close()
-        if os.path.exists(f.name):
-            os.remove(f.name)
+        if f is not None:
+            f.close()
+            if os.path.exists(f.name):
+                os.remove(f.name)
         raise RuntimeError(f"Download failed: {e}")
     finally:
-        if os.path.exists(f.name):
+        if u is not None:
+            try:
+                u.close()
+            except Exception:
+                pass
+        if f is not None and os.path.exists(f.name):
             try:
                 os.remove(f.name)
             except OSError:

@@ -36,29 +36,38 @@ def load_model(model, path):
     #print(f"Model loaded to {device}.")
 
 
-def predict_crops(model, list_crops, threshold=0.5):
+def predict_crops(model, list_crops, threshold=0.5, batch_size=256):
+    if list_crops is None or len(list_crops) == 0:
+        return np.array([], dtype=int), np.array([], dtype=np.float32)
+
     model.eval()
     device = get_device()
     model.to(device)
-    
-    flag_vector = []
-    ml_prediction_values = []  # Changed name to be clearer it's a list
-    
-    for crop in list_crops:
-        # normalize the original image from 255 to 0-1
-        crop = np.array(Image.fromarray(crop).resize((RESHAPE_IMAGE_SIZE, RESHAPE_IMAGE_SIZE))).astype(np.float32) / 255.0
-        crop_tensor = torch.tensor(crop).unsqueeze(0).unsqueeze(0).to(device)  # Move input to the same device as the model
-        
-        with torch.no_grad():  # Disable gradient computation
-            output = model(crop_tensor)
-            # Get sigmoid probability value
-            sigmoid_value = torch.sigmoid(output).float().item() 
-            prediction = (sigmoid_value > threshold)  # Use the sigmoid_value directly
-            
-        flag_vector.append(int(prediction))
-        ml_prediction_values.append(sigmoid_value)  # Append the sigmoid value to the list
-    
-    return np.array(flag_vector), np.array(ml_prediction_values)
+
+    batch_size = max(1, int(batch_size))
+    prob_chunks = []
+
+    with torch.no_grad():  # Disable gradient computation
+        for start in range(0, len(list_crops), batch_size):
+            batch_arrays = []
+            for crop in list_crops[start:start + batch_size]:
+                crop_clean = np.nan_to_num(crop, nan=0.0, posinf=255.0, neginf=0.0)
+                resized = np.array(
+                    Image.fromarray(crop_clean).resize((RESHAPE_IMAGE_SIZE, RESHAPE_IMAGE_SIZE)),
+                    dtype=np.float32,
+                ) / 255.0
+                batch_arrays.append(resized)
+            batch_tensor = torch.from_numpy(
+                np.stack(batch_arrays, axis=0)[:, np.newaxis, :, :]
+            ).to(device)
+            outputs = model(batch_tensor)
+            # Get sigmoid probability value (matches original calibration)
+            probs = torch.sigmoid(outputs).float().view(-1).cpu().numpy()
+            prob_chunks.append(probs)
+
+    ml_prediction_values = np.concatenate(prob_chunks).astype(np.float32, copy=False)
+    flag_vector = (ml_prediction_values > threshold).astype(int)
+    return flag_vector, ml_prediction_values
 
 def save_model(model, path='particle_detection_model.pth'):
     torch.save(model.state_dict(), path)

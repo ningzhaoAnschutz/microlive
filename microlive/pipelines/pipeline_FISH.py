@@ -1769,330 +1769,333 @@ def pipeline_multicell_spot_detection(
     # Temporary directory for intermediate PNGs used by the PDF builder.
     # Cleaned up at the end of the function.
     tmp_dir = Path(tempfile.mkdtemp(prefix='fish_pipeline_'))
+    try:
 
-    # --- Load images ---
-    list_images, list_names, pixel_xy_nm, voxel_z_nm, lif_channel_names = load_images(
-        data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
-    )
-    if channel_names is None:
-        channel_names = lif_channel_names
+        # --- Load images ---
+        list_images, list_names, pixel_xy_nm, voxel_z_nm, lif_channel_names = load_images(
+            data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+        )
+        if channel_names is None:
+            channel_names = lif_channel_names
 
-    # Pipeline-supplied values override LIF metadata only when user explicitly
-    # passed something different from the defaults
-    if pixel_size_xy_nm != DEFAULT_PIXEL_SIZE_XY_NM:
-        pixel_xy_nm = pixel_size_xy_nm
-    if voxel_size_z_nm != DEFAULT_VOXEL_SIZE_Z_NM:
-        voxel_z_nm = voxel_size_z_nm
-    list_voxels = [float(voxel_z_nm), float(pixel_xy_nm)]
+        # Pipeline-supplied values override LIF metadata only when user explicitly
+        # passed something different from the defaults
+        if pixel_size_xy_nm != DEFAULT_PIXEL_SIZE_XY_NM:
+            pixel_xy_nm = pixel_size_xy_nm
+        if voxel_size_z_nm != DEFAULT_VOXEL_SIZE_Z_NM:
+            voxel_z_nm = voxel_size_z_nm
+        list_voxels = [float(voxel_z_nm), float(pixel_xy_nm)]
 
-    # --- Filter image list if requested ---
-    if list_images_to_process is not None:
-        keep = []
-        for i, name in enumerate(list_names):
-            if i in list_images_to_process or name in list_images_to_process:
-                keep.append(i)
-        list_images = [list_images[i] for i in keep]
-        list_names = [list_names[i] for i in keep]
+        # --- Filter image list if requested ---
+        if list_images_to_process is not None:
+            keep = []
+            for i, name in enumerate(list_names):
+                if i in list_images_to_process or name in list_images_to_process:
+                    keep.append(i)
+            list_images = [list_images[i] for i in keep]
+            list_names = [list_names[i] for i in keep]
 
-    # --- Validate channel indices ---
-    if list_images:
-        n_channels = list_images[0].shape[-1]
-        for ch in channels_spots:
-            if not 0 <= ch < n_channels:
-                raise ValueError(
-                    f"channels_spots contains {ch}, but image has {n_channels} channels."
+        # --- Validate channel indices ---
+        if list_images:
+            n_channels = list_images[0].shape[-1]
+            for ch in channels_spots:
+                if not 0 <= ch < n_channels:
+                    raise ValueError(
+                        f"channels_spots contains {ch}, but image has {n_channels} channels."
+                    )
+            for label, ch in [('channel_cytosol', channel_cytosol),
+                              ('channel_nucleus', channel_nucleus)]:
+                if ch is not None and not 0 <= ch < n_channels:
+                    raise ValueError(
+                        f"{label}={ch} is out of range for image with {n_channels} channels."
+                    )
+
+        # --- Iterate ---
+        all_spots_df = []
+        all_cells_df = []
+        overlay_paths = []
+        overlay_labels = []
+        extra_pages_per_image = []
+        cell_dirs_per_image = []
+        processed = []
+        rejected = []
+        thresholds_per_image = {}
+
+        for idx, (image_TZYXC, name) in enumerate(zip(list_images, list_names)):
+            image_dir = results_folder_path / 'images' / name
+            image_dir.mkdir(parents=True, exist_ok=True)
+            tmp_image_dir = tmp_dir / name
+            tmp_image_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[{idx + 1}/{len(list_images)}] Processing {name} "
+                  f"(shape={image_TZYXC.shape})")
+
+            try:
+                # --- Segment (or use preloaded masks) ---
+                if (preloaded_masks is not None
+                        and name in preloaded_masks):
+                    mask_nuc, mask_cyto = preloaded_masks[name]
+                    # Build mask_cyto as the primary mask (pipeline convention)
+                    if mask_cyto is None:
+                        mask_cyto = mask_nuc
+                    mask_cno = None
+                    n_cells = int(np.max(mask_cyto)) if mask_cyto is not None else 0
+                    print(f"    segmentation: loaded cached masks "
+                          f"({n_cells} cells)")
+                else:
+                    mask_cyto, mask_nuc, mask_cno = segment_cells(
+                        image_TZYXC[0], channel_cytosol, channel_nucleus,
+                        diameter_cytosol, diameter_nucleus,
+                        model_cyto_segmentation, model_nuc_segmentation,
+                        pretrained_model_cyto, pretrained_model_nuc,
+                        remove_cells_touching_border, min_cell_area_px,
+                    )
+                    n_cells = int(np.max(mask_cyto)) if mask_cyto is not None else 0
+                    print(f"    segmentation: {n_cells} cells")
+
+                # --- Visualize inputs and segmentation (to temp dir) ---
+                render_raw_channels(image_TZYXC, channel_names,
+                                     tmp_image_dir / 'raw_channels.png')
+                render_segmentation(image_TZYXC, mask_cyto, mask_nuc, mask_cno,
+                                     channel_cytosol, channel_nucleus,
+                                     tmp_image_dir / 'segmentation.png')
+
+                if save_masks and mask_cyto is not None:
+                    tifffile.imwrite(str(image_dir / 'mask_cytosol.tif'),
+                                     mask_cyto.astype(np.uint16))
+                if save_masks and mask_nuc is not None:
+                    tifffile.imwrite(str(image_dir / 'mask_nucleus.tif'),
+                                     mask_nuc.astype(np.uint16))
+
+                if n_cells == 0:
+                    rejected.append({'name': name,
+                                     'error': 'Segmentation produced 0 cells.'})
+                    continue
+
+                # --- Resolve thresholds for this image ---
+                # Any ``None`` entries in ``thresholds`` are computed per image via
+                # the elbow picker; numeric entries are used as-is. Resolving
+                # here (not inside ``detect_and_quantify``) keeps the concrete
+                # value available for logging and metadata.
+                resolved_thresholds = resolve_thresholds(
+                    image_TZYXC, channels_spots, thresholds,
+                    yx_spot_size_in_px, z_spot_size_in_px, list_voxels,
+                    max_spots_for_threshold,
+                    save_plot_prefix=(tmp_image_dir / 'threshold_elbow')
+                    if any(t is None for t in thresholds) else None,
+                    threshold_sensitivity=threshold_sensitivity,
+                    threshold_method=threshold_method,
                 )
-        for label, ch in [('channel_cytosol', channel_cytosol),
-                          ('channel_nucleus', channel_nucleus)]:
-            if ch is not None and not 0 <= ch < n_channels:
-                raise ValueError(
-                    f"{label}={ch} is out of range for image with {n_channels} channels."
+                thresholds_per_image[str(name)] = [float(t) for t in resolved_thresholds]
+                print(f"    thresholds: "
+                      f"{dict(zip(channels_spots, resolved_thresholds))}")
+
+                # --- Detect + quantify ---
+                df_spots, df_cells, _thr_echo = detect_and_quantify(
+                    image_TZYXC, mask_cyto, mask_nuc, mask_cno,
+                    channels_spots, channel_cytosol, channel_nucleus,
+                    list_voxels, yx_spot_size_in_px, z_spot_size_in_px,
+                    cluster_radius_nm, maximum_spots_cluster,
+                    resolved_thresholds, use_maximum_projection,
+                    use_log_filter_for_spot_detection,
+                    image_counter=idx,
+                    decompose_dense_regions=decompose_dense_regions,
+                    decompose_alpha=decompose_alpha,
+                    decompose_beta=decompose_beta,
+                    decompose_gamma=decompose_gamma,
+                    min_spots_per_cluster=min_spots_per_cluster,
+                )
+                print(f"    detected {len(df_spots)} spots "
+                      f"across {len(df_cells)} cells")
+
+                if not df_spots.empty:
+                    df_spots.insert(0, 'image_name', name)
+                    df_spots.to_csv(image_dir / 'spots.csv', index=False)
+                    all_spots_df.append(df_spots)
+                if not df_cells.empty:
+                    df_cells.insert(0, 'image_name', name)
+                    df_cells.to_csv(image_dir / 'cells.csv', index=False)
+                    all_cells_df.append(df_cells)
+
+                # --- Render overlays (to temp dir) ---
+                overlay_path = tmp_image_dir / 'spots_overlay.png'
+                render_spots_overlay(image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                                      channels_spots, overlay_path,
+                                      visualization_z_slice=visualization_z_slice)
+                overlay_paths.append(overlay_path)
+                overlay_labels.append(name)
+
+                # --- Per-cell crops and galleries (to temp dir) ---
+                image_extra_pages = []
+                image_cell_dir = None
+                pixel_size_um = pixel_xy_nm / 1000.0
+
+                # Always render per-cell crops and galleries for the PDF
+                tmp_cell_dir = tmp_image_dir / 'per_cell'
+                render_per_cell_crops(
+                    image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                    channels_spots, tmp_cell_dir,
+                    crop_padding_px=crop_padding_px, crop_mode=crop_mode,
+                    pixel_size_um=pixel_size_um,
+                )
+                image_cell_dir = tmp_cell_dir
+
+                gallery_path = tmp_image_dir / 'all_cells_gallery.png'
+                render_all_cells_gallery(
+                    image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                    channels_spots, gallery_path,
+                    crop_padding_px=crop_padding_px, crop_mode=crop_mode,
+                    pixel_size_um=pixel_size_um,
                 )
 
-    # --- Iterate ---
-    all_spots_df = []
-    all_cells_df = []
-    overlay_paths = []
-    overlay_labels = []
-    extra_pages_per_image = []
-    cell_dirs_per_image = []
-    processed = []
-    rejected = []
-    thresholds_per_image = {}
-
-    for idx, (image_TZYXC, name) in enumerate(zip(list_images, list_names)):
-        image_dir = results_folder_path / 'images' / name
-        image_dir.mkdir(parents=True, exist_ok=True)
-        tmp_image_dir = tmp_dir / name
-        tmp_image_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[{idx + 1}/{len(list_images)}] Processing {name} "
-              f"(shape={image_TZYXC.shape})")
-
-        try:
-            # --- Segment (or use preloaded masks) ---
-            if (preloaded_masks is not None
-                    and name in preloaded_masks):
-                mask_nuc, mask_cyto = preloaded_masks[name]
-                # Build mask_cyto as the primary mask (pipeline convention)
-                if mask_cyto is None:
-                    mask_cyto = mask_nuc
-                mask_cno = None
-                n_cells = int(np.max(mask_cyto)) if mask_cyto is not None else 0
-                print(f"    segmentation: loaded cached masks "
-                      f"({n_cells} cells)")
-            else:
-                mask_cyto, mask_nuc, mask_cno = segment_cells(
-                    image_TZYXC[0], channel_cytosol, channel_nucleus,
-                    diameter_cytosol, diameter_nucleus,
-                    model_cyto_segmentation, model_nuc_segmentation,
-                    pretrained_model_cyto, pretrained_model_nuc,
-                    remove_cells_touching_border, min_cell_area_px,
+                fov_path = tmp_image_dir / 'fov_overview.png'
+                render_fov_overview(
+                    image_TZYXC, mask_cyto, mask_nuc,
+                    channel_nucleus, channels_spots,
+                    fov_path, pixel_size_um=pixel_size_um,
                 )
-                n_cells = int(np.max(mask_cyto)) if mask_cyto is not None else 0
-                print(f"    segmentation: {n_cells} cells")
 
-            # --- Visualize inputs and segmentation (to temp dir) ---
-            render_raw_channels(image_TZYXC, channel_names,
-                                 tmp_image_dir / 'raw_channels.png')
-            render_segmentation(image_TZYXC, mask_cyto, mask_nuc, mask_cno,
-                                 channel_cytosol, channel_nucleus,
-                                 tmp_image_dir / 'segmentation.png')
+                # Build PDF extra pages: raw channels first, then gallery pages
+                # (segmentation and FOV overview are excluded from PDF)
+                image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
+                # Gallery pages: each page contains up to 4 cell-rows
+                gallery_pages = sorted(tmp_image_dir.glob('gallery_page_*.png'))
+                for gp in gallery_pages:
+                    page_num = gp.stem.replace('gallery_page_', '')
+                    image_extra_pages.append(
+                        (f'All cells gallery (page {page_num})', gp))
+                threshold_pngs = sorted(tmp_image_dir.glob('threshold_*.png'))
+                for thr_png in threshold_pngs:
+                    image_extra_pages.append(('Threshold selection', thr_png))
 
-            if save_masks and mask_cyto is not None:
-                tifffile.imwrite(str(image_dir / 'mask_cytosol.tif'),
-                                 mask_cyto.astype(np.uint16))
-            if save_masks and mask_nuc is not None:
-                tifffile.imwrite(str(image_dir / 'mask_nucleus.tif'),
-                                 mask_nuc.astype(np.uint16))
+                # Optionally copy per-cell crops to permanent disk location
+                if save_per_cell_crops:
+                    disk_cell_dir = image_dir / 'per_cell'
+                    shutil.copytree(tmp_cell_dir, disk_cell_dir,
+                                    dirs_exist_ok=True)
 
-            if n_cells == 0:
-                rejected.append({'name': name,
-                                 'error': 'Segmentation produced 0 cells.'})
-                continue
+                # Optionally copy all intermediate PNGs to permanent disk location
+                if save_individual_images:
+                    shutil.copytree(tmp_image_dir, image_dir,
+                                    dirs_exist_ok=True)
 
-            # --- Resolve thresholds for this image ---
-            # Any ``None`` entries in ``thresholds`` are computed per image via
-            # the elbow picker; numeric entries are used as-is. Resolving
-            # here (not inside ``detect_and_quantify``) keeps the concrete
-            # value available for logging and metadata.
-            resolved_thresholds = resolve_thresholds(
-                image_TZYXC, channels_spots, thresholds,
-                yx_spot_size_in_px, z_spot_size_in_px, list_voxels,
-                max_spots_for_threshold,
-                save_plot_prefix=(tmp_image_dir / 'threshold_elbow')
-                if any(t is None for t in thresholds) else None,
-                threshold_sensitivity=threshold_sensitivity,
-                threshold_method=threshold_method,
-            )
-            thresholds_per_image[str(name)] = [float(t) for t in resolved_thresholds]
-            print(f"    thresholds: "
-                  f"{dict(zip(channels_spots, resolved_thresholds))}")
+                extra_pages_per_image.append(image_extra_pages)
+                cell_dirs_per_image.append(image_cell_dir)
 
-            # --- Detect + quantify ---
-            df_spots, df_cells, _thr_echo = detect_and_quantify(
-                image_TZYXC, mask_cyto, mask_nuc, mask_cno,
-                channels_spots, channel_cytosol, channel_nucleus,
-                list_voxels, yx_spot_size_in_px, z_spot_size_in_px,
-                cluster_radius_nm, maximum_spots_cluster,
-                resolved_thresholds, use_maximum_projection,
-                use_log_filter_for_spot_detection,
-                image_counter=idx,
-                decompose_dense_regions=decompose_dense_regions,
-                decompose_alpha=decompose_alpha,
-                decompose_beta=decompose_beta,
-                decompose_gamma=decompose_gamma,
-                min_spots_per_cluster=min_spots_per_cluster,
-            )
-            print(f"    detected {len(df_spots)} spots "
-                  f"across {len(df_cells)} cells")
+                processed.append(name)
 
-            if not df_spots.empty:
-                df_spots.insert(0, 'image_name', name)
-                df_spots.to_csv(image_dir / 'spots.csv', index=False)
-                all_spots_df.append(df_spots)
-            if not df_cells.empty:
-                df_cells.insert(0, 'image_name', name)
-                df_cells.to_csv(image_dir / 'cells.csv', index=False)
-                all_cells_df.append(df_cells)
+            except Exception as exc:
+                tb = traceback.format_exc()
+                print(f"    ERROR: {exc}")
+                rejected.append({'name': name, 'error': f"{exc}\n{tb}"})
+                if not continue_on_error:
+                    raise
 
-            # --- Render overlays (to temp dir) ---
-            overlay_path = tmp_image_dir / 'spots_overlay.png'
-            render_spots_overlay(image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                                  channels_spots, overlay_path,
-                                  visualization_z_slice=visualization_z_slice)
-            overlay_paths.append(overlay_path)
-            overlay_labels.append(name)
+        # --- Aggregate + summary plot ---
+        valid_spots = [df for df in all_spots_df if not df.empty]
+        valid_cells = [df for df in all_cells_df if not df.empty]
+        df_all_spots = (pd.concat(valid_spots, ignore_index=True)
+                        if valid_spots else pd.DataFrame())
+        df_all_cells = (pd.concat(valid_cells, ignore_index=True)
+                        if valid_cells else pd.DataFrame())
 
-            # --- Per-cell crops and galleries (to temp dir) ---
-            image_extra_pages = []
-            image_cell_dir = None
-            pixel_size_um = pixel_xy_nm / 1000.0
+        if not df_all_spots.empty:
+            df_all_spots.to_csv(results_folder_path / 'summary_spots.csv', index=False)
+        if not df_all_cells.empty:
+            df_all_cells.to_csv(results_folder_path / 'summary_cells.csv', index=False)
 
-            # Always render per-cell crops and galleries for the PDF
-            tmp_cell_dir = tmp_image_dir / 'per_cell'
-            render_per_cell_crops(
-                image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                channels_spots, tmp_cell_dir,
-                crop_padding_px=crop_padding_px, crop_mode=crop_mode,
-                pixel_size_um=pixel_size_um,
-            )
-            image_cell_dir = tmp_cell_dir
+        summary_png = tmp_dir / 'summary_spot_counts.png'
+        render_batch_summary_plot(df_all_cells, channels_spots, summary_png)
 
-            gallery_path = tmp_image_dir / 'all_cells_gallery.png'
-            render_all_cells_gallery(
-                image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                channels_spots, gallery_path,
-                crop_padding_px=crop_padding_px, crop_mode=crop_mode,
-                pixel_size_um=pixel_size_um,
-            )
+        boxplot_png = tmp_dir / 'summary_spots_per_cell_boxplot.png'
+        render_spots_per_cell_boxplot(df_all_cells, channels_spots, boxplot_png)
 
-            fov_path = tmp_image_dir / 'fov_overview.png'
-            render_fov_overview(
-                image_TZYXC, mask_cyto, mask_nuc,
-                channel_nucleus, channels_spots,
-                fov_path, pixel_size_um=pixel_size_um,
-            )
+        if save_individual_images:
+            for png in [summary_png, boxplot_png]:
+                if png.exists():
+                    shutil.copy2(png, results_folder_path / png.name)
 
-            # Build PDF extra pages: raw channels first, then gallery pages
-            # (segmentation and FOV overview are excluded from PDF)
-            image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
-            # Gallery pages: each page contains up to 4 cell-rows
-            gallery_pages = sorted(tmp_image_dir.glob('gallery_page_*.png'))
-            for gp in gallery_pages:
-                page_num = gp.stem.replace('gallery_page_', '')
-                image_extra_pages.append(
-                    (f'All cells gallery (page {page_num})', gp))
-            threshold_pngs = sorted(tmp_image_dir.glob('threshold_*.png'))
-            for thr_png in threshold_pngs:
-                image_extra_pages.append(('Threshold selection', thr_png))
-
-            # Optionally copy per-cell crops to permanent disk location
-            if save_per_cell_crops:
-                disk_cell_dir = image_dir / 'per_cell'
-                shutil.copytree(tmp_cell_dir, disk_cell_dir,
-                                dirs_exist_ok=True)
-
-            # Optionally copy all intermediate PNGs to permanent disk location
-            if save_individual_images:
-                shutil.copytree(tmp_image_dir, image_dir,
-                                dirs_exist_ok=True)
-
-            extra_pages_per_image.append(image_extra_pages)
-            cell_dirs_per_image.append(image_cell_dir)
-
-            processed.append(name)
-
-        except Exception as exc:
-            tb = traceback.format_exc()
-            print(f"    ERROR: {exc}")
-            rejected.append({'name': name, 'error': f"{exc}\n{tb}"})
-            if not continue_on_error:
-                raise
-
-    # --- Aggregate + summary plot ---
-    valid_spots = [df for df in all_spots_df if not df.empty]
-    valid_cells = [df for df in all_cells_df if not df.empty]
-    df_all_spots = (pd.concat(valid_spots, ignore_index=True)
-                    if valid_spots else pd.DataFrame())
-    df_all_cells = (pd.concat(valid_cells, ignore_index=True)
-                    if valid_cells else pd.DataFrame())
-
-    if not df_all_spots.empty:
-        df_all_spots.to_csv(results_folder_path / 'summary_spots.csv', index=False)
-    if not df_all_cells.empty:
-        df_all_cells.to_csv(results_folder_path / 'summary_cells.csv', index=False)
-
-    summary_png = tmp_dir / 'summary_spot_counts.png'
-    render_batch_summary_plot(df_all_cells, channels_spots, summary_png)
-
-    boxplot_png = tmp_dir / 'summary_spots_per_cell_boxplot.png'
-    render_spots_per_cell_boxplot(df_all_cells, channels_spots, boxplot_png)
-
-    if save_individual_images:
-        for png in [summary_png, boxplot_png]:
-            if png.exists():
-                shutil.copy2(png, results_folder_path / png.name)
-
-    # --- Metadata ---
-    params = dict(
-        data_path=str(data_path),
-        results_folder_path=str(results_folder_path),
-        input_axis_order=input_axis_order,
-        pixel_size_xy_nm=pixel_xy_nm,
-        voxel_size_z_nm=voxel_z_nm,
-        time_interval_sec=time_interval_sec,
-        channels_spots=channels_spots,
-        channel_cytosol=channel_cytosol,
-        channel_nucleus=channel_nucleus,
-        channel_names=list(channel_names) if channel_names is not None else None,
-        diameter_cytosol=diameter_cytosol,
-        diameter_nucleus=diameter_nucleus,
-        model_cyto_segmentation=model_cyto_segmentation,
-        model_nuc_segmentation=model_nuc_segmentation,
-        pretrained_model_cyto=str(pretrained_model_cyto) if pretrained_model_cyto else None,
-        pretrained_model_nuc=str(pretrained_model_nuc) if pretrained_model_nuc else None,
-        remove_cells_touching_border=remove_cells_touching_border,
-        min_cell_area_px=min_cell_area_px,
-        yx_spot_size_in_px=yx_spot_size_in_px,
-        z_spot_size_in_px=z_spot_size_in_px,
-        cluster_radius_nm=cluster_radius_nm,
-        maximum_spots_cluster=maximum_spots_cluster,
-        threshold_for_spot_detection=threshold_for_spot_detection,
-        use_maximum_projection=use_maximum_projection,
-        use_log_filter_for_spot_detection=use_log_filter_for_spot_detection,
-        max_spots_for_threshold=max_spots_for_threshold,
-        threshold_sensitivity=threshold_sensitivity,
-        threshold_method=threshold_method,
-        decompose_dense_regions=decompose_dense_regions,
-        decompose_alpha=decompose_alpha,
-        decompose_beta=decompose_beta,
-        decompose_gamma=decompose_gamma,
-        min_spots_per_cluster=min_spots_per_cluster,
-        save_masks=save_masks,
-        save_per_cell_crops=save_per_cell_crops,
-        save_individual_images=save_individual_images,
-        crop_padding_px=crop_padding_px,
-        crop_mode=crop_mode,
-        visualization_z_slice=visualization_z_slice,
-    )
-    write_metadata(
-        results_folder_path / 'metadata.txt',
-        results_folder_path / 'metadata.json',
-        params, processed, rejected, thresholds_per_image,
-    )
-
-    # --- PDF report ---
-    if save_pdf_report and overlay_paths:
-        build_pdf_report(
-            results_folder_path / 'summary_report.pdf',
-            overlay_paths, overlay_labels, summary_png,
-            per_image_extra_pages=extra_pages_per_image,
-            per_image_cell_dirs=cell_dirs_per_image,
+        # --- Metadata ---
+        params = dict(
+            data_path=str(data_path),
+            results_folder_path=str(results_folder_path),
+            input_axis_order=input_axis_order,
+            pixel_size_xy_nm=pixel_xy_nm,
+            voxel_size_z_nm=voxel_z_nm,
+            time_interval_sec=time_interval_sec,
+            channels_spots=channels_spots,
+            channel_cytosol=channel_cytosol,
+            channel_nucleus=channel_nucleus,
+            channel_names=list(channel_names) if channel_names is not None else None,
+            diameter_cytosol=diameter_cytosol,
+            diameter_nucleus=diameter_nucleus,
+            model_cyto_segmentation=model_cyto_segmentation,
+            model_nuc_segmentation=model_nuc_segmentation,
+            pretrained_model_cyto=str(pretrained_model_cyto) if pretrained_model_cyto else None,
+            pretrained_model_nuc=str(pretrained_model_nuc) if pretrained_model_nuc else None,
+            remove_cells_touching_border=remove_cells_touching_border,
+            min_cell_area_px=min_cell_area_px,
+            yx_spot_size_in_px=yx_spot_size_in_px,
+            z_spot_size_in_px=z_spot_size_in_px,
+            cluster_radius_nm=cluster_radius_nm,
+            maximum_spots_cluster=maximum_spots_cluster,
+            threshold_for_spot_detection=threshold_for_spot_detection,
+            use_maximum_projection=use_maximum_projection,
+            use_log_filter_for_spot_detection=use_log_filter_for_spot_detection,
+            max_spots_for_threshold=max_spots_for_threshold,
+            threshold_sensitivity=threshold_sensitivity,
+            threshold_method=threshold_method,
+            decompose_dense_regions=decompose_dense_regions,
+            decompose_alpha=decompose_alpha,
+            decompose_beta=decompose_beta,
+            decompose_gamma=decompose_gamma,
+            min_spots_per_cluster=min_spots_per_cluster,
+            save_masks=save_masks,
+            save_per_cell_crops=save_per_cell_crops,
+            save_individual_images=save_individual_images,
+            crop_padding_px=crop_padding_px,
+            crop_mode=crop_mode,
+            visualization_z_slice=visualization_z_slice,
+        )
+        write_metadata(
+            results_folder_path / 'metadata.txt',
+            results_folder_path / 'metadata.json',
+            params, processed, rejected, thresholds_per_image,
         )
 
-    # Real spots have ``spot_id >= 0``; the engine injects rows with
-    # ``spot_id = -1`` as placeholders for cells that contain no spots so the
-    # cell stays in the table. Count only real spots.
-    if not df_all_spots.empty and 'spot_id' in df_all_spots.columns:
-        n_spots = int((df_all_spots['spot_id'] >= 0).sum())
-    else:
-        n_spots = 0
+        # --- PDF report ---
+        if save_pdf_report and overlay_paths:
+            build_pdf_report(
+                results_folder_path / 'summary_report.pdf',
+                overlay_paths, overlay_labels, summary_png,
+                per_image_extra_pages=extra_pages_per_image,
+                per_image_cell_dirs=cell_dirs_per_image,
+            )
 
-    elapsed = time.time() - t0
-    run_summary = {
-        'results_folder': str(results_folder_path),
-        'processed': processed,
-        'rejected': rejected,
-        'n_images': len(processed),
-        'n_cells': int(len(df_all_cells)),
-        'n_spots': n_spots,
-        'elapsed_sec': round(elapsed, 2),
-        'pixel_xy_nm': float(pixel_xy_nm),
-    }
-    # Clean up temporary rendering directory
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Real spots have ``spot_id >= 0``; the engine injects rows with
+        # ``spot_id = -1`` as placeholders for cells that contain no spots so the
+        # cell stays in the table. Count only real spots.
+        if not df_all_spots.empty and 'spot_id' in df_all_spots.columns:
+            n_spots = int((df_all_spots['spot_id'] >= 0).sum())
+        else:
+            n_spots = 0
 
-    print(f"\nDone in {elapsed:.1f}s. "
-          f"{len(processed)} images processed, {len(rejected)} skipped. "
-          f"Results: {results_folder_path}")
+        elapsed = time.time() - t0
+        run_summary = {
+            'results_folder': str(results_folder_path),
+            'processed': processed,
+            'rejected': rejected,
+            'n_images': len(processed),
+            'n_cells': int(len(df_all_cells)),
+            'n_spots': n_spots,
+            'elapsed_sec': round(elapsed, 2),
+            'pixel_xy_nm': float(pixel_xy_nm),
+        }
+
+        print(f"\nDone in {elapsed:.1f}s. "
+              f"{len(processed)} images processed, {len(rejected)} skipped. "
+              f"Results: {results_folder_path}")
+    finally:
+        # Clean up temporary rendering directory
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
     return df_all_spots, df_all_cells, run_summary

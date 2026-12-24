@@ -1695,10 +1695,77 @@ def test_tracking_spots_toggle_blinks_detections_non_destructively(design_window
     assert any(t.get_text() == "No tracking data available." for t in design_window.ax_tracking.texts)
 
 
+def test_distance_colocalization_zero_spots_no_zero_division(design_window):
+    """display_distance_colocalization must not raise ZeroDivisionError when total_unique == 0."""
+    empty_class = pd.DataFrame(columns=['cell_id', 'num_0_1', 'num_0_only', 'num_1_only'])
+    empty_coords = pd.DataFrame(columns=['z', 'y', 'x', 'cell_id'])
+    design_window.df_tracking = pd.DataFrame(
+        columns=['cell_id', 'frame', 'spot_type', 'z', 'y', 'x', 'is_colocalized_distance']
+    )
+    design_window.distance_coloc_results = {
+        'channel_0': 0,
+        'channel_1': 1,
+        'threshold_distance_px': 2.0,
+        'threshold_distance_nm': 260.0,
+        'use_3d': False,
+        'cell_selection': -1,
+        'df_classification': empty_class,
+        'df_colocalized': empty_coords,
+        'df_ch0_only': empty_coords,
+        'df_ch1_only': empty_coords,
+    }
+    design_window.display_distance_colocalization()
+    assert "0/0 (0.0%)" in design_window.dist_results_label.text()
 
 
+def test_display_colocalization_plot_does_not_leak_leave_callbacks(design_window):
+    """Repeated redraws of the colocalization plot must not accumulate hover/leave handlers."""
+    design_window.colocalization_results = None
+    design_window.display_colocalization_plot()
+    zoom_before = len(
+        design_window.canvas_colocalization.callbacks.callbacks.get(
+            'motion_notify_event', {}
+        )
+    )
+    leave_before = len(
+        design_window.canvas_colocalization.callbacks.callbacks.get(
+            'figure_leave_event', {}
+        )
+    )
+    for _ in range(4):
+        design_window.display_colocalization_plot()
+    leave_cbs = design_window.canvas_colocalization.callbacks.callbacks.get(
+        'figure_leave_event', {}
+    )
+    zoom_cbs = design_window.canvas_colocalization.callbacks.callbacks.get(
+        'motion_notify_event', {}
+    )
+    assert leave_before == 1 and len(leave_cbs) == 1
+    assert len(zoom_cbs) == zoom_before
 
 
-
-
-
+def test_gui_close_event_closes_pyplot_figures(qapp):
+    """Closing a GUI window must release its pyplot-registered figures."""
+    temp_win = GUI(icon_path=get_aurora_app_icon_path())
+    qapp.processEvents()
+    tracked_nums = [
+        getattr(temp_win, attr).number
+        for attr in (
+            'figure_display',
+            'figure_segmentation',
+            'figure_tracking',
+            'figure_threshold_hist',
+            'figure_msd',
+            'figure_distribution',
+            'figure_time_course',
+            'figure_tracking_vis',
+        )
+        if hasattr(temp_win, attr)
+    ]
+    assert len(tracked_nums) == 8
+    temp_win.close()
+    temp_win.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+    remaining = set(plt.get_fignums())
+    assert all(num not in remaining for num in tracked_nums)

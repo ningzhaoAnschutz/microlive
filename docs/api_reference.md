@@ -874,7 +874,7 @@ CNN-based spot classification for colocalization verification.
 | `random_rotate_image(image)` | Random 90° rotation augmentation |
 | `load_model(model, path)` | Load model weights from file |
 | `save_model(model, path)` | Save model weights to file |
-| `predict_crops(model, list_crops, threshold)` | Run inference on crop batch |
+| `predict_crops(model, list_crops, threshold=0.5, batch_size=256)` | Run mini-batched CNN inference on crop list |
 | `validate(model, loader, criterion, device)` | Validation loop |
 | `run_network(image_dir, num_epochs, ...)` | Train the CNN |
 

@@ -210,3 +210,30 @@ def test_pipeline_folding_efficiency_metadata_writer(tmp_path):
     assert "synthetic_folding_test.lif" in text
     assert "ml_threshold" in text
     assert "synthetic_cell_0    Accepted" in text
+
+
+def test_pipeline_frap_headless_plots_and_flat_scaling(tmp_path):
+    """pipeline_FRAP plotting helpers close figures when show_plot=False and handle flat channels."""
+    plt.close("all")
+    before = set(plt.get_fignums())
+
+    # Flat array scaling produces zeros (no NaN / ZeroDivisionError)
+    flat = np.full((16, 16), 42.0, dtype=np.float32)
+    scaled = pipeline_FRAP._scale_to_255(flat)
+    assert np.all(scaled == 0) and np.all(np.isfinite(scaled))
+
+    movie = np.zeros((6, 1, 16, 16, 1), dtype=np.float32)
+    frames = [0, 1, 2, 3, 4]
+    pipeline_FRAP.plot_images_frap(
+        movie, list_selected_frames=frames, save_plot=False, show_plot=False
+    )
+    t = np.arange(12, dtype=float)
+    curve = np.linspace(0.2, 1.0, 12)
+    pipeline_FRAP.plot_frap_quantification(
+        t, curve, curve * 100, np.ones(12) * 100, np.ones(12) * 50, np.ones(12) * 10,
+        frap_time=2, save_plot=False, show_plot=False,
+    )
+    pipeline_FRAP.fit_model_to_frap(
+        t, curve, frap_time=2, save_plot=False, show_plot=False
+    )
+    assert set(plt.get_fignums()) == before

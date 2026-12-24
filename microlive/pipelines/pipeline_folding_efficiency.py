@@ -54,7 +54,8 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     max_spots_for_threshold, MIN_INTENSITY_FOR_BACKGROUND,MIN_SPOTS_FOR_BACKGROUND, use_max_tem_projection_for_plotting,
                       channel_for_tracking,channel_folding, channel_names,crop_size,max_crops_to_display,results_folder_summary,SNR_SELECTION_FOR_CHANNEL_0,
                       SNR_SELECTION_FOR_CHANNEL_1,selected_time_point,voxel_z_nm,channels_cytosol,channels_nucleus, PLOT_FILTERED_IMAGES,SPOT_SIZE_PX,
-                      MEMORY,MIN_LEN_TRAJECTORY,low_quality_pdf,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,pixel_xy_um):
+                      MEMORY,MIN_LEN_TRAJECTORY,low_quality_pdf,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,pixel_xy_um,
+                      show_plot=True):
     list_images_quality = []
     list_results_df =[]
     date_lif = data_folder_path.stem[:8]
@@ -87,18 +88,19 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         # Read the masks and calculate the threshold
         mask_file_name = f'mask_{data_folder_path.stem}_image_{selected_image}.tif'
         masks = imread(str(results_folder.joinpath(mask_file_name))).astype(bool)
-        threshold_tracking = mi.Utilities().calculate_threshold_for_spot_detection(image_TZYXC, list_psfs, list_voxels, [channel_for_tracking], max_spots_for_threshold, show_plot=True)
+        threshold_tracking = mi.Utilities().calculate_threshold_for_spot_detection(image_TZYXC, list_psfs, list_voxels, [channel_for_tracking], max_spots_for_threshold, show_plot=show_plot)
         print('Threshold for tracking:', threshold_tracking)
         # Plot histograms and check image quality
         plot_name_histogram = results_folder.joinpath('pixel_histogram_in_cell.png')
-        masked_data = image_TZYXC * masks[np.newaxis, np.newaxis, :, :, np.newaxis].astype(float)
-        list_median_intensity = mi.Plots().plot_image_pixel_intensity_distribution(image=np.mean(masked_data, axis=0), figsize=(14, 3), bins=100, remove_outliers=True, remove_zeros=True, save_plots=True, plot_name=plot_name_histogram, single_color=None, list_colors=channel_names, tracking_channel=channel_for_tracking, threshold_tracking=threshold_tracking)
+        mean_image_zyxc = np.mean(image_TZYXC, axis=0)
+        masked_mean_zyxc = np.where((masks > 0)[np.newaxis, :, :, np.newaxis], mean_image_zyxc, 0)
+        list_median_intensity = mi.Plots().plot_image_pixel_intensity_distribution(image=masked_mean_zyxc, figsize=(14, 3), bins=100, remove_outliers=True, remove_zeros=True, save_plots=True, show_plot=show_plot, plot_name=plot_name_histogram, single_color=None, list_colors=channel_names, tracking_channel=channel_for_tracking, threshold_tracking=threshold_tracking)
         # Image quality assessment
         text_image_quality = ' - [LOW QUALITY IMAGE]' if threshold_tracking < MIN_INTENSITY_FOR_BACKGROUND else ''
         image_to_plot, suptitle_suffix = (np.max(image_TZYXC, axis=0), '- Maximum time projection') if use_max_tem_projection_for_plotting else (image_TZYXC[0], '')
         suptitle = f'Image: {data_folder_path.stem[:16]}- {list_images_names[selected_image]} - Cell_ID: {selected_image} {text_image_quality} {suptitle_suffix}'
         plot_name_original_image = results_folder.joinpath('original_image.png')
-        mi.Plots().plot_images(image_to_plot, df=None, masks=masks, figsize=(14, 3), suptitle=suptitle, show_plot=True, selected_time=0, use_maximum_projection=True, use_gaussian_filter=True, cmap='binary', min_max_percentile=[0.01, 99.2], show_gird=False, save_plots=True, plot_name=plot_name_original_image)
+        mi.Plots().plot_images(image_to_plot, df=None, masks=masks, figsize=(14, 3), suptitle=suptitle, show_plot=show_plot, selected_time=0, use_maximum_projection=True, use_gaussian_filter=True, cmap='binary', min_max_percentile=[0.01, 99.2], show_gird=False, save_plots=True, plot_name=plot_name_original_image)
         if threshold_tracking < MIN_INTENSITY_FOR_BACKGROUND:
             path_image_quality = results_folder.joinpath('results_image_quality.png')
             mi.Utilities().combine_images_vertically([plot_name_original_image, plot_name_histogram], path_image_quality, delete_originals=True)
@@ -141,16 +143,16 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     max_time_projection_title = ''
                     selected_time = 0
                 suptitle = 'Image: ' + data_folder_path.stem[:16]+'- '+list_images_names[selected_image] +' - Cell_ID: '+ str(selected_image) + max_time_projection_title
-                mi.Plots().plot_images(image=image_to_plot, df=df_tracking, masks=masks,figsize=(14, 3), show_trajectories=True, suptitle=suptitle,show_plot=True,selected_time=selected_time, use_maximum_projection=True, use_gaussian_filter=True,cmap='binary',min_max_percentile=[0.01,99.2],show_gird=False,save_plots=True,plot_name=plot_name_original_image_spots)
+                mi.Plots().plot_images(image=image_to_plot, df=df_tracking, masks=masks,figsize=(14, 3), show_trajectories=True, suptitle=suptitle,show_plot=show_plot,selected_time=selected_time, use_maximum_projection=True, use_gaussian_filter=True,cmap='binary',min_max_percentile=[0.01,99.2],show_gird=False,save_plots=True,plot_name=plot_name_original_image_spots)
                 # crops
                 selected_field = 'snr'  # options are: psf_sigma, snr, 'spot_int'
                 plot_name_selected_field = results_folder.joinpath('spots_'+selected_field+'.png')
                 array_selected_field_ch0= mi.Utilities().df_trajectories_to_array(dataframe=df_tracking, selected_field=selected_field+'_ch_0', fill_value='nans') 
                 array_selected_field_ch1= mi.Utilities().df_trajectories_to_array(dataframe=df_tracking, selected_field=selected_field+'_ch_1', fill_value='nans')
-                mi.Plots().plot_crops_properties(list_particles_arrays=[array_selected_field_ch0, array_selected_field_ch1],figsize=(15, 3),save_plots=True,plot_name=plot_name_selected_field,selection_threshold=SNR_SELECTION_FOR_CHANNEL_0, label =selected_field,list_colors=channel_names)
+                mi.Plots().plot_crops_properties(list_particles_arrays=[array_selected_field_ch0, array_selected_field_ch1],figsize=(15, 3),save_plots=True,plot_name=plot_name_selected_field,selection_threshold=SNR_SELECTION_FOR_CHANNEL_0, label =selected_field,list_colors=channel_names, show_plot=show_plot)
                 # plot snr histogram
                 plot_name_snr = results_folder.joinpath('histogram_snr.png')
-                mean_snr = mi.Plots().plot_histograms_from_df(df_tracking, selected_field=selected_field,figsize=(8,2), plot_name=plot_name_snr, bin_count=60, save_plot=True, list_colors= channel_names,remove_outliers=True)
+                mean_snr = mi.Plots().plot_histograms_from_df(df_tracking, selected_field=selected_field,figsize=(8,2), plot_name=plot_name_snr, bin_count=60, save_plot=True, list_colors= channel_names,remove_outliers=True, show_plot=show_plot)
                 # plot crops
                 normalize_each_particle = True 
                 if PLOT_FILTERED_IMAGES:
@@ -177,7 +179,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     number_crops = mean_crop_filtered.shape[0]//crop_size
                     flag_vector = np.zeros(number_crops, dtype=bool)
                     for crop_id in range(number_crops):
-                        flag_vector[crop_id]= mi.Utilities().is_spot_in_crop(crop_id, crop_size=crop_size, selected_color_channel=channel_folding, array_crops_YXC=mean_crop_filtered,show_plot=False)
+                        flag_vector[crop_id], _ = mi.Utilities().is_spot_in_crop(crop_id, crop_size=crop_size, selected_color_channel=channel_folding, array_crops_YXC=mean_crop_filtered,show_plot=False)
                 plot_name_crops_filter = results_folder.joinpath('crops.png')
                 mi.Plots().plot_matrix_pair_crops (mean_crop_filtered, crop_size,save_plots=True,plot_name=plot_name_crops_filter,flag_vector=flag_vector)
                 # Calculating folding efficiency and saving to dataframe
@@ -205,13 +207,15 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     df_folding_efficiency.to_csv(path_efficiency_df, index=False)
                     df_tracking.to_csv(path_tracking_df, index=False)
                 # plotting the complete croparray
-                mi.Plots().plot_croparray(croparray_filtered, crop_size, save_plots=True,plot_name= path_crop_array,suptitle=None,show_particle_labels=True, cmap='binary_r',max_percentile = 99,flag_vector=flag_vector)
+                mi.Plots().plot_croparray(croparray_filtered, crop_size, save_plots=True,plot_name= path_crop_array,suptitle=None,show_particle_labels=True, cmap='binary_r',max_percentile = 99,flag_vector=flag_vector, show_plot=show_plot)
                 # save the results
                 mi.Utilities().combine_images_vertically([plot_name_crops_filter, plot_name_selected_field], results_folder.joinpath('results_quantification.png'), delete_originals=True)
                 mi.Utilities().combine_images_vertically([plot_name_original_image,plot_name_original_image_spots, plot_name_histogram,plot_name_snr], results_folder.joinpath('results_image_quality_processed.png'), delete_originals=True)
                 mi.Utilities().combine_images_vertically([results_folder.joinpath('results_image_quality_processed.png'), results_folder.joinpath('results_quantification.png')], path_quantification_image, delete_originals=True)
                 list_image_paths_for_pdf.append(path_quantification_image)
     #  concatenate the final dataframes with the results
+    if not list_results_df:
+        return pd.DataFrame()
     df_quantification = pd.concat(list_results_df)
     df_quantification = df_quantification.reset_index(drop=True)
     df_quantification = df_quantification[df_quantification.columns[-2:].tolist() + df_quantification.columns[:-2].tolist()]
@@ -237,7 +241,10 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
     plt.ylim(0, 1)
     plt.grid(axis='y', linestyle='--', alpha=0.7)
     plt.savefig(path_summary_wisker_plot, dpi=300, bbox_inches='tight')
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
     # Create PDF with images and quality text (optional - requires fpdf)
     if FPDF is not None:
         pdf = FPDF()
