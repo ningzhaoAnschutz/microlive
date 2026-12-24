@@ -972,7 +972,7 @@ class Metadata:
                     # Report the final threshold used for tracking
                     final_threshold = getattr(self, 'user_selected_threshold', None)
                     if final_threshold is not None and final_threshold > 0:
-                        write_value('Final Threshold for Tracking', f'{int(final_threshold)}')
+                        write_value('Final Threshold for Tracking', f'{float(final_threshold):.6g}')
                     else:
                         write_value('Final Threshold for Tracking', 'Not set (use Auto)')
                     
@@ -3125,6 +3125,10 @@ class MicroLiveGUI(QMainWindow):
 
     def on_tree_item_clicked(self, item, column):
         """Handle image tree selection and load the corresponding image."""
+        if not getattr(self, '_in_tree_current_change', False) and getattr(self, '_skip_next_item_clicked', None) is item:
+            self._skip_next_item_clicked = None
+            return None
+        self._skip_next_item_clicked = None
         info = item.data(0, Qt.UserRole) or {}
         if info.get('tif'):
             # Load as single-scene TIFF
@@ -3139,7 +3143,13 @@ class MicroLiveGUI(QMainWindow):
             if ok is not True:
                 return ok
         elif info.get('index') is not None:
-            # Load .lif/.czi scene by index
+            # Load .lif/.czi scene by index (skip if already active)
+            if (
+                self.image_stack is not None
+                and _same_local_path(getattr(self, 'data_folder_path', None), info.get('file'))
+                and getattr(self, 'selected_image_index', None) == info.get('index')
+            ):
+                return None
             ok = self.load_lif_image(info['file'], info['index'])
             if ok is not True:
                 return ok
@@ -3590,33 +3600,29 @@ class MicroLiveGUI(QMainWindow):
         
         self.plot_image()
         self.plot_tracking()
-        self.update_threshold_histogram()
         self.populate_colocalization_channels()
         
-        # Reset or restore threshold for the new channel
+        # Restore previously-used threshold BEFORE redrawing histogram so signed offset & slider stay in sync
         if (
             hasattr(self, 'tracking_thresholds')
             and channel in self.tracking_thresholds
             and self.tracking_thresholds[channel] is not None
         ):
-            # Restore previously-used threshold for this channel
             restored_val = float(self.tracking_thresholds[channel])
             self.user_selected_threshold = restored_val
-            if hasattr(self, 'threshold_slider'):
-                scale = float(getattr(self, '_threshold_slider_scale', 1.0) or 1.0)
-                slider_pos = int(np.clip(
-                    round(restored_val / scale),
-                    self.threshold_slider.minimum(),
-                    self.threshold_slider.maximum(),
-                ))
-                self.threshold_slider.blockSignals(True)
-                self.threshold_slider.setValue(slider_pos)
-                self.threshold_slider.blockSignals(False)
+            self.threshold_spot_detection = restored_val
+            self.update_threshold_histogram()
             if hasattr(self, 'threshold_value_label'):
-                formatted = f"{int(round(restored_val))}" if restored_val >= 10 else f"{restored_val:.4g}"
+                scale = float(getattr(self, '_threshold_slider_scale', 1.0) or 1.0)
+                offset = float(getattr(self, '_threshold_slider_offset', 0.0) or 0.0)
+                formatted = (
+                    f"{int(round(restored_val))}"
+                    if (scale == 1.0 and offset == 0.0 and restored_val >= 10)
+                    else f"{restored_val:.4g}"
+                )
                 self.threshold_value_label.setText(f"Value: {formatted}")
         else:
-            # Reset threshold for new channel (auto-detect based on histogram)
+            # Reset threshold for new channel (calls update_threshold_histogram)
             self._reset_threshold_for_new_channel()
 
     def update_frame(self, value):
@@ -3881,6 +3887,7 @@ class MicroLiveGUI(QMainWindow):
         self._display_time_artist = None
         self.colocalization_results = None
         self.current_total_plots = None
+        self.threshold_spot_detection = None
 
         self.reset_all_state()
         self._sync_frame_range_widget_to_state()
@@ -3996,7 +4003,29 @@ class MicroLiveGUI(QMainWindow):
         """
         if current:
             # Use the same loader as clicking; skip resets if load was cancelled/failed
-            ok = self.on_tree_item_clicked(current, 0)
+            self._in_tree_current_change = True
+            try:
+                ok = self.on_tree_item_clicked(current, 0)
+            finally:
+                self._in_tree_current_change = False
+            self._skip_next_item_clicked = current
+            QTimer.singleShot(0, lambda: setattr(self, '_skip_next_item_clicked', None))
+            if ok in ('cancelled', False):
+                prev_valid = (
+                    previous is not None
+                    and (
+                        self.image_tree.indexOfTopLevelItem(previous) >= 0
+                        or (previous.parent() is not None and self.image_tree.indexOfTopLevelItem(previous.parent()) >= 0)
+                    )
+                )
+                prev_block = self.image_tree.blockSignals(True)
+                try:
+                    self.image_tree.setCurrentItem(previous if prev_valid else None)
+                finally:
+                    self.image_tree.blockSignals(prev_block)
+                if hasattr(self, '_update_import_file_status'):
+                    self._update_import_file_status()
+                return
             if ok is not True:
                 return
             self.reset_display_tab()
@@ -4929,7 +4958,9 @@ class MicroLiveGUI(QMainWindow):
                 background-color: #1e7e34;
             }
         """)
-        self.perform_registration_btn.clicked.connect(self.perform_registration)
+        self.perform_registration_btn.clicked.connect(
+            lambda _checked=False: self.perform_registration(confirm=True)
+        )
         action_layout.addWidget(self.perform_registration_btn)
         
         # Remove button - less prominent
@@ -4949,7 +4980,9 @@ class MicroLiveGUI(QMainWindow):
                 color: white;
             }
         """)
-        self.remove_registration_btn.clicked.connect(self.remove_registration)
+        self.remove_registration_btn.clicked.connect(
+            lambda _checked=False: self.remove_registration(confirm=True)
+        )
         action_layout.addWidget(self.remove_registration_btn)
         
         layout.addLayout(action_layout)
@@ -5153,7 +5186,7 @@ class MicroLiveGUI(QMainWindow):
         self.figure_reg_result.subplots_adjust(left=0.02, right=0.98, top=0.98, bottom=0.02)
         self.canvas_reg_result.draw_idle()
 
-    def perform_registration(self):
+    def perform_registration(self, checked=False, confirm=True):
         """Perform image registration using the selected ROI and mode."""
         if self.image_stack is None:
             QMessageBox.warning(self, "No Image", "Please load an image first.")
@@ -5316,7 +5349,7 @@ class MicroLiveGUI(QMainWindow):
         self.reset_colocalization_tab()
         self.reset_manual_colocalization()
 
-    def remove_registration(self, confirm=True):
+    def remove_registration(self, checked=False, confirm=True):
         """Remove registration and reset to original image."""
         if confirm and self._has_registration_dependent_results():
             reply = QMessageBox.question(
@@ -6314,8 +6347,44 @@ class MicroLiveGUI(QMainWindow):
                     self.label_nuc_mask_status.setText(f"✓ Loaded: YX ({num_cells} cells)")
                 self.label_nuc_mask_status.setStyleSheet(f"color: {self._semantic_color('success')};")
             
+            # Synchronize imported cytosol/nucleus labels without scrambling temporal TYX cytosol IDs
+            masks_synced = False
+            if (
+                getattr(self, 'use_tyx_masks', False)
+                and self.cellpose_masks_cyto_tyx is not None
+                and self.cellpose_masks_nuc_tyx is not None
+            ):
+                self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx = (
+                    mi.CellSegmentation.synchronize_masks_tyx(
+                        self.cellpose_masks_cyto_tyx,
+                        self.cellpose_masks_nuc_tyx,
+                        relabel_cyto=False,
+                    )
+                )
+                nuc_frame = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
+                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[nuc_frame]
+                self._original_cellpose_masks_nuc_tyx = self.cellpose_masks_nuc_tyx.copy()
+                self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy()
+                masks_synced = True
+            elif (
+                not getattr(self, 'use_tyx_masks', False)
+                and self.cellpose_masks_cyto is not None
+                and self.cellpose_masks_nuc is not None
+            ):
+                self.cellpose_masks_cyto, self.cellpose_masks_nuc = (
+                    mi.CellSegmentation.synchronize_masks(
+                        self.cellpose_masks_cyto,
+                        self.cellpose_masks_nuc,
+                        relabel_cyto=False,
+                    )
+                )
+                self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy()
+                masks_synced = True
             # Plot the results
             self.plot_cellpose_results()
+            if masks_synced:
+                self.reset_photobleaching_tab()
+                self.reset_tracking_tab()
             # Record Z-slice used: -3 indicates imported mask
             self.segmentation_z_used_for_mask = -3  # Special value for imported masks
             self.statusBar().showMessage(f"{mask_type.capitalize()} mask imported successfully")
@@ -10108,7 +10177,11 @@ class MicroLiveGUI(QMainWindow):
             target_max = float(upper_limit) * 1.1
             if selected_threshold is not None and np.isfinite(selected_threshold):
                 target_max = max(target_max, float(selected_threshold) * 1.2)
-            if target_max > 0 and (target_max < 10.0 or target_max > 2_000_000_000.0):
+            img_for_dtype = self.get_tracking_image_source()
+            is_float_img = img_for_dtype is not None and np.issubdtype(
+                np.asarray(img_for_dtype).dtype, np.floating
+            )
+            if target_max > 0 and (is_float_img or target_max < 10.0 or target_max > 2_000_000_000.0):
                 self._threshold_slider_scale = target_max / 1000.0
                 slider_max = 1000
             else:
@@ -10147,11 +10220,13 @@ class MicroLiveGUI(QMainWindow):
         # Clear current channel's data when threshold changes
         # This discards previous tracking/detection for fresh analysis
         current_ch = self.current_channel
-        if (
+        was_tracked = (
             current_ch in self.multi_channel_tracking_data
             or current_ch in self.tracked_channels
-        ):
+        )
+        if was_tracked:
             self._invalidate_msd_results(reset_fit_control=False)
+            self._invalidate_colocalization_results()
         if current_ch in self.multi_channel_tracking_data:
             del self.multi_channel_tracking_data[current_ch]
         if current_ch in self.tracked_channels:
@@ -10181,8 +10256,13 @@ class MicroLiveGUI(QMainWindow):
         self._render_threshold_histogram(
             intensity_values, threshold=self.user_selected_threshold
         )
-        self.plot_tracking()  # Update display to clear old spots
-        self.detect_spots_in_current_frame()
+        if self._has_valid_selected_threshold(image_to_use):
+            self.plot_tracking()  # Update display to clear old spots
+            self.detect_spots_in_current_frame()
+        else:
+            if not self.multi_channel_tracking_data:
+                self.df_tracking = pd.DataFrame()
+            self.plot_tracking()
 
     def _reset_threshold_for_new_channel(self):
         """Reset threshold slider to minimum when switching to a new (untracked) channel."""
@@ -10191,6 +10271,7 @@ class MicroLiveGUI(QMainWindow):
             
         # Reset user threshold to None to trigger auto-mode
         self.user_selected_threshold = None
+        self.threshold_spot_detection = None
         
         # Set slider to minimum value
         slider_min = self.threshold_slider.minimum()
@@ -10773,6 +10854,7 @@ class MicroLiveGUI(QMainWindow):
             }
             
             # Rebuild combined df_tracking from all channels
+            self._invalidate_colocalization_results()
             self._rebuild_combined_tracking_dataframe()
             self._reset_distribution_channel_selection(self.current_channel)
             
@@ -11351,7 +11433,8 @@ class MicroLiveGUI(QMainWindow):
                 ndim=3,
             )
             gain = mi.AutoThreshold.compute_psf_gain(
-                sigma, diameter=yx_sp_sz, is_3d=True, image_dtype=frame0_ch.dtype
+                sigma, diameter=yx_sp_sz, is_3d=True, image_dtype=frame0_ch.dtype,
+                z_planes=int(frame0_ch.shape[0]),
             )
         return float(gain * max(0.0, thr_f - bg0))
 
@@ -11873,13 +11956,15 @@ class MicroLiveGUI(QMainWindow):
 
     def clear_all_tracking(self):
         """Clear all tracking data for all channels."""
-        MicroLiveGUI._clear_all_tracking_data(self)
+        self._clear_all_tracking_data()
         self.reset_colocalization_tab()  # Clear stale colocalization state
         self.plot_tracking()
 
     def _clear_all_tracking_data(self):
         """Internal method to clear all tracking data without refreshing the plot."""
         self._invalidate_msd_results(reset_fit_control=False)
+        self._invalidate_colocalization_results()
+        self.threshold_spot_detection = None
         self.multi_channel_tracking_data = {}
         self.tracked_channels = []
         self.tracking_thresholds = {}
@@ -15128,19 +15213,40 @@ class MicroLiveGUI(QMainWindow):
                         col = f"{field_base}_ch_{ch}"
                         if col not in cell_df.columns or cell_df.empty:
                             continue
-                        data = mi.Utilities().df_trajectories_to_array(
-                            dataframe=cell_df,
-                            selected_field=col,
-                            fill_value=np.nan,
-                            total_frames=self.total_frames
-                        )
-                        try:
-                            data = mi.Utilities().shift_trajectories(
-                                data,
-                                min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory
+                        snr_col = f"snr_ch_{ch}"
+                        if threshold > 0 and snr_col in cell_df.columns:
+                            a_raw, s_raw, _ = mi.Utilities().df_fields_to_arrays_aligned(
+                                dataframe=cell_df,
+                                selected_field_a=col,
+                                selected_field_b=snr_col,
+                                total_frames=self.total_frames,
+                                require_both_non_nan=True,
                             )
-                        except ValueError:
-                            continue
+                            if a_raw.shape[0] == 0:
+                                continue
+                            try:
+                                data_al, snr_al = mi.Utilities().shift_trajectories(
+                                    a_raw,
+                                    s_raw,
+                                    min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory,
+                                )
+                            except ValueError:
+                                continue
+                            data = data_al[np.nanmean(snr_al, axis=1) >= threshold]
+                        else:
+                            data = mi.Utilities().df_trajectories_to_array(
+                                dataframe=cell_df,
+                                selected_field=col,
+                                fill_value=np.nan,
+                                total_frames=self.total_frames,
+                            )
+                            try:
+                                data = mi.Utilities().shift_trajectories(
+                                    data,
+                                    min_percentage_data_in_trajectory=self.min_percentage_data_in_trajectory,
+                                )
+                            except ValueError:
+                                continue
                         if data.shape[0] == 0:
                             continue
                     else:
@@ -15165,11 +15271,10 @@ class MicroLiveGUI(QMainWindow):
                         )
                         mean_corr, std_corr, lags, correlations_array, _ = corr.run()
                     except Exception as e:
-                        logging.debug(f"Correlation failed for cell {cell_id}, ch {ch}: {e}")
+                        logging.warning(f"Correlation failed for cell {cell_id}, ch {ch}: {e}")
                         continue
                     
-                    if index_max >= len(lags):
-                        index_max = len(lags) - 1
+                    cell_index_max = min(index_max, len(lags) - 1)
                     
                     self.correlation_results.append({
                         'type': 'autocorrelation',
@@ -15182,7 +15287,7 @@ class MicroLiveGUI(QMainWindow):
                         'lags': lags,
                         'step_size_in_sec': step_size_in_sec,
                         'normalize_plot_with_g0': normalize_g0,
-                        'index_max_lag_for_fit': index_max,
+                        'index_max_lag_for_fit': cell_index_max,
                         'start_lag': start_lag,
                         'multi_tau': use_multi,
                         'n_trajectories': data.shape[0],
@@ -15242,12 +15347,16 @@ class MicroLiveGUI(QMainWindow):
                     secondary_data=d2,
                     nan_handling='ignore',
                     time_interval_between_frames_in_seconds=step_size_in_sec,
+                    start_lag=start_lag,
                     show_plot=False,
                     return_full=True,
                     de_correlation_threshold=self.de_correlation_threshold,
                     correct_baseline=self.correct_baseline,
                     fit_type=self.correlation_fit_type,
                     remove_outliers=self.remove_outliers,
+                    multi_tau=use_multi,
+                    multi_tau_raw_points=self.multi_tau_raw_points,
+                    multi_tau_bins_per_stage=self.multi_tau_bins_per_stage,
                 )
                 mean_corr, std_corr, lags, correlations_array, _ = corr.run()
             except Exception as e:
@@ -15672,19 +15781,24 @@ class MicroLiveGUI(QMainWindow):
 
     def _on_x_lag_slider_changed(self, value):
         """Handle X-axis max lag slider change."""
-        time_interval = getattr(self, 'time_interval_value', 1.0) or 1.0
+        raw_dt = getattr(self, 'time_interval_value', None)
         try:
-            time_interval = float(time_interval)
+            dt_val = float(raw_dt) if raw_dt is not None else None
         except (TypeError, ValueError):
-            time_interval = 1.0
-        max_time = value * time_interval
-        self.x_lag_label.setText(f"{value} frames ({max_time:.1f} s)")
+            dt_val = None
+        if dt_val is not None and np.isfinite(dt_val) and dt_val > 0:
+            max_time = value * dt_val
+            self.x_lag_label.setText(f"{value} frames ({max_time:.1f} s)")
+        else:
+            max_time = None
+            self.x_lag_label.setText(f"{value} frames (N/A s)")
         # Sync with hidden spinbox
         self.max_lag_input.blockSignals(True)
         self.max_lag_input.setValue(value)
         self.max_lag_input.blockSignals(False)
         # Update plot X-axis
-        self._update_x_axis_limit(max_time)
+        if max_time is not None:
+            self._update_x_axis_limit(max_time)
 
     def _update_x_axis_limit(self, max_time):
         """Update X-axis limit on correlation plot."""
@@ -15755,21 +15869,35 @@ class MicroLiveGUI(QMainWindow):
     def _update_correlation_sliders_for_data(self):
         """Update slider ranges based on loaded data."""
         total_frames = getattr(self, 'total_frames', 0) or 100
-        time_interval = getattr(self, 'time_interval_value', 1.0) or 1.0
+        raw_dt = getattr(self, 'time_interval_value', None)
         try:
-            time_interval = float(time_interval)
+            dt_val = float(raw_dt) if raw_dt is not None else None
         except (TypeError, ValueError):
-            time_interval = 1.0
+            dt_val = None
+        valid_dt = dt_val if (dt_val is not None and np.isfinite(dt_val) and dt_val > 0) else None
         
         # Update X-axis slider range
         max_lag_avail = max(1, total_frames - 1)
         min_lag_slider = 1 if max_lag_avail <= 10 else 10
         if hasattr(self, 'x_max_lag_slider'):
-            self.x_max_lag_slider.setRange(min_lag_slider, max_lag_avail)
-            current_val = max(min_lag_slider, min(self.x_max_lag_slider.value(), max_lag_avail))
-            self.x_max_lag_slider.setValue(current_val)
-            max_time = current_val * time_interval
-            self.x_lag_label.setText(f"{current_val} frames ({max_time:.1f} s)")
+            prev = self.x_max_lag_slider.blockSignals(True)
+            try:
+                self.x_max_lag_slider.setRange(min_lag_slider, max_lag_avail)
+                current_val = max(min_lag_slider, min(self.x_max_lag_slider.value(), max_lag_avail))
+                self.x_max_lag_slider.setValue(current_val)
+            finally:
+                self.x_max_lag_slider.blockSignals(prev)
+            if hasattr(self, 'max_lag_input'):
+                prev_m = self.max_lag_input.blockSignals(True)
+                try:
+                    self.max_lag_input.setMaximum(max_lag_avail)
+                    self.max_lag_input.setValue(current_val)
+                finally:
+                    self.max_lag_input.blockSignals(prev_m)
+            if valid_dt is not None:
+                self.x_lag_label.setText(f"{current_val} frames ({current_val * valid_dt:.1f} s)")
+            else:
+                self.x_lag_label.setText(f"{current_val} frames (N/A s)")
         
         # Update Min % Data label
         if hasattr(self, 'min_pct_data_slider'):
@@ -15785,21 +15913,37 @@ class MicroLiveGUI(QMainWindow):
         
         # Update fit lag slider range
         if hasattr(self, 'fit_lag_slider'):
-            self.fit_lag_slider.setRange(min_lag_slider, max_lag_avail)
-            current_val = max(min_lag_slider, min(self.fit_lag_slider.value(), max_lag_avail))
-            self.fit_lag_slider.setValue(current_val)
-            fit_time = current_val * time_interval
-            self.fit_lag_label.setText(f"{current_val} frames ({fit_time:.1f} s)")
+            prev = self.fit_lag_slider.blockSignals(True)
+            try:
+                self.fit_lag_slider.setRange(min_lag_slider, max_lag_avail)
+                current_val = max(min_lag_slider, min(self.fit_lag_slider.value(), max_lag_avail))
+                self.fit_lag_slider.setValue(current_val)
+            finally:
+                self.fit_lag_slider.blockSignals(prev)
+            if hasattr(self, 'index_max_lag_for_fit_input'):
+                prev_f = self.index_max_lag_for_fit_input.blockSignals(True)
+                try:
+                    self.index_max_lag_for_fit_input.setMaximum(max_lag_avail)
+                    self.index_max_lag_for_fit_input.setValue(current_val)
+                finally:
+                    self.index_max_lag_for_fit_input.blockSignals(prev_f)
+            self.index_max_lag_for_fit = current_val
+            if valid_dt is not None:
+                self.fit_lag_label.setText(f"{current_val} frames ({current_val * valid_dt:.1f} s)")
+            else:
+                self.fit_lag_label.setText(f"{current_val} frames (N/A s)")
 
     def _on_fit_lag_slider_changed(self, value):
         """Handle Fit Lag slider change."""
-        time_interval = getattr(self, 'time_interval_value', 1.0) or 1.0
+        raw_dt = getattr(self, 'time_interval_value', None)
         try:
-            time_interval = float(time_interval)
+            dt_val = float(raw_dt) if raw_dt is not None else None
         except (TypeError, ValueError):
-            time_interval = 1.0
-        fit_time = value * time_interval
-        self.fit_lag_label.setText(f"{value} frames ({fit_time:.1f} s)")
+            dt_val = None
+        if dt_val is not None and np.isfinite(dt_val) and dt_val > 0:
+            self.fit_lag_label.setText(f"{value} frames ({value * dt_val:.1f} s)")
+        else:
+            self.fit_lag_label.setText(f"{value} frames (N/A s)")
         # Sync with hidden spinbox
         self.index_max_lag_for_fit_input.blockSignals(True)
         self.index_max_lag_for_fit_input.setValue(value)
@@ -16262,8 +16406,9 @@ class MicroLiveGUI(QMainWindow):
             if invoked_by_run:
                 QMessageBox.warning(self, "Invalid Selection", "Select two different channels.")
             return
-        # Resolve the exact image source & projection used when tracking ch1
-        image, use_mip = self._resolve_tracked_channel_image_source(ch1)
+        # Resolve the exact image source & projection used when tracking the coordinate channel
+        prov_ch = tracking_ch if (tracking_ch is not None and tracking_ch >= 0) else ch1
+        image, use_mip = self._resolve_tracked_channel_image_source(prov_ch)
         if image is None:
             if invoked_by_run:
                 QMessageBox.warning(self, "No Image Data", "The image source used for tracking is unavailable.")
@@ -16827,6 +16972,81 @@ class MicroLiveGUI(QMainWindow):
                     QMessageBox.information(self, "Success", f"Data exported to:\n{file_path}")
                 except Exception as e:
                     QMessageBox.critical(self, "Export Failed", f"Error: {str(e)}")
+
+    def _invalidate_colocalization_results(self):
+        """Clear computed colocalization outputs without resetting user thresholds or method controls."""
+        has_state = (
+            getattr(self, 'colocalization_results', None) is not None
+            or getattr(self, 'distance_coloc_results', None) is not None
+            or getattr(self, 'df_colocalization', None) is not None
+            or getattr(self, 'df_manual_colocalization', None) is not None
+            or bool(getattr(self, 'verify_visual_checkboxes', None))
+            or bool(getattr(self, 'verify_distance_checkboxes', None))
+            or (
+                isinstance(getattr(self, 'df_tracking', None), pd.DataFrame)
+                and not self.df_tracking.empty
+                and any(c in self.df_tracking.columns for c in ('is_colocalized', 'is_colocalized_distance'))
+            )
+        )
+        if not has_state:
+            return
+        self.colocalization_results = None
+        self.distance_coloc_results = None
+        self.df_colocalization = None
+        self.df_manual_colocalization = None
+        self._verify_visual_sorted_crop = None
+        self.verify_distance_mean_crop = None
+        if isinstance(getattr(self, 'df_tracking', None), pd.DataFrame) and not self.df_tracking.empty:
+            for col in ('is_colocalized', 'is_colocalized_distance'):
+                if col in self.df_tracking.columns:
+                    self.df_tracking.drop(columns=[col], inplace=True)
+        for lbl_name in ('colocalization_percentage_label', 'coloc_percell_table',
+                         'dist_results_label', 'dist_percell_table'):
+            if hasattr(self, lbl_name):
+                getattr(self, lbl_name).setText("")
+        if hasattr(self, 'verify_visual_scroll_area'):
+            self.verify_visual_scroll_area.setWidget(QWidget())
+        if hasattr(self, 'verify_visual_checkboxes'):
+            self.verify_visual_checkboxes = []
+        if hasattr(self, 'verify_visual_stats_label'):
+            self.verify_visual_stats_label.setText("Run Visual colocalization first, then click Populate")
+        if hasattr(self, 'verify_distance_scroll_area'):
+            self.verify_distance_scroll_area.setWidget(QWidget())
+        if hasattr(self, 'verify_distance_checkboxes'):
+            self.verify_distance_checkboxes = []
+        if hasattr(self, 'verify_distance_stats_label'):
+            self.verify_distance_stats_label.setText("Run Distance colocalization first, then click Populate")
+        if hasattr(self, 'figure_colocalization'):
+            self.figure_colocalization.clear()
+            self.figure_colocalization.patch.set_facecolor('black')
+            ax = self.figure_colocalization.add_subplot(111)
+            ax.set_facecolor('black')
+            ax.axis('off')
+            ax.text(0.5, 0.5, 'No colocalization data available.',
+                    horizontalalignment='center', verticalalignment='center',
+                    fontsize=12, color='white', transform=ax.transAxes)
+            self.canvas_colocalization.draw_idle()
+        if hasattr(self, 'figure_dist_coloc'):
+            self.figure_dist_coloc.clear()
+            ax = self.figure_dist_coloc.add_subplot(111)
+            ax.set_facecolor('black')
+            ax.axis('off')
+            ax.text(0.5, 0.5, 'Run distance colocalization to see results.',
+                    horizontalalignment='center', verticalalignment='center',
+                    fontsize=12, color='white', transform=ax.transAxes)
+            self.ax_dist_coloc = ax
+            self.dist_coloc_zoom_selector = RectangleSelector(
+                ax,
+                self._on_dist_coloc_zoom_select,
+                useblit=True,
+                button=[1],
+                minspanx=5, minspany=5,
+                spancoords='pixels',
+                interactive=False,
+                props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
+            )
+            self.canvas_dist_coloc.draw_idle()
+        self.reset_manual_colocalization()
 
     def reset_colocalization_tab(self):
         """Reset all colocalization sub-tabs: Visual, Distance, and Manual."""
@@ -17783,11 +18003,15 @@ class MicroLiveGUI(QMainWindow):
         threshold_px = self.dist_threshold_spinbox.value() if hasattr(self, 'dist_threshold_spinbox') else 2.0
         # Use voxel_yx_nm which is set from the Import tab (in nanometers)
         pixel_size_nm = getattr(self, 'voxel_yx_nm', None)
-        if pixel_size_nm is None or np.isnan(pixel_size_nm) or pixel_size_nm <= 0:
-            pixel_size_nm = 130.0  # Default: 130 nm per pixel
-        threshold_nm = threshold_px * pixel_size_nm
+        try:
+            px_val = float(pixel_size_nm) if pixel_size_nm is not None else None
+        except (TypeError, ValueError):
+            px_val = None
         if hasattr(self, 'dist_nm_label'):
-            self.dist_nm_label.setText(f"= {threshold_nm:.1f} nm")
+            if px_val is None or not np.isfinite(px_val) or px_val <= 0:
+                self.dist_nm_label.setText("= N/A nm")
+            else:
+                self.dist_nm_label.setText(f"= {threshold_px * px_val:.1f} nm")
 
     def populate_distance_channel_combos(self):
         """Populate distance colocalization channel combos with tracked channels."""
@@ -20932,10 +21156,8 @@ class MicroLiveGUI(QMainWindow):
         max_range = self.max_range_search_input.value() if hasattr(self, 'max_range_search_input') else self.maximum_range_search_pixels
         mem = self.memory_input.value() if hasattr(self, 'memory_input') else self.memory
         
-        # Thresholds
+        # Thresholds (never fall back to stale threshold_spot_detection)
         thresh_spot = getattr(self, 'user_selected_threshold', None)
-        if thresh_spot is None:
-            thresh_spot = getattr(self, 'threshold_spot_detection', None)
         
         # Correlation Settings
         # Read radio buttons directly to ensure accuracy
@@ -22368,10 +22590,12 @@ class AuroraGUI(MicroLiveGUI):
 
         info = target.data(0, Qt.UserRole) or {}
         target_path = str(info.get("file", ""))
+        target_index = info.get("index")
         already_loaded = bool(
             target_path
             and self.image_stack is not None
             and _same_local_path(getattr(self, "data_folder_path", None), target_path)
+            and (target_index is None or getattr(self, "selected_image_index", None) == target_index)
         )
         if already_loaded:
             signals_were_blocked = self.image_tree.blockSignals(True)
@@ -22380,10 +22604,7 @@ class AuroraGUI(MicroLiveGUI):
         else:
             self.image_tree.setCurrentItem(target)
 
-        if target_path and (
-            self.image_stack is None
-            or not _same_local_path(getattr(self, "data_folder_path", None), target_path)
-        ):
+        if target_path and not already_loaded:
             self.on_tree_item_clicked(target, 0)
 
     def _add_workspace_header(self, icon_path):

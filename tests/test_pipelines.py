@@ -258,13 +258,13 @@ def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, mo
             mask_cytosol=mask, use_maximum_projection=False,
             use_log_filter_for_spot_detection=True, return_reference_thresholds=True,
         )
-        assert res_3d == [272.0] and ref_3d == [272.0]
         res_2d, ref_2d = pipeline_FISH.resolve_thresholds(
             vol, [0], [None], 5, 2, [300.0, 130.0], 2000,
             mask_cytosol=mask, use_maximum_projection=True,
             use_log_filter_for_spot_detection=True, return_reference_thresholds=True,
         )
-        assert ref_2d == [None] and res_2d[0] > 500.0
+        assert ref_3d == [272.0] and ref_2d == [None]
+        assert res_3d[0] == pytest.approx(res_2d[0], rel=1e-9) and res_3d[0] > 500.0
 
     # BUG-01: BigFISH propagates LoG ValueError when reference_threshold is explicitly set
     with (
@@ -355,4 +355,172 @@ def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, mo
     eff_df = pd.read_csv(fold_dir / "results_df_efficiency.csv")
     assert int(eff_df["spots_ch1"].iloc[0]) == 1
     assert abs(float(eff_df["efficiency"].iloc[0]) - 1.0) < 1e-6
+    assert "ts_log_ch1" in eff_df.columns and "ts_int_ch1" in eff_df.columns
+
+
+def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
+    """Regressions for Round-2 audit pipeline fixes (R2-BUG-01, 03, 05, 09, 10, 11, 20, 21, 22, 23, 24, 25)."""
+    from unittest.mock import patch
+    import sys
+    from microlive.pipelines import pipeline_FISH, pipeline_folding_efficiency, pipeline_particle_tracking
+
+    # R2-BUG-01 & 05: compute_kneedle_threshold raises on flat and works on float [0, 1]
+    flat = np.full((2, 5, 32, 32, 1), 42.0, dtype=np.float32)
+    with pytest.raises(ValueError, match="no non-constant frame"):
+        pipeline_FISH.compute_kneedle_threshold(flat, 0, [300.0, 130.0], 5, 2, return_filtered=True)
+
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0:48, 0:48]
+    zz = np.arange(5)[:, None, None]
+    vol_f = rng.normal(0.1, 0.01, size=(5, 48, 48)).astype(np.float32)
+    for sy, sx in ((12, 12), (12, 36), (24, 24), (36, 12), (36, 36)):
+        vol_f += 0.6 * np.exp(-((zz - 2.0) ** 2 / 2.0 + (yy[None] - sy) ** 2 / 3.0 + (xx[None] - sx) ** 2 / 3.0))
+    mov_f = np.clip(vol_f, 0.0, 1.0)[None, :, :, :, None]
+    mov_u16 = (mov_f * 1000.0).astype(np.uint16)
+    k_thr = pipeline_FISH.compute_kneedle_threshold(mov_f, 0, [300.0, 130.0], 5, 2, return_filtered=True)
+    k_ref = pipeline_FISH.compute_kneedle_threshold(mov_u16, 0, [300.0, 130.0], 5, 2, return_filtered=True) / 1000.0
+    assert k_thr > 0.0
+    assert k_thr == pytest.approx(k_ref, abs=0.002)
+
+    # R2-BUG-11: resolve_thresholds returns homogeneous raw-equivalent thresholds for [600, None]
+    mov_2c = np.repeat((mov_f * 1000.0).astype(np.uint16), 2, axis=-1)
+    with patch.object(mi.Utilities, "calculate_threshold_for_spot_detection", return_value=[50.0]):
+        resolved, refs = pipeline_FISH.resolve_thresholds(
+            mov_2c, [0, 1], [600.0, None], 5, 2, [300.0, 130.0], 2000,
+            use_maximum_projection=False, return_reference_thresholds=True,
+        )
+    assert resolved[0] == 600.0 and refs[0] is None
+    assert resolved[1] > 200.0 and refs[1] == 50.0
+
+    # R2-BUG-20: _load_bioio_with_voxels fails loudly on uncalibrated Scene 1 (no Scene-0 inheritance)
+    class _FakeReader:
+        def __init__(self, *args, **kwargs):
+            pass
+        def read(self):
+            s0 = np.zeros((1, 2, 16, 16, 1), dtype=np.uint16)
+            s1 = np.zeros((1, 2, 16, 16, 1), dtype=np.uint16)
+            return ([s0, s1], ["s0", "s1"], 0.13, 0.30, ["Ch0"])
+        def get_scene_pixel_sizes_um(self, idx):
+            return (0.13, 0.30) if idx == 0 else (0.0, 0.0)
+
+    with pytest.raises(ValueError, match="Scene 1"):
+        pipeline_FISH._load_bioio_with_voxels(
+            _FakeReader, tmp_path / "fake.lif", 160.0, 500.0, explicit_xy=False, explicit_z=False
+        )
+
+    # R2-BUG-03: batch pipeline_particle_tracking forwards snr_method and fast_gaussian_fit
+    captured_kwargs = []
+    def _fake_process(**kwargs):
+        captured_kwargs.append((kwargs.get("snr_method"), kwargs.get("fast_gaussian_fit")))
+        return pd.DataFrame(), None, None, None
+
+    class _FakeLif:
+        def __init__(self, *args, **kwargs):
+            pass
+        def read(self):
+            return (
+                [np.zeros((2, 2, 16, 16, 1), dtype=np.uint16)], ["sc0"], 0.13, 0.30, ["Ch0"], 1, [1.0], 16
+            )
+
+    with (
+        patch.object(mi, "ReadLif", _FakeLif),
+        patch.object(pipeline_particle_tracking, "process_single_image", side_effect=_fake_process),
+    ):
+        pipeline_particle_tracking.pipeline_particle_tracking(
+            data_folder_path=tmp_path / "dummy.lif", selected_image=None, channels_spots=[0],
+            show_plot=False, snr_method="peak", fast_gaussian_fit=True,
+        )
+    assert captured_kwargs == [("peak", True)]
+
+    # R2-BUG-09, 10, 24, 25: correlations default fraction, per-channel MINIMAL_SNR, ParticleMotion spot_type, loud errors
+    vol_mc = np.zeros((10, 2, 32, 32, 3), dtype=np.uint16)
+    mask_mc = np.ones((32, 32), dtype=np.uint8)
+    rows = []
+    for t in range(10):
+        rows.append({"image_id": 0, "cell_id": 0, "spot_type": 1, "particle": 0, "frame": t, "x": 15.0, "y": 15.0, "z": 0.0,
+                     "spot_int_ch_1": 100.0 + t, "spot_int_ch_2": 50.0 + t, "snr_ch_0": 0.1, "snr_ch_1": 5.0, "snr_ch_2": 0.1})
+        rows.append({"image_id": 0, "cell_id": 0, "spot_type": 2, "particle": 0, "frame": t, "x": 20.0, "y": 20.0, "z": 0.0,
+                     "spot_int_ch_1": 10.0, "spot_int_ch_2": 200.0 + t, "snr_ch_0": 0.1, "snr_ch_1": 0.1, "snr_ch_2": 6.0})
+    df_mc = pd.DataFrame(rows)
+    with (
+        patch.object(mi.ParticleTracking, "run", return_value=([df_mc[df_mc["spot_type"] == 1], df_mc[df_mc["spot_type"] == 2]], None)),
+        patch.object(mi.Plots, "plot_histograms_from_df", return_value=[5.0, 6.0]),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[1.0, 1.0, 1.0]),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Plots, "plot_matrix_pair_crops", return_value=None),
+        patch.object(mi.Plots, "plot_matrix_sample_time", return_value=None),
+        patch.object(mi.Correlation, "run", return_value=(np.zeros(5), np.zeros(5), np.arange(5), np.zeros((1, 5)), None)),
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask_mc, None, None)),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+    ):
+        out_mc, _, _, d_mc = pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path, selected_image=0, channels_spots=[1, 2],
+            show_plot=False, list_images=[vol_mc], list_names=["mc_synth"],
+            pixel_xy_um=0.13, voxel_z_um=0.30, MINIMAL_SNR=2.0,
+            particle_detection_threshold=100.0, calculate_MSD=True,
+            calculate_correlations=True, max_percentage_empty_data_in_trajectory=0.1,
+            results_folder_path=tmp_path / "out_mc",
+        )
+    assert set(out_mc["spot_type"].unique()) == {1, 2}
+    assert d_mc is not None and np.isfinite(d_mc)
+
+    with (
+        patch.object(mi.ParticleTracking, "run", side_effect=RuntimeError("boom")),
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask_mc, None, None)),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path, selected_image=0, channels_spots=[0],
+            show_plot=False, list_images=[vol_mc], list_names=["fail_synth"],
+            pixel_xy_um=0.13, voxel_z_um=0.30, particle_detection_threshold=100.0,
+            results_folder_path=tmp_path / "out_fail",
+        )
+
+    # R2-BUG-21 & 22: folding pipeline gates on thr_val - bg_raw and preserves caption/page alignment
+    fold_sum = tmp_path / "fold_sum"
+    mov_fold = np.full((2, 3, 32, 32, 1), 1000, dtype=np.uint16)
+    mov_fold[:, 1, 15:18, 15:18, 0] = 1800
+    for idx in (0, 1):
+        fd = tmp_path / "results_folding" / f"results_fs_cell_id_{idx}"
+        fd.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(str(fd / f"mask_fs_image_{idx}.tif"), np.ones((32, 32), dtype=np.uint8))
+    monkeypatch.setattr(pipeline_folding_efficiency, "FPDF", None)
+    with (
+        patch.object(mi.Utilities, "calculate_threshold_for_spot_detection", return_value=[1.0]),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[1000.0]),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+        patch.object(pipeline_folding_efficiency, "imread", return_value=np.ones((32, 32), dtype=np.uint8)),
+    ):
+        res_fold = pipeline_folding_efficiency.pipeline_folding_efficiency(
+            "fs", [mov_fold, mov_fold], ["low0", "low1"], tmp_path / "fs.lif", tmp_path,
+            [2, 5], [300.0, 130.0], 2000, 50.0, 1, True, 0, 0, ["Ch0"], 11, 10,
+            fold_sum, 1.0, 0.5, 0, 300.0, [0], None, False, 5, 0, 1,
+            False, None, 0.5, False, 0.13, show_plot=False,
+        )
+    assert res_fold.empty
+
+    # R2-BUG-23: random uniform detections fail run_test.test_position_accuracy precision gate
+    sys.path.insert(0, str(Path("simulations/tests").resolve()))
+    import run_test as rt
+    gt_r = pd.DataFrame([
+        {"frame": t, "spot_type": 0, "y": 50.0 + i * 20.0, "x": 50.0 + i * 20.0}
+        for t in range(5) for i in range(10)
+    ])
+    rand_rows = [
+        {"frame": t, "y": float(y), "x": float(x)}
+        for t in range(5)
+        for y, x in rng.uniform(0, 300, size=(200, 2))
+    ]
+    res_pos = rt.test_position_accuracy(
+        np.zeros((5, 2, 300, 300, 1), dtype=np.uint16),
+        gt_r,
+        (np.ones((300, 300), dtype=np.uint8), np.zeros((300, 300), dtype=np.uint8)),
+        {"image": {"voxel_size_z_nm": 300, "voxel_size_yx_nm": 130}},
+        df_tracked=pd.DataFrame(rand_rows),
+    )
+    assert res_pos["passed"] is False
 

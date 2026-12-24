@@ -236,17 +236,23 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         print(f"  Auto threshold (BigFISH): {auto_threshold:.1f}")
         print(f"  Detected spots: {n_detected}")
         
-        # Optimal 1-to-1 matching within 5 pixel radius (guarantees n_matched <= min(n_gt, n_detected))
+        # Optimal 1-to-1 distance-gated matching within 5 pixel radius
         match_radius = 5.0
         n_matched = 0
+        mean_match_error = float('inf')
         if len(spots) > 0 and n_gt > 0:
             from scipy.optimize import linear_sum_assignment
             from scipy.spatial.distance import cdist
             gt_xy = gt_frame[['y', 'x']].to_numpy(dtype=float)
             det_xy = spots[:, 1:3].astype(float)
             dist_matrix = cdist(gt_xy, det_xy, metric='euclidean')
-            row_ind, col_ind = linear_sum_assignment(dist_matrix)
-            n_matched = int(np.sum(dist_matrix[row_ind, col_ind] <= match_radius))
+            gated_cost = np.where(dist_matrix <= match_radius, dist_matrix, 1e6)
+            row_ind, col_ind = linear_sum_assignment(gated_cost)
+            matched_dists = dist_matrix[row_ind, col_ind]
+            within = matched_dists <= match_radius
+            n_matched = int(np.sum(within))
+            if n_matched > 0:
+                mean_match_error = float(np.mean(matched_dists[within]))
 
         # Recall = matched / ground_truth; Precision = matched / detected
         true_positive_rate = n_matched / n_gt if n_gt > 0 else 0.0
@@ -256,10 +262,15 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
 
         print(f"  Ground truth matched (1-to-1): {n_matched}/{n_gt} ({true_positive_rate:.1%})")
         print(f"  Precision: {precision:.1%}  |  False positives: {false_positives} (FDR: {false_positive_rate:.1%})")
+        print(f"  Mean matched error: {mean_match_error:.2f} px")
 
-        # Pass if we find at least 80% of ground truth spots (precision reported separately
-        # because the simulated 3D Z-slab boundary produces overlapping LoG maxima).
-        passed = true_positive_rate >= 0.80
+        # Pass requires recall >= 80%, sub-2.5px mean matched error, and minimal precision
+        # (precision floor accounts for unmasked simulated 3D Z-slab boundary LoG maxima).
+        passed = (
+            (true_positive_rate >= 0.80)
+            and (mean_match_error <= 2.5)
+            and (precision >= 0.02)
+        )
 
         overall = "✅ PASS" if passed else "❌ FAIL"
         print(f"  Overall: {overall}")
@@ -270,6 +281,7 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
             'n_matched': n_matched,
             'true_positive_rate': true_positive_rate,
             'precision': precision,
+            'mean_match_error': mean_match_error,
             'false_positives': false_positives,
             'false_positive_rate': false_positive_rate,
             'expected_threshold': expected_threshold,
@@ -394,7 +406,8 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
                 gt_xy = gt_f[['y', 'x']].to_numpy(dtype=float)
                 tr_xy = tr_f[['y', 'x']].to_numpy(dtype=float)
                 dist_matrix = cdist(gt_xy, tr_xy, metric='euclidean')
-                row_ind, col_ind = linear_sum_assignment(dist_matrix)
+                gated_cost = np.where(dist_matrix <= match_radius, dist_matrix, 1e6)
+                row_ind, col_ind = linear_sum_assignment(gated_cost)
                 for r_idx, c_idx in zip(row_ind, col_ind):
                     d_val = float(dist_matrix[r_idx, c_idx])
                     if d_val <= match_radius:
@@ -405,21 +418,24 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
                 mean_error = np.mean(errors)
                 median_error = np.median(errors)
                 recall = n_matched / n_gt if n_gt > 0 else 0.0
+                precision = n_matched / n_tracked if n_tracked > 0 else 0.0
             else:
                 mean_error = float('inf')
                 median_error = float('inf')
                 recall = 0.0
+                precision = 0.0
         else:
             mean_error = float('inf')
             median_error = float('inf')
             recall = 0.0
+            precision = 0.0
             n_matched = 0
 
-        # Require both a non-trivial number of 1-to-1 matches AND localization accuracy
+        # Require a non-trivial number of 1-to-1 matches, >= 50% precision, AND localization accuracy
         min_required_matches = min(10, max(1, int(np.ceil(0.01 * n_gt))))
-        passed = (n_matched >= min_required_matches) and (mean_error <= THRESHOLD_POSITION)
+        passed = (n_matched >= min_required_matches) and (precision >= 0.50) and (mean_error <= THRESHOLD_POSITION)
         
-        print(f"  Matched GT spots: {n_matched}/{n_gt} ({recall:.1%})")
+        print(f"  Matched GT spots: {n_matched}/{n_gt} ({recall:.1%})  |  Precision: {precision:.1%}")
         print(f"  Mean position error (matched): {mean_error:.2f} px")
         print(f"  Median position error (matched): {median_error:.2f} px")
         
@@ -431,6 +447,7 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
             'n_ground_truth': n_gt,
             'n_matched': n_matched,
             'recall': recall,
+            'precision': precision,
             'mean_position_error': mean_error,
             'median_position_error': median_error,
             'passed': passed

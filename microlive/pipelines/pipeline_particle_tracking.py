@@ -206,25 +206,15 @@ def pipeline_particle_tracking(
     # Keep a complete copy for reference
     list_images_complete = list_images.copy()
 
-    # Filter images if a subset is specified
+    # Filter images if a subset is specified (keep list_images_complete unprojected
+    # so auto-thresholding runs on the true Z-stack and indices never shift).
     if list_images_to_process is not None:
         selected_indices = [
             i for i in range(len(list_names))
             if list_names[i] in list_images_to_process
         ]
-        if use_maximum_projection:
-            list_images = [
-                np.max(list_images[i], axis=1, keepdims=True)
-                for i in selected_indices
-            ]
-        else:
-            list_images = [list_images[i] for i in selected_indices]
     else:
         selected_indices = range(len(list_names))
-        if use_maximum_projection:
-            list_images = [
-                np.max(img, axis=1, keepdims=True) for img in list_images
-            ]
 
     # Batch processing: process all images if selected_image is None
     if selected_image is None:
@@ -279,6 +269,8 @@ def pipeline_particle_tracking(
                 calculate_correlations=calculate_correlations,
                 save_croparray=save_croparray,
                 link_particles=link_particles,
+                fast_gaussian_fit=fast_gaussian_fit,
+                snr_method=snr_method,
             )
 
             # Skip empty results
@@ -321,7 +313,7 @@ def pipeline_particle_tracking(
             diameter_cytosol=diameter_cytosol,
             diameter_nucleus=diameter_nucleus,
             segmentation_selection_metric=segmentation_selection_metric,
-            list_images=list_images,
+            list_images=list_images_complete,
             list_names=list_names,
             pixel_xy_um=pixel_xy_um,
             voxel_z_um=voxel_z_um,
@@ -621,7 +613,8 @@ def process_single_image(
                 img_2d = np.max(ch_img, axis=0)
                 bg_raw = mi.AutoThreshold.estimate_background_raw(img_2d, mask=masks)
                 gain_3d = mi.AutoThreshold.compute_psf_gain(
-                    spot_radius_px, diameter=yx_spot_size_in_px, is_3d=True, image_dtype=ch_img.dtype
+                    spot_radius_px, diameter=yx_spot_size_in_px, is_3d=True, image_dtype=ch_img.dtype,
+                    z_planes=int(ch_img.shape[0]),
                 )
                 starting_threshold.append(float(bg_raw + max(0.0, float(thr_log)) / gain_3d))
             ref_thresholds = None
@@ -629,33 +622,29 @@ def process_single_image(
         starting_threshold = [particle_detection_threshold] * len(channels_spots)
         ref_thresholds = None
 
-    # Run particle tracking
-    try:
-        list_dataframes_trajectories, _ = mi.ParticleTracking(
-            image=corrected_image,
-            channels_spots=channels_spots,
-            masks=masks,
-            list_voxels=list_voxels,
-            memory=memory,
-            channels_cytosol=channels_cytosol,
-            channels_nucleus=channels_nucleus,
-            min_length_trajectory=min_length_trajectory,
-            threshold_for_spot_detection=starting_threshold,
-            reference_threshold=ref_thresholds,
-            yx_spot_size_in_px=yx_spot_size_in_px,
-            z_spot_size_in_px=z_spot_size_in_px,
-            maximum_spots_cluster=maximum_spots_cluster,
-            cluster_radius_nm=cluster_radius_nm,
-            separate_clusters_and_spots=separate_clusters_and_spots,
-            maximum_range_search_pixels=maximum_range_search_pixels,
-            use_maximum_projection=use_maximum_projection,
-            fast_gaussian_fit=fast_gaussian_fit,
-            snr_method=snr_method,
-            link_particles=link_particles,
-        ).run()
-    except Exception as e:
-        print(f'Error during particle tracking: {e}')
-        return pd.DataFrame(), masks, original_tested_image, None
+    # Run particle tracking (propagate errors loudly per AGENTS.md §1)
+    list_dataframes_trajectories, _ = mi.ParticleTracking(
+        image=corrected_image,
+        channels_spots=channels_spots,
+        masks=masks,
+        list_voxels=list_voxels,
+        memory=memory,
+        channels_cytosol=channels_cytosol,
+        channels_nucleus=channels_nucleus,
+        min_length_trajectory=min_length_trajectory,
+        threshold_for_spot_detection=starting_threshold,
+        reference_threshold=ref_thresholds,
+        yx_spot_size_in_px=yx_spot_size_in_px,
+        z_spot_size_in_px=z_spot_size_in_px,
+        maximum_spots_cluster=maximum_spots_cluster,
+        cluster_radius_nm=cluster_radius_nm,
+        separate_clusters_and_spots=separate_clusters_and_spots,
+        maximum_range_search_pixels=maximum_range_search_pixels,
+        use_maximum_projection=use_maximum_projection,
+        fast_gaussian_fit=fast_gaussian_fit,
+        snr_method=snr_method,
+        link_particles=link_particles,
+    ).run()
 
     df_tracking = list_dataframes_trajectories[0]
 
@@ -701,20 +690,33 @@ def process_single_image(
         show_plot=show_plot,
     )
 
-    # Remove tracks with low mean SNR in the tracking channel using composite track keys
+    # Remove tracks with low mean SNR in each row's own spot_type channel using composite track keys
     if MINIMAL_SNR is not None and not df_tracking.empty:
-        snr_col = f'snr_ch_{channels_spots[0]}'
+        snr_row = pd.Series(np.nan, index=df_tracking.index, dtype=float)
+        if 'spot_type' in df_tracking.columns:
+            for st in df_tracking['spot_type'].dropna().unique():
+                col = f'snr_ch_{int(st)}'
+                if col not in df_tracking.columns:
+                    raise KeyError(f"MINIMAL_SNR filtering requires column {col!r} in tracking DataFrame.")
+                sel = df_tracking['spot_type'] == st
+                snr_row.loc[sel] = df_tracking.loc[sel, col].astype(float)
+        else:
+            col = f'snr_ch_{channels_spots[0]}'
+            if col not in df_tracking.columns:
+                raise KeyError(f"MINIMAL_SNR filtering requires column {col!r} in tracking DataFrame.")
+            snr_row = df_tracking[col].astype(float)
         track_keys = mi.Utilities()._build_unique_particle_series(df_tracking)
-        mean_snr_per_row = df_tracking.groupby(track_keys, sort=False)[snr_col].transform('mean')
+        mean_snr_per_row = snr_row.groupby(track_keys, sort=False).transform('mean')
         df_tracking = df_tracking[mean_snr_per_row >= MINIMAL_SNR].reset_index(drop=True)
-        if not df_tracking.empty:
-            group_cols = [c for c in ('cell_id', 'spot_type') if c in df_tracking.columns]
-            if group_cols:
-                df_tracking['particle'] = df_tracking.groupby(group_cols, sort=False)['particle'].transform(
-                    lambda s: pd.factorize(s)[0]
-                )
-            else:
-                df_tracking['particle'] = pd.factorize(df_tracking['particle'])[0]
+        if df_tracking.empty:
+            return pd.DataFrame(), masks, original_tested_image, None
+        group_cols = [c for c in ('cell_id', 'spot_type') if c in df_tracking.columns]
+        if group_cols:
+            df_tracking['particle'] = df_tracking.groupby(group_cols, sort=False)['particle'].transform(
+                lambda s: pd.factorize(s)[0]
+            )
+        else:
+            df_tracking['particle'] = pd.factorize(df_tracking['particle'])[0]
 
     # Plot image intensity histogram
     mean_image_yxc = np.mean(corrected_image, axis=(0, 1))
@@ -734,7 +736,7 @@ def process_single_image(
             plot_name=plot_name_histogram,
             single_color=None,
             list_colors=None,
-            tracking_channel=channels_spots[0],
+            tracking_channel=channels_spots[i],
             threshold_tracking=starting_threshold[i]
         )
 
@@ -846,7 +848,8 @@ def process_single_image(
             max_lagtime=max_lag_for_MSD,
             show_plot=show_plot,
             remove_drift=False,
-            plot_name=plot_name_MSD
+            plot_name=plot_name_MSD,
+            spot_type=channels_spots[0],
         ).calculate_msd()
     else:
         diffusion_coefficient = None
@@ -855,18 +858,21 @@ def process_single_image(
     if calculate_correlations and link_particles:
         ch_a = channels_spots[0]
         ch_b = channels_spots[1] if len(channels_spots) >= 2 else None
-        min_pct_valid = int(round((1.0 - max_percentage_empty_data_in_trajectory) * 100))
-        array_ch0 = mi.Utilities().df_trajectories_to_array(
-            dataframe=df_tracking,
-            selected_field=f'spot_int_ch_{ch_a}',
-            fill_value='nans'
+        min_pct_valid = float(1.0 - max_percentage_empty_data_in_trajectory)
+        df_corr = (
+            df_tracking[df_tracking['spot_type'] == ch_a]
+            if 'spot_type' in df_tracking.columns
+            else df_tracking
         )
+        if df_corr.empty:
+            df_corr = df_tracking
 
-        if ch_b is not None and f'spot_int_ch_{ch_b}' in df_tracking.columns:
-            array_ch1 = mi.Utilities().df_trajectories_to_array(
-                dataframe=df_tracking,
-                selected_field=f'spot_int_ch_{ch_b}',
-                fill_value='nans'
+        if ch_b is not None and f'spot_int_ch_{ch_b}' in df_corr.columns:
+            array_ch0, array_ch1, _ = mi.Utilities().df_fields_to_arrays_aligned(
+                dataframe=df_corr,
+                selected_field_a=f'spot_int_ch_{ch_a}',
+                selected_field_b=f'spot_int_ch_{ch_b}',
+                require_both_non_nan=True,
             )
             intensity_array_ch0_short, intensity_array_ch1_short = mi.Utilities().shift_trajectories(
                 array_ch0,
@@ -874,6 +880,11 @@ def process_single_image(
                 min_percentage_data_in_trajectory=min_pct_valid
             )
         else:
+            array_ch0 = mi.Utilities().df_trajectories_to_array(
+                dataframe=df_corr,
+                selected_field=f'spot_int_ch_{ch_a}',
+                fill_value='nans'
+            )
             array_ch1 = None
             intensity_array_ch0_short = mi.Utilities().shift_trajectories(
                 array_ch0,

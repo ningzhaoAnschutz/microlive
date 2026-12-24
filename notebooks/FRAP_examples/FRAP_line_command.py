@@ -36,15 +36,19 @@ def main():
     # Optional: pretrained segmentation model path (pass 'None' or 'auto' to use defaults)
     if len(sys.argv) >= 14:
         _model_arg = sys.argv[11]
-        if _model_arg.lower() in ('none', 'auto'):
+        if _model_arg.lower() == 'none':
             pretrained_model_segmentation = None
+        elif _model_arg.lower() == 'auto':
+            pretrained_model_segmentation = 'auto'
         else:
             pretrained_model_segmentation = _model_arg
         roi_drop_threshold = float(sys.argv[12])
     elif len(sys.argv) >= 13:
         _model_arg = sys.argv[11]
-        if _model_arg.lower() in ('none', 'auto'):
+        if _model_arg.lower() == 'none':
             pretrained_model_segmentation = None
+        elif _model_arg.lower() == 'auto':
+            pretrained_model_segmentation = 'auto'
         else:
             pretrained_model_segmentation = _model_arg
         roi_drop_threshold = 0.6

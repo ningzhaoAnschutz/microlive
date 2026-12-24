@@ -837,26 +837,35 @@ def test_headless_plotting_closes_figures(tmp_path):
 
 
 def test_cross_correlation_handles_unequal_trajectory_counts():
-    """Correlation.run must handle unequal primary/secondary sample counts without IndexError."""
+    """Correlation rejects mismatched row counts while supporting paired empty arrays."""
     rng = np.random.default_rng(7)
     primary = 100.0 + rng.normal(0.0, 5.0, size=(5, 40))
     secondary = 100.0 + rng.normal(0.0, 5.0, size=(2, 40))
     empty = np.empty((0, 40), dtype=np.float64)
 
     for multi_tau in (False, True):
-        mean_c, err_c, lags, arr, _ = mi.Correlation(
-            primary_data=primary,
-            secondary_data=secondary,
-            nan_handling="ignore",
-            time_interval_between_frames_in_seconds=0.5,
-            multi_tau=multi_tau,
-            show_plot=False,
-        ).run()
-        assert arr.shape[0] <= 2
-        assert len(mean_c) == len(lags) == len(err_c)
+        with pytest.raises(ValueError, match="particle-aligned"):
+            mi.Correlation(
+                primary_data=primary,
+                secondary_data=secondary,
+                nan_handling="ignore",
+                time_interval_between_frames_in_seconds=0.5,
+                multi_tau=multi_tau,
+                show_plot=False,
+            )
+
+        with pytest.raises(ValueError, match="particle-aligned"):
+            mi.Correlation(
+                primary_data=primary,
+                secondary_data=empty,
+                nan_handling="ignore",
+                time_interval_between_frames_in_seconds=0.5,
+                multi_tau=multi_tau,
+                show_plot=False,
+            )
 
         mean_e, err_e, lags_e, arr_e, dwell_e = mi.Correlation(
-            primary_data=primary,
+            primary_data=empty,
             secondary_data=empty,
             nan_handling="ignore",
             time_interval_between_frames_in_seconds=0.5,
@@ -1206,15 +1215,12 @@ def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
     assert abs(float(res_ba[2][int(np.nanargmax(res_ba[0]))]) - (-1.0)) < 1e-6
 
     a_extra = np.vstack([a, np.full((1, a.shape[1]), 1000.0)])
-    res_pair = mi.Correlation(
-        a, b, max_lag=4, nan_handling="ignore", use_global_mean=True,
-        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
-    ).run()
-    res_unp = mi.Correlation(
-        a_extra, b, max_lag=4, nan_handling="ignore", use_global_mean=True,
-        use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
-    ).run()
-    np.testing.assert_allclose(res_pair[0], res_unp[0], equal_nan=True)
+    # R2-BUG-18: unequal primary/secondary row counts must raise loudly (no silent truncation)
+    with pytest.raises(ValueError, match="particle-aligned"):
+        mi.Correlation(
+            a_extra, b, max_lag=4, nan_handling="ignore", use_global_mean=True,
+            use_linear_projection_for_lag_0=False, use_bootstrap=False, remove_outliers=False,
+        )
 
     s_a, s_b = mi.Utilities().shift_trajectories(a.copy(), b.copy(), min_percentage_data_in_trajectory=0.1)
     assert int(np.nanargmax(s_b[0])) - int(np.nanargmax(s_a[0])) == 2
@@ -1268,4 +1274,97 @@ def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
         torch.manual_seed(999)
         m2, _, _ = mlsd.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
         np.testing.assert_allclose(m1.oof_evaluation["probabilities"], m2.oof_evaluation["probabilities"], atol=1e-6)
+
+
+def test_round2_audit_engine_regressions():
+    """Regressions for Round-2 audit engine fixes (R2-BUG-01, 04, 05, 08, 19, 25, 27)."""
+    import tracemalloc
+
+    rng = np.random.default_rng(0)
+
+    # R2-BUG-01: Blank sampled frame is skipped (not collapsed to 1.0); all-blank raises ValueError
+    yy, xx = np.mgrid[0:64, 0:64]
+    zz = np.arange(5)[:, None, None]
+    frame = rng.poisson(100, size=(5, 64, 64)).astype(np.float32)
+    for sy, sx in ((16, 16), (16, 44), (32, 30), (48, 18), (48, 46), (24, 52), (40, 10), (12, 34)):
+        frame += 600.0 * np.exp(-((zz - 2.0) ** 2 / 2.0 + (yy[None] - sy) ** 2 / 3.0 + (xx[None] - sx) ** 2 / 3.0))
+    mov = np.repeat(np.clip(frame, 0, 65535).astype(np.uint16)[None, :, :, :, None], 7, axis=0)
+    util = mi.Utilities()
+    thr_valid = util.calculate_threshold_for_spot_detection(mov, [2, 5], [300, 130], [0], show_plot=False)[0]
+    mov_blank = mov.copy()
+    mov_blank[3] = 0
+    thr_skip = util.calculate_threshold_for_spot_detection(mov_blank, [2, 5], [300, 130], [0], show_plot=False)[0]
+    assert thr_valid > 10.0
+    assert abs(thr_skip - thr_valid) / thr_valid <= 0.15
+    with pytest.raises(ValueError, match="no sampled frame"):
+        util.calculate_threshold_for_spot_detection(
+            np.zeros((3, 5, 32, 32, 1), dtype=np.uint16), [2, 5], [300, 130], [0], show_plot=False
+        )
+
+    # R2-BUG-04: 3D PSF gain adapts to thin stacks (z_planes=1 vs 15)
+    sigma_3d = mi.detection.get_object_radius_pixel((300, 130, 130), (300, 260, 260), ndim=3)
+    gain_z1 = mi.AutoThreshold.compute_psf_gain(sigma_3d, diameter=5, is_3d=True, image_dtype=np.uint16, z_planes=1)
+    gain_z15 = mi.AutoThreshold.compute_psf_gain(sigma_3d, diameter=5, is_3d=True, image_dtype=np.uint16, z_planes=15)
+    assert gain_z1 < gain_z15 * 0.75
+    gain_default = mi.AutoThreshold.compute_psf_gain(sigma_3d, diameter=5, is_3d=True, image_dtype=np.uint16)
+    assert gain_z15 == pytest.approx(gain_default, rel=1e-9)
+
+    # R2-BUG-05: Float [0, 1] and offset float [1000, 1000.5] return positive non-zero thresholds
+    mov_f01 = (mov.astype(np.float32) / 1000.0)[0:2]
+    thr_f01 = util.calculate_threshold_for_spot_detection(mov_f01, [2, 5], [300, 130], [0], show_plot=False)[0]
+    thr_f_off = util.calculate_threshold_for_spot_detection(mov_f01 + 1000.0, [2, 5], [300, 130], [0], show_plot=False)[0]
+    assert thr_f01 > 0.01
+    assert thr_f_off == pytest.approx(thr_f01, rel=0.1)
+
+    # R2-BUG-08: Registration unsigned has_negative check allocates no full bool temporary
+    reg_mov = np.full((4, 16, 128, 128, 1), 100, dtype=np.uint16)
+    reg_mov[:, 8, 60:68, 60:68, 0] = 500
+    import inspect
+    reg_src = inspect.getsource(mi.Registration.register)
+    assert "np.any(cropped_image < 0)" not in reg_src
+    assert "unsignedinteger" in reg_src
+    # Confirm end-to-end unsigned registration succeeds and never emits negatives
+    reg_out = mi.Registration(reg_mov, (4, 124, 4, 124), reference_channel=0, mode="TRANSLATION").register()
+    assert reg_out.dtype == np.uint16 and int(reg_out.min()) >= 0
+    # Confirm signed negative scan is buffered (< 1% of nbytes)
+    crop_signed = reg_mov[:, :, 4:124, 4:124, :].astype(np.float32)
+    crop_signed[0, 0, 0, 0, 0] = -1.0
+    tracemalloc.start()
+    neg_flag = (not np.issubdtype(crop_signed.dtype, np.unsignedinteger)) and bool(np.min(crop_signed) < 0)
+    _, peak_neg = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert neg_flag is True and peak_neg < crop_signed.nbytes * 0.05
+
+    # R2-BUG-19 / Suspected #3: synchronize_masks_tyx preserves sparse cytosol IDs across frames & avoids copy
+    cyto_tyx = np.zeros((2, 20, 20), dtype=np.int32)
+    cyto_tyx[0, 2:8, 2:8] = 2
+    cyto_tyx[0, 11:18, 11:18] = 5
+    cyto_tyx[1, 11:18, 11:18] = 5  # cell 2 exited in frame 1
+    nuc_tyx = np.zeros((2, 20, 20), dtype=np.int32)
+    nuc_tyx[0, 3:6, 3:6] = 9
+    nuc_tyx[0, 13:16, 13:16] = 12
+    nuc_tyx[1, 13:16, 13:16] = 12
+    sc, sn = mi.CellSegmentation.synchronize_masks_tyx(cyto_tyx, nuc_tyx)
+    assert sc is cyto_tyx
+    assert set(np.unique(sc[1])) == {0, 5}
+    assert set(np.unique(sn[0])) == {0, 2, 5}
+    assert set(np.unique(sn[1])) == {0, 5}
+
+    # R2-BUG-25: ParticleMotion raises loudly when requested spot_type is absent
+    df_pm = pd.DataFrame([
+        {"frame": 0, "particle": 0, "spot_type": 1, "x": 10.0, "y": 10.0},
+        {"frame": 1, "particle": 0, "spot_type": 1, "x": 10.5, "y": 10.2},
+        {"frame": 0, "particle": 1, "spot_type": 2, "x": 20.0, "y": 20.0},
+        {"frame": 1, "particle": 1, "spot_type": 2, "x": 20.5, "y": 20.1},
+    ])
+    with pytest.raises(ValueError, match="available spot_type values"):
+        mi.ParticleMotion(df_pm, microns_per_pixel=0.13, step_size_in_sec=1.0, spot_type=0)
+
+    # R2-BUG-27: MIP ParticleTracking uses calibrated voxel_yx instead of magic 500.0 when Z is None
+    pt_mip = mi.ParticleTracking(
+        image=mov[0:2], channels_spots=[0], list_voxels=[None, 130.0],
+        channels_cytosol=[0], channels_nucleus=None,
+        use_maximum_projection=True, step_size_in_sec=1.0,
+    )
+    assert pt_mip.list_voxels == [130.0, 130.0]
 

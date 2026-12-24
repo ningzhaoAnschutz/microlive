@@ -1852,7 +1852,9 @@ class Registration:
         roi_x_start = x_min - x_min_padded
         roi_x_end = roi_x_start + (x_max - x_min)
         dtype_info = np.iinfo(self.image.dtype) if np.issubdtype(self.image.dtype, np.integer) else None
-        has_negative = bool(np.any(cropped_image < 0))
+        has_negative = (
+            not np.issubdtype(cropped_image.dtype, np.unsignedinteger)
+        ) and bool(np.min(cropped_image) < 0)
 
         registered = np.zeros_like(self.image)
         total_ops = crop_Z * crop_C
@@ -3480,7 +3482,7 @@ class CellSegmentation():
         
 
     @staticmethod
-    def synchronize_masks(masks_cyto, masks_nuclei):
+    def synchronize_masks(masks_cyto, masks_nuclei, relabel_cyto=True):
         # Handle cases where one or both masks are None or empty
         if masks_cyto is None or np.max(masks_cyto) == 0:
             return masks_cyto, masks_nuclei
@@ -3495,21 +3497,23 @@ class CellSegmentation():
                 remap = np.arange(1, len(uniq) + 1, dtype=mask_arr.dtype)
             return remap[inv].reshape(mask_arr.shape)
 
-        masks_cyto = _relabel_contiguous(masks_cyto)
-        masks_nuclei = _relabel_contiguous(masks_nuclei)
+        if relabel_cyto:
+            masks_cyto = _relabel_contiguous(masks_cyto)
+        nuc_contig = _relabel_contiguous(masks_nuclei)
 
         n_mask_cyto = int(np.max(masks_cyto))
-        n_mask_nuc = int(np.max(masks_nuclei))
+        n_mask_nuc = int(np.max(nuc_contig))
 
         if n_mask_cyto > 0 and n_mask_nuc > 0:
-            nuc_counts = np.bincount(masks_nuclei.ravel(), minlength=n_mask_nuc + 1)
-            both = (masks_cyto > 0) & (masks_nuclei > 0)
-            nuc_lut = np.zeros(n_mask_nuc + 1, dtype=masks_nuclei.dtype)
+            nuc_counts = np.bincount(nuc_contig.ravel(), minlength=n_mask_nuc + 1)
+            both = (masks_cyto > 0) & (nuc_contig > 0)
+            out_dtype = np.result_type(masks_cyto.dtype, masks_nuclei.dtype)
+            nuc_lut = np.zeros(n_mask_nuc + 1, dtype=out_dtype)
             if np.any(both):
                 stride = np.int64(n_mask_nuc + 1)
                 pair_keys = (
                     masks_cyto[both].astype(np.int64) * stride
-                    + masks_nuclei[both].astype(np.int64)
+                    + nuc_contig[both].astype(np.int64)
                 )
                 # np.unique returns keys sorted by (mc, mn) ascending, preserving first-match order
                 uniq_pairs, overlaps = np.unique(pair_keys, return_counts=True)
@@ -3520,39 +3524,39 @@ class CellSegmentation():
                     if not matched[mn] and nuc_counts[mn] > 0 and (ov / nuc_counts[mn]) > 0.5:
                         nuc_lut[mn] = mc
                         matched[mn] = True
-            masks_nuclei = nuc_lut[masks_nuclei]
+            masks_nuclei = nuc_lut[nuc_contig]
         elif n_mask_nuc == 0 and n_mask_cyto > 0:
             masks_nuclei = np.zeros_like(masks_nuclei)
 
         return masks_cyto, masks_nuclei
 
     @staticmethod
-    def synchronize_masks_tyx(masks_cyto_tyx, masks_nuc_tyx):
+    def synchronize_masks_tyx(masks_cyto_tyx, masks_nuc_tyx, relabel_cyto=False):
         """
         Synchronizes 3D (TYX) masks frame-by-frame.
-        Iterates through time dimension and calls synchronize_masks for each frame.
+        Defaults to relabel_cyto=False so temporal cytosol track IDs are preserved
+        and masks_cyto_tyx is reused without duplicating memory.
         """
         if masks_cyto_tyx is None or masks_nuc_tyx is None:
             return masks_cyto_tyx, masks_nuc_tyx
             
         if masks_cyto_tyx.ndim != 3 or masks_nuc_tyx.ndim != 3:
             # Fallback for 2D inputs or errors
-             return masks_cyto_tyx, masks_nuc_tyx
+            return masks_cyto_tyx, masks_nuc_tyx
              
         T = min(masks_cyto_tyx.shape[0], masks_nuc_tyx.shape[0])
-        
-        synced_cyto_tyx = np.zeros_like(masks_cyto_tyx)
-        synced_nuc_tyx = np.zeros_like(masks_nuc_tyx)
-        
+        out_dtype = np.result_type(masks_cyto_tyx.dtype, masks_nuc_tyx.dtype)
+        synced_cyto_tyx = np.zeros_like(masks_cyto_tyx) if relabel_cyto else masks_cyto_tyx
+        synced_nuc_tyx = np.zeros(masks_nuc_tyx.shape, dtype=out_dtype)
         
         for t in range(T):
             c_frame = masks_cyto_tyx[t]
             n_frame = masks_nuc_tyx[t]
-            
-            # Synchronize 2D frame
-            s_c, s_n = CellSegmentation.synchronize_masks(c_frame, n_frame)
-            
-            synced_cyto_tyx[t] = s_c
+            s_c, s_n = CellSegmentation.synchronize_masks(
+                c_frame, n_frame, relabel_cyto=relabel_cyto
+            )
+            if relabel_cyto:
+                synced_cyto_tyx[t] = s_c
             synced_nuc_tyx[t] = s_n
             
         return synced_cyto_tyx, synced_nuc_tyx
@@ -4018,7 +4022,7 @@ class AutoThreshold:
 
     @staticmethod
     @lru_cache(maxsize=64)
-    def _cached_psf_gain(sigma_tuple, odd_diameter, is_3d, dtype_key='float32'):
+    def _cached_psf_gain(sigma_tuple, odd_diameter, is_3d, dtype_key='float32', z_planes_key=None):
         """Compute deterministic detector response per unit raw Gaussian peak amplitude."""
         if dtype_key == 'uint8':
             base, amp, patch_dtype = 20.0, 200.0, np.uint8
@@ -4055,7 +4059,15 @@ class AutoThreshold:
         rz = max(6, int(np.ceil(sz_eff * 4)))
         ry = max(12, int(np.ceil(sy_eff * 4)))
         rx = max(12, int(np.ceil(sx_eff * 4)))
-        zz, yy, xx = np.mgrid[-rz:rz + 1, -ry:ry + 1, -rx:rx + 1]
+        if z_planes_key is None:
+            zz, yy, xx = np.mgrid[-rz:rz + 1, -ry:ry + 1, -rx:rx + 1]
+            z_center = rz
+        else:
+            z_center = z_planes_key // 2
+            zz = (np.arange(z_planes_key) - z_center)[:, None, None]
+            yy_2d, xx_2d = np.mgrid[-ry:ry + 1, -rx:rx + 1]
+            yy = yy_2d[None, :, :]
+            xx = xx_2d[None, :, :]
         patch = (
             base
             + amp
@@ -4068,11 +4080,11 @@ class AutoThreshold:
             )
         ).astype(patch_dtype)
         rf = stack.log_filter(patch, (sz, sy, sx))
-        return max(1e-6, float(rf[rz, ry, rx]) / amp)
+        return max(1e-6, float(rf[z_center, ry, rx]) / amp)
 
     @classmethod
-    def compute_psf_gain(cls, sigma, diameter=5, is_3d=False, image_dtype=None):
-        """Return cached PSF impulse-response gain for the given filter sigma, diameter, and dtype."""
+    def compute_psf_gain(cls, sigma, diameter=5, is_3d=False, image_dtype=None, z_planes=None):
+        """Return cached PSF impulse-response gain for the given filter sigma, diameter, dtype, and Z depth."""
         if np.isscalar(sigma):
             sigma_tuple = (round(float(sigma), 4),) * (3 if is_3d else 2)
         else:
@@ -4086,7 +4098,14 @@ class AutoThreshold:
             dtype_key = 'uint8'
         else:
             dtype_key = 'float32'
-        return cls._cached_psf_gain(sigma_tuple, odd_diameter, bool(is_3d), dtype_key)
+        z_planes_key = None
+        if bool(is_3d) and z_planes is not None:
+            sz_eff = max(float(sigma_tuple[0]), 0.5)
+            rz = max(6, int(np.ceil(sz_eff * 4)))
+            nz = max(1, int(z_planes))
+            if nz < (2 * rz + 1):
+                z_planes_key = nz
+        return cls._cached_psf_gain(sigma_tuple, odd_diameter, bool(is_3d), dtype_key, z_planes_key)
 
     @staticmethod
     def resolve_foreground_mask_2d(image_2d, mask=None):
@@ -4252,7 +4271,8 @@ class AutoThreshold:
             k_3d = float(np.clip(np.sqrt(2.0 * np.log(max(10, len(scores)))), 3.8, 5.0))
             q_star = self.clipped_upper_mad_threshold(scores, k=k_3d)
             self.psf_gain = self.compute_psf_gain(
-                sigma, diameter=diameter, is_3d=True, image_dtype=self.image.dtype
+                sigma, diameter=diameter, is_3d=True, image_dtype=self.image.dtype,
+                z_planes=int(self.filtered_image.shape[0]),
             )
             method_label = 'mad_3d'
 
@@ -4576,7 +4596,8 @@ class BigFISH():
             rna_2d = np.max(rna, axis=0) if rna.ndim >= 3 else rna
             bg_raw = AutoThreshold.estimate_background_raw(rna_2d, mask=self.mask)
             gain = AutoThreshold.compute_psf_gain(
-                sigma, diameter=self.yx_spot_size_in_px, is_3d=True, image_dtype=rna.dtype
+                sigma, diameter=self.yx_spot_size_in_px, is_3d=True, image_dtype=rna.dtype,
+                z_planes=int(rna.shape[0]),
             )
             threshold = gain * max(0.0, float(self.threshold_for_spot_detection) - bg_raw)
         else:
@@ -4791,7 +4812,7 @@ class SpotDetection():
             voxel_z_val = (
                 float(voxel_z_raw)
                 if (voxel_z_raw is not None and np.isfinite(float(voxel_z_raw)) and float(voxel_z_raw) > 0)
-                else max(voxel_yx_val, 500.0)
+                else voxel_yx_val
             )
         else:
             if voxel_z_raw is None or not np.isfinite(float(voxel_z_raw)) or float(voxel_z_raw) <= 0:
@@ -6376,7 +6397,7 @@ class ParticleTracking:
             voxel_z_val = (
                 float(voxel_z_raw)
                 if (voxel_z_raw is not None and np.isfinite(float(voxel_z_raw)) and float(voxel_z_raw) > 0)
-                else 500.0
+                else voxel_yx_val
             )
         else:
             if voxel_z_raw is None or not np.isfinite(float(voxel_z_raw)) or float(voxel_z_raw) <= 0:
@@ -7063,6 +7084,11 @@ class ParticleMotion:
                 self.trackpy_dataframe = trackpy_dataframe[trackpy_dataframe['spot_type'] == spot_type]
             else:
                 self.trackpy_dataframe = trackpy_dataframe
+            if self.trackpy_dataframe.empty:
+                avail = sorted(trackpy_dataframe['spot_type'].dropna().unique().tolist())
+                raise ValueError(
+                    f"No tracking rows found for spot_type={spot_type!r}; available spot_type values: {avail}."
+                )
         else:
             self.trackpy_dataframe = trackpy_dataframe
         # Select columns based on 2D or 3D tracking
@@ -8114,9 +8140,12 @@ class Correlation:
             secondary_data = np.asarray(secondary_data, dtype=np.float64)
             if np.isinf(secondary_data).any():
                 secondary_data = np.where(np.isinf(secondary_data), np.nan, secondary_data)
-            n_paired = min(primary_data.shape[0], secondary_data.shape[0])
-            primary_data = primary_data[:n_paired]
-            secondary_data = secondary_data[:n_paired]
+            if primary_data.ndim == 2 and secondary_data.ndim == 2 and primary_data.shape[0] != secondary_data.shape[0]:
+                raise ValueError(
+                    f"Cross-correlation requires particle-aligned rows: primary_data has "
+                    f"{primary_data.shape[0]} rows, secondary_data has {secondary_data.shape[0]} rows. "
+                    "Use Utilities.df_fields_to_arrays_aligned to align trajectories by particle ID."
+                )
 
         # Optional shift to remove leading NaNs
         def shift_and_fill(data1, data2=None, min_nan_threshold=3, fill_with_nans=True):
@@ -9284,9 +9313,19 @@ class Utilities():
                     fv = image_single_channel[np.isfinite(image_single_channel)]
                     fill = float(np.median(fv)) if fv.size > 0 else 0.0
                     image_single_channel = np.where(np.isfinite(image_single_channel), image_single_channel, fill)
-                if image_single_channel.size == 0 or float(np.max(image_single_channel)) <= float(np.min(image_single_channel)):
-                    thresholds_list = []
-                    break
+                if image_single_channel.size == 0:
+                    continue
+                min_v = float(np.min(image_single_channel))
+                max_v = float(np.max(image_single_channel))
+                if not np.isfinite(min_v) or not np.isfinite(max_v) or max_v <= min_v:
+                    continue
+                scale_factor = 1.0
+                work_image = image_single_channel
+                if np.issubdtype(image_single_channel.dtype, np.floating):
+                    span = max_v - min_v
+                    if span < 1000.0:
+                        scale_factor = 1000.0 / span
+                        work_image = ((image_single_channel - min_v) * scale_factor).astype(np.float32, copy=False)
                 # Calculate spot radius
                 spot_radius_px = detection.get_object_radius_pixel(
                     voxel_size_nm=(voxel_size_z, voxel_size_yx, voxel_size_yx),
@@ -9296,9 +9335,11 @@ class Utilities():
                     object_radius_px=spot_radius_px, ndim=3)
                 # Get thresholds and counts
                 thresholds, count_spots, _ = detection.get_elbow_values(
-                    image_single_channel, voxel_size=(voxel_size_z, voxel_size_yx, voxel_size_yx),
+                    work_image, voxel_size=(voxel_size_z, voxel_size_yx, voxel_size_yx),
                     spot_radius=spot_radius_nm)
-                if len(thresholds) < 2 or len(count_spots) < 2:
+                if scale_factor != 1.0:
+                    thresholds = np.asarray(thresholds, dtype=np.float64) / scale_factor
+                if len(thresholds) < 2 or len(count_spots) < 2 or float(thresholds[-1]) <= float(thresholds[0]):
                     continue
                 # Smooth the curve
                 smoothed_counts = gaussian_filter(count_spots, sigma=sigma_smoothing_vectors)
@@ -9317,9 +9358,11 @@ class Utilities():
                 min_thresholds.append(thresholds[0])
                 max_thresholds.append(thresholds[-1])
             if not thresholds_list:
-                # Keep fallback in LoG space (LoG of a constant image is 0 -> 0 candidates)
-                thresholds_per_channel.append(1.0)
-                continue
+                raise ValueError(
+                    f"calculate_threshold_for_spot_detection: channel {channel} has no sampled frame "
+                    f"with a usable Big-FISH elbow curve (sampled frames {sample_time_indices.tolist()}); "
+                    "supply an explicit threshold."
+                )
             # Define common thresholds for interpolation
             min_threshold = max(min_thresholds)
             max_threshold = min(max_thresholds)

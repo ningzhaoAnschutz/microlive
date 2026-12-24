@@ -7,7 +7,8 @@ from microlive.imports import *
 def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, SNR_SELECTION_FOR_CHANNEL_1, SNR_SELECTION_FOR_CHANNEL_0, MIN_LEN_TRAJECTORY, MEMORY, 
                   SPOT_SIZE_PX, PLOT_FILTERED_IMAGES, MIN_INTENSITY_FOR_BACKGROUND, MIN_SPOTS_FOR_BACKGROUND,use_max_tem_projection_for_plotting,
                     max_spots_for_threshold, channels_cytosol, channels_nucleus, pixel_xy_um, voxel_z_um, channel_for_tracking, channel_folding,
-                    CROP_SIZE_PX, max_crops_to_display, selected_time_point, list_quality_text,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification):
+                    CROP_SIZE_PX, max_crops_to_display, selected_time_point, list_quality_text,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,
+                    list_psfs=None):
     
     metadata = {
         "computer_user_name": computer_user_name,
@@ -28,7 +29,7 @@ def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, S
         "pixel_xy_nm": int(pixel_xy_um ),
         "voxel_z_nm": int(voxel_z_um ),
         "list_voxels": [int(voxel_z_um ), int(pixel_xy_um )],
-        "list_psfs": [int(voxel_z_um ), int(pixel_xy_um )],
+        "list_psfs": list(list_psfs) if list_psfs is not None else [int(voxel_z_um ), int(SPOT_SIZE_PX)],
         "channel_for_tracking": channel_for_tracking,
         "channel_folding": channel_folding,
         "CROP_SIZE_PX": CROP_SIZE_PX,
@@ -71,9 +72,11 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
     path_summary_metadata = results_folder_summary.joinpath('metadata_' + safe_lif_name + '.txt')
     path_summary_wisker_plot = results_folder_summary.joinpath('results_efficiency_' + safe_lif_name + '.png')
     path_summary_croparray = results_folder_summary.joinpath('croparray_' + safe_lif_name + '.pdf')
+    pdf_page_entries = []
     list_quality_text = []
     list_crop_array_paths = []
-    list_tracking_success = []  
+    list_tracking_success = []
+    eff_psfs = [list_psfs[0], SPOT_SIZE_PX]
     for selected_image, image_TZYXC in enumerate( list_images):
         print('Processing image:', selected_image)
         results_name = f'results_{data_folder_path.stem}_cell_id_{selected_image}'
@@ -93,14 +96,14 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         # Read the masks and calculate the threshold
         mask_file_name = f'mask_{data_folder_path.stem}_image_{selected_image}.tif'
         masks = imread(str(results_folder.joinpath(mask_file_name))).astype(bool)
-        threshold_tracking = mi.Utilities().calculate_threshold_for_spot_detection(image_TZYXC, list_psfs, list_voxels, [channel_for_tracking], max_spots_for_threshold, show_plot=show_plot)
+        threshold_tracking = mi.Utilities().calculate_threshold_for_spot_detection(image_TZYXC, eff_psfs, list_voxels, [channel_for_tracking], max_spots_for_threshold, show_plot=show_plot)
         thr_log = float(threshold_tracking[0]) if isinstance(threshold_tracking, (list, tuple, np.ndarray)) else float(threshold_tracking)
         # Convert 3D LoG threshold to equivalent raw intensity for histogram display and raw quality gating
         voxel_z, voxel_yx = list_voxels[0], list_voxels[1]
         spot_radius_px = mi.detection.get_object_radius_pixel(
             voxel_size_nm=(voxel_z, voxel_yx, voxel_yx),
             object_radius_nm=(
-                voxel_z * (list_psfs[0] // 2),
+                voxel_z * (eff_psfs[0] // 2),
                 voxel_yx * (SPOT_SIZE_PX // 2),
                 voxel_yx * (SPOT_SIZE_PX // 2),
             ),
@@ -109,26 +112,31 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         ch_frame0 = image_TZYXC[0, :, :, :, channel_for_tracking]
         bg_raw = mi.AutoThreshold.estimate_background_raw(np.max(ch_frame0, axis=0), mask=masks)
         gain_3d = mi.AutoThreshold.compute_psf_gain(
-            spot_radius_px, diameter=SPOT_SIZE_PX, is_3d=True, image_dtype=ch_frame0.dtype
+            spot_radius_px, diameter=SPOT_SIZE_PX, is_3d=True, image_dtype=ch_frame0.dtype,
+            z_planes=int(ch_frame0.shape[0]),
         )
         thr_val = float(bg_raw + max(0.0, thr_log) / gain_3d)
-        print(f'Threshold for tracking: LoG={thr_log:.2f} (raw~{thr_val:.1f})')
+        thr_signal_delta = float(max(0.0, thr_val - bg_raw))
+        is_low_quality = thr_signal_delta < MIN_INTENSITY_FOR_BACKGROUND
+        print(f'Threshold for tracking: LoG={thr_log:.2f} (raw~{thr_val:.1f}, above_bg~{thr_signal_delta:.1f})')
         # Plot histograms and check image quality
         plot_name_histogram = results_folder.joinpath('pixel_histogram_in_cell.png')
         mean_image_zyxc = np.mean(image_TZYXC, axis=0)
         masked_mean_zyxc = np.where((masks > 0)[np.newaxis, :, :, np.newaxis], mean_image_zyxc, 0)
         list_median_intensity = mi.Plots().plot_image_pixel_intensity_distribution(image=masked_mean_zyxc, figsize=(14, 3), bins=100, remove_outliers=True, remove_zeros=True, save_plots=True, show_plot=show_plot, plot_name=plot_name_histogram, single_color=None, list_colors=None, tracking_channel=channel_for_tracking, threshold_tracking=thr_val)
         # Image quality assessment
-        text_image_quality = ' - [LOW QUALITY IMAGE]' if thr_val < MIN_INTENSITY_FOR_BACKGROUND else ''
+        text_image_quality = ' - [LOW QUALITY IMAGE]' if is_low_quality else ''
         image_to_plot, suptitle_suffix = (np.max(image_TZYXC, axis=0), '- Maximum time projection') if use_max_tem_projection_for_plotting else (image_TZYXC[0], '')
         suptitle = f'Image: {data_folder_path.stem[:16]}- {list_images_names[selected_image]} - Cell_ID: {selected_image} {text_image_quality} {suptitle_suffix}'
         plot_name_original_image = results_folder.joinpath('original_image.png')
         mi.Plots().plot_images(image_to_plot, df=None, masks=masks, figsize=(14, 3), suptitle=suptitle, show_plot=show_plot, selected_time=0, use_maximum_projection=True, use_gaussian_filter=True, cmap='binary', min_max_percentile=[0.01, 99.2], show_gird=False, save_plots=True, plot_name=plot_name_original_image)
-        if thr_val < MIN_INTENSITY_FOR_BACKGROUND:
+        if is_low_quality:
             path_image_quality = results_folder.joinpath('results_image_quality.png')
             mi.Utilities().combine_images_vertically([plot_name_original_image, plot_name_histogram], path_image_quality, delete_originals=True)
+            caption = list_images_names[selected_image] + '    Rejected : Low quality'
             list_image_paths_for_pdf.append(path_image_quality)
-            list_quality_text.append(list_images_names[selected_image] + '    Rejected : Low quality')
+            list_quality_text.append(caption)
+            pdf_page_entries.append((caption, path_image_quality))
             list_tracking_success.append(False)
         else:            
             # particle tracking (pass 3D LoG threshold via reference_threshold)
@@ -203,7 +211,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                 # plot crops
                 normalize_each_particle = True 
                 if PLOT_FILTERED_IMAGES:
-                    filtered_image = mi.Utilities().gaussian_laplace_filter_image(image_TZYXC,list_psfs,list_voxels)
+                    filtered_image = mi.Utilities().gaussian_laplace_filter_image(image_TZYXC, eff_psfs, list_voxels)
                     croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=filtered_image, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
                 else:
                     croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=image_TZYXC, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
@@ -225,10 +233,12 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                         f"Folding flag count ({len(flag_vector)}) does not match evaluated crop count ({number_of_detected_particles_ch1})."
                     )
                 if number_of_detected_particles_ch1 == 0 or number_of_detected_particles_ch1 < MIN_SPOTS_FOR_BACKGROUND:
-                    list_quality_text.append(list_images_names[selected_image] + '    Rejected : less than ' + str(MIN_SPOTS_FOR_BACKGROUND)+ ' spots detected')
+                    scene_caption = list_images_names[selected_image] + '    Rejected : less than ' + str(MIN_SPOTS_FOR_BACKGROUND)+ ' spots detected'
+                    list_quality_text.append(scene_caption)
                     list_tracking_success.append(False)
                 else:
-                    list_quality_text.append(list_images_names[selected_image] + '    Accepted')
+                    scene_caption = list_images_names[selected_image] + '    Accepted'
+                    list_quality_text.append(scene_caption)
                     list_tracking_success.append(True)
                     particles_above_threshold = np.sum(flag_vector) 
                     efficiency = particles_above_threshold / number_of_detected_particles_ch1
@@ -239,7 +249,8 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     df_folding_efficiency = pd.DataFrame({'Series': list_images_names[selected_image],'cell_index': np.array([selected_image]),
                                                         'spots_ch1':number_of_detected_particles_ch1, 
                                                         'spots_ch0_above_ts':particles_above_threshold,
-                                                        'ts_int_ch1': thr_val, 
+                                                        'ts_int_ch1': np.round(thr_val, 2),
+                                                        'ts_log_ch1': np.round(thr_log, 4),
                                                         'ts_snr': SNR_SELECTION_FOR_CHANNEL_0,
                                                         'mean_snr_ch0':np.round(mean_snr_fold,2),'mean_snr_ch1':np.round(mean_snr_track,2),
                                                         'median_int_ch0': np.round(med_int_fold,2), 'median_int_ch1': np.round(med_int_track,2),
@@ -257,6 +268,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                 mi.Utilities().combine_images_vertically([plot_name_original_image,plot_name_original_image_spots, plot_name_histogram,plot_name_snr], results_folder.joinpath('results_image_quality_processed.png'), delete_originals=True)
                 mi.Utilities().combine_images_vertically([results_folder.joinpath('results_image_quality_processed.png'), results_folder.joinpath('results_quantification.png')], path_quantification_image, delete_originals=True)
                 list_image_paths_for_pdf.append(path_quantification_image)
+                pdf_page_entries.append((scene_caption, path_quantification_image))
     #  concatenate the final dataframes with the results
     if not list_results_df:
         return pd.DataFrame()
@@ -294,10 +306,10 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         pdf = FPDF()
         pdf.set_auto_page_break(auto=True, margin=15)
         pdf.set_font("Arial", size=12)
-        for i, image_path in enumerate(list_image_paths_for_pdf):
+        for caption_text, image_path in pdf_page_entries:
             pdf.add_page()
             pdf.set_xy(10, 10)
-            safe_quality = str(list_quality_text[i]).encode('latin-1', errors='replace').decode('latin-1')
+            safe_quality = str(caption_text).encode('latin-1', errors='replace').decode('latin-1')
             pdf.cell(0, 10, safe_quality, 0, 1, 'L')
             if low_quality_pdf:
                 with Image.open(image_path) as img:
@@ -347,6 +359,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         list_quality_text = list_quality_text,
         maximum_spots_cluster = maximum_spots_cluster,
         ml_threshold = ml_threshold,
-        use_ml_for_spot_clasification = use_ml_for_spot_clasification)
+        use_ml_for_spot_clasification = use_ml_for_spot_clasification,
+        list_psfs = eff_psfs)
 
     return df_quantification

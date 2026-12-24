@@ -2362,3 +2362,210 @@ def test_audit_regressions_crop_cancel_scene_fail_reg_and_verify(
     assert np.isfinite(win.verify_distance_values[0])
     assert not np.isfinite(win.verify_distance_values[1])
 
+
+def test_round2_audit_gui_registration_acf_slider_tree_and_masks(
+    design_window, tmp_path, monkeypatch
+):
+    """Regressions for Round-2 GUI fixes (R2-BUG-02, 06, 07, 12, 13, 14, 15, 16, 17, 19, 28 + CCF sibling)."""
+    from unittest.mock import patch
+    import tifffile
+    from PyQt5.QtWidgets import QFileDialog, QMessageBox, QTreeWidgetItem
+    from PyQt5.QtCore import Qt
+    from microlive import microscopy as mi
+
+    win = design_window
+    warnings_seen = []
+    questions_seen = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: warnings_seen.append(a[1] if len(a) > 1 else ""))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **kw: warnings_seen.append(a[1] if len(a) > 1 else ""))
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *a, **kw: (questions_seen.append(a[1] if len(a) > 1 else ""), QMessageBox.No)[1],
+    )
+
+    # R2-BUG-06 & 07: perform_registration_btn runs cleanly; remove_registration_btn prompts and respects No
+    rng = np.random.default_rng(0)
+    reg_vol = rng.uniform(50.0, 150.0, size=(5, 1, 64, 64, 2)).astype(np.float32)
+    reg_vol[:, 0, 28:36, 28:36, :] += 500.0
+    win.image_stack = reg_vol
+    win.total_frames = 5
+    win.number_color_channels = 2
+    win.current_channel = 0
+    win.current_frame = 0
+    win.voxel_yx_nm = 130.0
+    win.voxel_z_nm = 300.0
+    win.time_interval_value = 1.0
+    win.channel_names = ["Ch 0", "Ch 1"]
+    win.registration_roi = (10, 54, 10, 54)
+    win.registered_image = None
+    win.perform_registration_btn.click()
+    assert win.registered_image is not None
+    assert not warnings_seen
+
+    win.segmentation_mask = np.ones((64, 64), dtype=np.uint16)
+    questions_seen.clear()
+    win.remove_registration_btn.click()
+    assert questions_seen == ["Remove Registration"]
+    assert win.segmentation_mask is not None
+    assert win.registered_image is not None
+
+    # R2-BUG-12: dragging threshold_slider to 0 on uint16 emits no "Threshold Required" modal
+    win.image_stack = np.clip(reg_vol, 0, 65535).astype(np.uint16)
+    win.registered_image = None
+    win.corrected_image = None
+    win.update_threshold_histogram()
+    warnings_seen.clear()
+    win.update_threshold_value(50)
+    win.update_threshold_value(0)
+    assert "Threshold Required" not in warnings_seen
+
+    # R2-BUG-13: channel restore on signed float32 preserves _threshold_slider_offset
+    signed_vol = np.linspace(-80.0, 80.0, 2 * 1 * 32 * 32 * 2, dtype=np.float32).reshape(2, 1, 32, 32, 2)
+    win.image_stack = signed_vol
+    win.total_frames = 2
+    if hasattr(win, "z_slider_display"):
+        win.z_slider_display.setMaximum(0)
+        win.z_slider_display.setValue(0)
+    if hasattr(win, "z_slider_tracking"):
+        win.z_slider_tracking.setMaximum(0)
+        win.z_slider_tracking.setValue(0)
+    win.tracking_thresholds = {0: 30.0}
+    win.current_channel = 1
+    win.update_threshold_histogram()
+    win.update_channel(0)
+    assert win.user_selected_threshold == pytest.approx(30.0)
+    expected_pos = int(np.clip(round((30.0 - win._threshold_slider_offset) / win._threshold_slider_scale),
+                               win.threshold_slider.minimum(), win.threshold_slider.maximum()))
+    assert abs(win.threshold_slider.value() - expected_pos) <= 1
+
+    # R2-BUG-02 + missed siblings: per-cell ACF respects SNR gate, does not mutate index_max, CCF forwards multi_tau
+    rows = []
+    for pid in range(10):
+        snr_val = 5.0 if pid < 5 else 0.5
+        for t in range(25):
+            rows.append({
+                "image_id": 0, "cell_id": 1, "spot_type": 0, "particle": pid, "unique_particle": f"1_0_{pid}",
+                "frame": t, "x": 20.0, "y": 20.0, "z": 0.0,
+                "spot_int_ch_0": float(100.0 + 10.0 * np.sin(t / 2.0) + rng.normal(0, 1)),
+                "spot_int_ch_1": float(80.0 + 8.0 * np.cos(t / 2.0) + rng.normal(0, 1)),
+                "snr_ch_0": snr_val, "snr_ch_1": snr_val,
+            })
+    win.df_tracking = pd.DataFrame(rows)
+    win.has_tracked = True
+    win.number_color_channels = 2
+    win.total_frames = 25
+    win.time_interval_value = 0.5
+    win.min_percentage_data_in_trajectory = 0.5
+    win.snr_threshold_for_acf_value = 2.0
+    if hasattr(win, "correlation_tracking_channel_combo"):
+        win.correlation_tracking_channel_combo.clear()
+        win.correlation_tracking_channel_combo.addItem("Ch 0", 0)
+        win.correlation_tracking_channel_combo.setCurrentIndex(0)
+    win.create_correlation_channel_checkboxes()
+    for i, cb in enumerate(win.channel_checkboxes):
+        cb.setChecked(i == 0)
+    win.auto_corr_radio.setChecked(True)
+    win.compute_correlations()
+    assert len(win.correlation_results) == 1
+    assert win.correlation_results[0]["n_trajectories"] == 5
+
+    # CCF forwards multi_tau & start_lag
+    seen_ccf = {}
+    orig_init = mi.Correlation.__init__
+    def _spy_init(self, *args, **kwargs):
+        seen_ccf.update(kwargs)
+        return orig_init(self, *args, **kwargs)
+
+    win.cross_corr_radio.setChecked(True)
+    if hasattr(win, "multiTauCheck"):
+        win.multiTauCheck.setChecked(True)
+    for i, cb in enumerate(win.channel_checkboxes):
+        cb.setChecked(i in (0, 1))
+    with patch.object(mi.Correlation, "__init__", _spy_init):
+        win.compute_correlations()
+    assert seen_ccf.get("multi_tau") is True
+    assert "start_lag" in seen_ccf
+
+    # R2-BUG-14 & 28: single load per LIF click & selection restore on cancel
+    load_calls = []
+    monkeypatch.setattr(win, "load_lif_image", lambda fp, idx: (load_calls.append((fp, idx)), "cancelled")[1])
+    win.image_tree.clear()
+    it0 = QTreeWidgetItem(win.image_tree)
+    it0.setText(0, "scene0")
+    it0.setData(0, Qt.UserRole, {"file": str(tmp_path / "a.lif"), "index": 0})
+    it1 = QTreeWidgetItem(win.image_tree)
+    it1.setText(0, "scene1")
+    it1.setData(0, Qt.UserRole, {"file": str(tmp_path / "a.lif"), "index": 1})
+    prev_block = win.image_tree.blockSignals(True)
+    win.image_tree.setCurrentItem(it0)
+    win.image_tree.blockSignals(prev_block)
+    win.image_tree.setCurrentItem(it1)
+    win.on_tree_item_clicked(it1, 0)
+    assert len(load_calls) == 1
+    assert win.image_tree.currentItem() is it0
+
+    # R2-BUG-15 & 17: _invalidate_colocalization_results preserves ml_threshold_input; N/A nm label
+    win.ml_threshold_input.setValue(0.73)
+    win.distance_coloc_results = {"dummy": True}
+    win._invalidate_colocalization_results()
+    assert win.distance_coloc_results is None
+    assert win.ml_threshold_input.value() == pytest.approx(0.73)
+
+    win.voxel_yx_nm = None
+    win.update_distance_nm_label()
+    assert win.dist_nm_label.text() == "= N/A nm"
+
+    # R2-BUG-16: compute_colocalization resolves provenance from tracking_ch, not ch1
+    resolved_chs = []
+    win.tracking_parameters_per_channel = {
+        0: {"actual_image_source": "original", "use_maximum_projection": True},
+        1: {"actual_image_source": "registered", "use_maximum_projection": True},
+    }
+    win.channel_combo_box_1.clear()
+    win.channel_combo_box_2.clear()
+    win.channel_combo_box_1.addItem("Ch 0", 0)
+    win.channel_combo_box_1.addItem("Ch 1", 1)
+    win.channel_combo_box_2.addItem("Ch 0", 0)
+    win.channel_combo_box_2.addItem("Ch 1", 1)
+    win.channel_combo_box_1.setCurrentIndex(1)
+    win.channel_combo_box_2.setCurrentIndex(0)
+    win.colocalization_tracking_channel_combo.clear()
+    win.colocalization_tracking_channel_combo.addItem("Ch 0", 0)
+    win.colocalization_tracking_channel_combo.setCurrentIndex(0)
+    win.has_tracked = True
+    win.df_tracking = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 0, "frame": 0, "z": 0, "y": 16, "x": 16}
+    ])
+    monkeypatch.setattr(
+        win, "_resolve_tracked_channel_image_source",
+        lambda ch: (resolved_chs.append(ch), (None, False))[1],
+    )
+    win.compute_colocalization()
+    assert resolved_chs == [0]
+
+    # R2-BUG-19: importing cytosol (label=2) and nucleus (label=9) synchronizes nucleus label to 2
+    win.image_stack = np.zeros((2, 1, 20, 20, 2), dtype=np.uint16)
+    cyto_path = tmp_path / "cyto_mask.tif"
+    nuc_path = tmp_path / "nuc_mask.tif"
+    c_arr = np.zeros((20, 20), dtype=np.int32)
+    c_arr[4:16, 4:16] = 2
+    n_arr = np.zeros((20, 20), dtype=np.int32)
+    n_arr[7:13, 7:13] = 9
+    tifffile.imwrite(cyto_path, c_arr)
+    tifffile.imwrite(nuc_path, n_arr)
+    win.cellpose_masks_cyto = None
+    win.cellpose_masks_nuc = None
+    win.cellpose_masks_cyto_tyx = None
+    win.cellpose_masks_nuc_tyx = None
+    win.use_tyx_masks = False
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: (str(cyto_path), ""))
+    win.import_mask_from_tiff("cytosol")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: (str(nuc_path), ""))
+    win.import_mask_from_tiff("nucleus")
+    assert set(np.unique(win.cellpose_masks_cyto)) == {0, 2}
+    assert set(np.unique(win.cellpose_masks_nuc)) == {0, 2}
+    if hasattr(win, "_correlation_recompute_timer") and win._correlation_recompute_timer is not None:
+        win._correlation_recompute_timer.stop()
+
+
