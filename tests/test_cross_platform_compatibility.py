@@ -242,3 +242,47 @@ def test_launchers_and_packaging_invariants():
         "icon_micro.png",
     ):
         assert asset in pyproject
+
+
+def test_model_downloader_enforces_https_and_sha256(tmp_path, monkeypatch):
+    """Model downloader must require HTTPS, never disable TLS, and verify SHA-256."""
+    import hashlib
+    import io
+    from microlive.utils import model_downloader
+
+    src = (REPO_ROOT / "microlive" / "utils" / "model_downloader.py").read_text(encoding="utf-8")
+    assert "CERT_NONE" not in src
+    assert "check_hostname = False" not in src
+
+    dst = tmp_path / "synthetic_model.bin"
+    with pytest.raises(ValueError, match="HTTPS required"):
+        model_downloader.download_url_to_file("http://example.com/model", str(dst), progress=False)
+    with pytest.raises(ValueError, match="HTTPS required"):
+        model_downloader.download_url_to_file("file:///etc/passwd", str(dst), progress=False)
+
+    payload = b"synthetic_weights_" * 64
+    good_sha = hashlib.sha256(payload).hexdigest()
+
+    class _FakeResponse(io.BytesIO):
+        def info(self):
+            class _Headers:
+                def get_all(self, name):
+                    return [str(len(payload))] if name == "Content-Length" else None
+            return _Headers()
+
+        def close(self):
+            super().close()
+
+    monkeypatch.setattr(model_downloader, "urlopen", lambda *a, **kw: _FakeResponse(payload))
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        model_downloader.download_url_to_file(
+            "https://example.com/model", str(dst), progress=False, expected_sha256="0" * 64
+        )
+    assert not dst.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr(model_downloader, "urlopen", lambda *a, **kw: _FakeResponse(payload))
+    model_downloader.download_url_to_file(
+        "https://example.com/model", str(dst), progress=False, expected_sha256=good_sha
+    )
+    assert dst.read_bytes() == payload

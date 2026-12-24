@@ -12,9 +12,11 @@ to avoid repeated downloads.
 import os
 import ssl
 import shutil
+import hashlib
 import tempfile
 import logging
 from pathlib import Path
+from urllib.parse import urlparse
 from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
 
@@ -32,6 +34,11 @@ MODEL_URLS = {
     "frap_nuclei": f"{_GITHUB_RAW_BASE}/modeling/cellpose_models/cellpose_models/FRAP_nuclei_model/models/cellpose_1728581750.581418",
 }
 
+# Pinned SHA-256 checksums for integrity verification of downloaded models
+MODEL_SHA256 = {
+    "frap_nuclei": "f6860161fb87208c4cf684a41abddb5a17d766060a4a1c0ac0a1d2fb411db2dc",
+}
+
 # Local cache directory (similar to Cellpose's ~/.cellpose/models/)
 _MODEL_DIR_ENV = os.environ.get("MICROLIVE_LOCAL_MODELS_PATH")
 _MODEL_DIR_DEFAULT = Path.home() / ".microlive" / "models"
@@ -42,31 +49,51 @@ MODEL_DIR = Path(_MODEL_DIR_ENV).expanduser() if _MODEL_DIR_ENV else _MODEL_DIR_
 # Download Utilities (adapted from Cellpose)
 # =============================================================================
 
-def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
+def _compute_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest for a local file using streaming reads."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def download_url_to_file(
+    url: str, dst: str, progress: bool = True, expected_sha256: str = None
+) -> None:
     """
-    Download object at the given URL to a local path.
-    
+    Download object at the given HTTPS URL to a local path with optional SHA-256 check.
+
     Adapted from Cellpose/torch implementation for robustness.
-    
+
     Args:
-        url: URL of the object to download.
+        url: HTTPS URL of the object to download.
         dst: Full path where object will be saved.
         progress: Whether to display a progress bar. Default: True.
-    
+        expected_sha256: Optional expected SHA-256 hex digest.
+
     Raises:
+        ValueError: If URL scheme is not HTTPS or SHA-256 checksum does not match.
         HTTPError: If the server returns an error status.
-        URLError: If the URL cannot be reached.
+        URLError: If the URL cannot be reached or TLS verification fails.
     """
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"Refusing insecure model download URL (HTTPS required): {url}")
+
     try:
         from tqdm import tqdm
         HAS_TQDM = True
     except ImportError:
         HAS_TQDM = False
         progress = False
-    
+
     file_size = None
-    
-    # Verify HTTPS certificates by default; only fall back if verification fails.
+
+    # Always verify HTTPS certificates; never fall back to unverified TLS.
     try:
         import certifi
         ssl_context = ssl.create_default_context(cafile=certifi.where())
@@ -77,37 +104,28 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
     try:
         u = urlopen(url, context=ssl_context)
     except URLError as e:
-        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
-            logger.warning("SSL certificate verification failed; retrying with unverified context.")
-            unverified = ssl.create_default_context()
-            unverified.check_hostname = False
-            unverified.verify_mode = ssl.CERT_NONE
-            try:
-                u = urlopen(url, context=unverified)
-            except URLError as e2:
-                raise URLError(f"Failed to connect to {url}: {e2}")
-        else:
-            raise URLError(f"Failed to connect to {url}: {e}")
-    
+        raise URLError(f"Failed to connect securely to {url}: {e}")
+
     f = None
+    hasher = hashlib.sha256()
     try:
         meta = u.info()
         if hasattr(meta, "getheaders"):
             content_length = meta.getheaders("Content-Length")
         else:
             content_length = meta.get_all("Content-Length")
-        
+
         if content_length is not None and len(content_length) > 0:
             file_size = int(content_length[0])
-        
-        # Save to temp file first, then move (atomic operation)
+
+        # Save to temp file first, verify checksum, then atomically replace dst
         dst = os.path.expanduser(dst)
         dst_dir = os.path.dirname(dst)
         os.makedirs(dst_dir, exist_ok=True)
-        
+
         f = tempfile.NamedTemporaryFile(delete=False, dir=dst_dir)
         if HAS_TQDM and progress:
-            with tqdm(total=file_size, disable=not progress, unit="B", 
+            with tqdm(total=file_size, disable=not progress, unit="B",
                       unit_scale=True, unit_divisor=1024,
                       desc=f"Downloading {Path(dst).name}") as pbar:
                 while True:
@@ -115,24 +133,40 @@ def download_url_to_file(url: str, dst: str, progress: bool = True) -> None:
                     if len(buffer) == 0:
                         break
                     f.write(buffer)
+                    hasher.update(buffer)
                     pbar.update(len(buffer))
         else:
-            # Simple download without progress bar
             while True:
                 buffer = u.read(8192)
                 if len(buffer) == 0:
                     break
                 f.write(buffer)
-        
+                hasher.update(buffer)
+
         f.close()
+        if expected_sha256 is not None:
+            actual_sha256 = hasher.hexdigest()
+            if actual_sha256.lower() != expected_sha256.lower():
+                if os.path.exists(f.name):
+                    os.remove(f.name)
+                raise ValueError(
+                    f"SHA-256 checksum mismatch for {url}: "
+                    f"expected {expected_sha256}, got {actual_sha256}"
+                )
         os.replace(f.name, dst)
         logger.info(f"Successfully downloaded model to {dst}")
-        
-    except Exception as e:
-        if f is not None:
+
+    except (ValueError, URLError, HTTPError):
+        if f is not None and not f.closed:
             f.close()
-            if os.path.exists(f.name):
-                os.remove(f.name)
+        if f is not None and os.path.exists(f.name):
+            os.remove(f.name)
+        raise
+    except Exception as e:
+        if f is not None and not f.closed:
+            f.close()
+        if f is not None and os.path.exists(f.name):
+            os.remove(f.name)
         raise RuntimeError(f"Download failed: {e}")
     finally:
         if u is not None:
@@ -204,13 +238,22 @@ def cache_model(model_name: str, force_download: bool = False) -> str:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     cached_file = get_cached_model_path(model_name)
     
-    if not cached_file.exists() or force_download:
+    if (
+        not cached_file.exists()
+        or force_download
+        or (model_name in MODEL_SHA256 and not verify_model_integrity(model_name))
+    ):
         url = MODEL_URLS[model_name]
         logger.info(f"Downloading model '{model_name}' from {url}")
         print(f"Downloading MicroLive model '{model_name}' (first time only)...")
-        
+
         try:
-            download_url_to_file(url, str(cached_file), progress=True)
+            download_url_to_file(
+                url,
+                str(cached_file),
+                progress=True,
+                expected_sha256=MODEL_SHA256.get(model_name),
+            )
         except (HTTPError, URLError) as e:
             raise RuntimeError(
                 f"Failed to download model '{model_name}' from GitHub. "
@@ -256,24 +299,33 @@ def get_frap_nuclei_model_path() -> str:
 
 def verify_model_integrity(model_name: str) -> bool:
     """
-    Verify that a cached model file exists and has non-zero size.
-    
+    Verify that a cached model file exists, has valid size, and matches pinned SHA-256.
+
     Args:
         model_name: Name of the model to verify.
-        
+
     Returns:
-        True if the model file exists and is valid.
+        True if the model file exists and passes size/checksum checks.
     """
     model_path = get_cached_model_path(model_name)
     if not model_path.exists():
         return False
-    
+
     # Check file size (should be > 1MB for a real model)
     size_bytes = model_path.stat().st_size
     if size_bytes < 1_000_000:
         logger.warning(f"Model file seems too small ({size_bytes} bytes): {model_path}")
         return False
-    
+
+    expected = MODEL_SHA256.get(model_name)
+    if expected is not None:
+        actual = _compute_sha256(model_path)
+        if actual.lower() != expected.lower():
+            logger.warning(
+                f"Model SHA-256 mismatch for '{model_name}': expected {expected}, got {actual}"
+            )
+            return False
+
     return True
 
 
