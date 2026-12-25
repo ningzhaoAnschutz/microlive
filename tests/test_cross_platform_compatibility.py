@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -442,6 +443,9 @@ def test_wave_d_scripts_and_helpers_regressions(tmp_path):
             yres = tags["YResolution"].value
             assert (xres[0] / xres[1]) == pytest.approx(5.0)
             assert (yres[0] / yres[1]) == pytest.approx(5.0)
+            assert int(tags["ResolutionUnit"].value) == 1  # NONE
+            ij_meta = tif.imagej_metadata or {}
+            assert ij_meta.get("unit") == "um"
 
         cmap = frap_utils._get_colormap("Greens")
         assert len(cmap(0.5)) == 4
@@ -523,4 +527,319 @@ def test_wave_d_scripts_and_helpers_regressions(tmp_path):
     finally:
         if added_root and repo_str in sys.path:
             sys.path.remove(repo_str)
+
+
+def test_audit_8917da0_scripts_and_tasep_regressions(tmp_path):
+    """Regressions for Audit 8917da0 scripts, provenance, exporters, FRAP utils, and TASEP fixes."""
+    import hashlib
+    import tifffile
+    from microlive.utils import model_downloader
+
+    def _load_module_from_path(name, path):
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    repo_str = str(REPO_ROOT)
+    added_root = repo_str not in sys.path
+    if added_root:
+        sys.path.insert(0, repo_str)
+    try:
+        # #32: download_url_to_file writes durable .provenance.json sidecar
+        dst = tmp_path / "weights.pt"
+        payload = b"synthetic-weights-bytes"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        class _OkStream:
+            def __init__(self):
+                self.done = False
+
+            def info(self):
+                return SimpleNamespace(get_all=lambda _k: None)
+
+            def read(self, _n):
+                if self.done:
+                    return b""
+                self.done = True
+                return payload
+
+            def close(self):
+                pass
+
+        with patch.object(model_downloader, "urlopen", return_value=_OkStream()):
+            model_downloader.download_url_to_file(
+                "https://example.invalid/weights.pt", dst, expected_sha256=expected_sha, progress=False
+            )
+        prov_path = Path(f"{dst}.provenance.json")
+        assert prov_path.exists()
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        assert prov["sha256"] == expected_sha and prov["expected_sha256"] == expected_sha
+
+        # #01 & #12: export_lif_data _copy_with_max_projection, TimeIncrement<=0 omitted, scalebar guard
+        export_lif = _load_module_from_path(
+            "_audit_export_lif", REPO_ROOT / "notebooks" / "export_data" / "export_lif_data.py"
+        )
+        tzyx_src = tmp_path / "tzyx.ome.tif"
+        tzyx_dst = tmp_path / "tzyx_max.ome.tif"
+        arr_tzyx = np.zeros((2, 3, 8, 10), dtype=np.uint16)
+        arr_tzyx[:, 2, 3, 4] = 777
+        tifffile.imwrite(
+            str(tzyx_src), arr_tzyx, ome=True,
+            metadata={"axes": "TZYX", "PhysicalSizeX": 0.13, "PhysicalSizeY": 0.13, "PhysicalSizeZ": 0.30},
+        )
+        export_lif._copy_with_max_projection(tzyx_src, tzyx_dst)
+        with tifffile.TiffFile(str(tzyx_dst)) as tif:
+            out_arr = tif.asarray()
+            assert out_arr.shape == (2, 8, 10) and int(out_arr[0, 3, 4]) == 777
+            assert "SizeZ=\"1\"" in (tif.ome_metadata or "")
+
+        tzcyx_src = tmp_path / "tzcyx.ome.tif"
+        tzcyx_dst = tmp_path / "tzcyx_max.ome.tif"
+        arr_tzcyx = np.zeros((2, 3, 2, 8, 10), dtype=np.uint16)
+        arr_tzcyx[:, 1, 1, 2, 3] = 555
+        tifffile.imwrite(str(tzcyx_src), arr_tzcyx, ome=True, metadata={"axes": "TZCYX"})
+        export_lif._copy_with_max_projection(tzcyx_src, tzcyx_dst)
+        with tifffile.TiffFile(str(tzcyx_dst)) as tif:
+            out_tzcyx = tif.asarray()
+            assert out_tzcyx.shape == (2, 2, 8, 10) and int(out_tzcyx[0, 1, 2, 3]) == 555
+
+        no_z_src = tmp_path / "tyx.ome.tif"
+        no_z_dst = tmp_path / "tyx_copy.ome.tif"
+        arr_tyx = np.arange(48, dtype=np.uint16).reshape(2, 4, 6)
+        tifffile.imwrite(str(no_z_src), arr_tyx, ome=True, metadata={"axes": "TYX"})
+        export_lif._copy_with_max_projection(no_z_src, no_z_dst)
+        assert np.array_equal(tifffile.imread(str(no_z_dst)), arr_tyx)
+
+        dt0_tif = tmp_path / "dt0.ome.tif"
+        export_lif.export_ome_tif(
+            np.zeros((2, 1, 8, 8, 1), dtype=np.uint16), dt0_tif,
+            voxel_yx_nm=130.0, voxel_z_nm=300.0, time_interval=0.0,
+            bit_depth=16, channel_names=["Ch0"], max_projection=True,
+        )
+        with tifffile.TiffFile(str(dt0_tif)) as tif:
+            assert "TimeIncrement=" not in (tif.ome_metadata or "")
+
+        with pytest.raises(ValueError, match="voxel_yx_nm"):
+            export_lif.export_avi(
+                np.zeros((2, 1, 8, 8, 1), dtype=np.uint16),
+                tmp_path / "no_cal.avi",
+                voxel_yx_nm=None,
+                time_interval=1.0,
+                show_timestamp=False,
+                show_scalebar=True,
+            )
+
+        montage_mod = _load_module_from_path(
+            "_audit_montage", REPO_ROOT / "notebooks" / "export_data" / "montage.py"
+        )
+        with pytest.raises(ValueError, match="voxel_yx_nm"):
+            montage_mod._render_single_frame(
+                np.zeros((1, 8, 8, 1), dtype=np.uint16), 0, [0], ["gray"],
+                ["Ch0"], 1, None, 1.0, True, False,
+                [0.0], [100.0], 0.0, 0.0, 4.0, 4.0, 100,
+            )
+
+        # #02, #06, #18, #34: frap_utilities spacing metadata, strict loading, plot_mean_trajectories_all, shift_for_top
+        frap_utils = _load_module_from_path(
+            "_audit_frap_utilities", REPO_ROOT / "notebooks" / "FRAP_examples" / "frap_utilities.py"
+        )
+        frap_3d = tmp_path / "frap_3d.tif"
+        frap_utils.save_image_as_tiff(
+            np.zeros((1, 3, 8, 10, 1), dtype=np.uint16), frap_3d,
+            pixel_xy_um=0.2, voxel_z_um=0.30,
+        )
+        with tifffile.TiffFile(str(frap_3d)) as tif:
+            ij = tif.imagej_metadata or {}
+            assert ij.get("unit") == "um" and ij.get("spacing") == pytest.approx(0.30)
+
+        amb_root = tmp_path / "amb_frap"
+        amb_sub = amb_root / "condA_condB"
+        amb_sub.mkdir(parents=True)
+        pd.DataFrame({"frame": [0], "mean_roi_frap": [1.0], "image_name": ["c1"]}).to_csv(
+            amb_sub / "df_data.csv", index=False
+        )
+        with pytest.raises(ValueError, match="multiple|ambiguous|Ambiguous"):
+            frap_utils.load_frap_datasets(
+                amb_root, {"condA": ["condA"], "condB": ["condB"]}, ["condA", "condB"],
+                apply_quality_check=False,
+            )
+
+        dup_root = tmp_path / "dup_frap"
+        dup_sub = dup_root / "only_condA"
+        dup_sub.mkdir(parents=True)
+        for fn in ("a.csv", "b.csv"):
+            pd.DataFrame({"frame": [0], "mean_roi_frap": [1.0], "image_name": ["c1"]}).to_csv(
+                dup_sub / fn, index=False
+            )
+        with pytest.raises(ValueError, match="Multiple|multiple|eligible"):
+            frap_utils.load_frap_datasets(
+                dup_root, {"condA": ["condA"]}, ["condA"], apply_quality_check=False
+            )
+
+        import matplotlib.pyplot as plt
+        df_plot = pd.DataFrame({
+            "frame": [0, 1, 2, 0, 1, 2],
+            "mean_roi_frap": [1.0, 0.3, 0.7, 1.0, 0.4, 0.8],
+            "dataset_type": ["A", "A", "A", "A", "A", "A"],
+            "cell_id": ["c1", "c1", "c1", "c2", "c2", "c2"],
+            "subfolder_id": ["s1", "s1", "s1", "s1", "s1", "s1"],
+            "image_name": ["c1", "c1", "c1", "c2", "c2", "c2"],
+        })
+        with patch.object(plt, "show"):
+            frap_utils.plot_mean_trajectories_all(
+                df_plot, selected_datasets=["A"], selected_field="mean_roi_frap",
+                apply_quality_check=False, apply_min_max_normalization=False,
+                results_folder=tmp_path,
+            )
+        plt.close("all")
+
+        # #20: run_test_gui.generate_report tolerates missing Photobleaching/MSD keys without TypeError
+        sim_tests_dir = str(REPO_ROOT / "simulations" / "tests")
+        added_sim_tests = sim_tests_dir not in sys.path
+        if added_sim_tests:
+            sys.path.insert(0, sim_tests_dir)
+        try:
+            rtg = _load_module_from_path(
+                "_audit_rtg", REPO_ROOT / "simulations" / "tests" / "run_test_gui.py"
+            )
+        finally:
+            if added_sim_tests and sim_tests_dir in sys.path:
+                sys.path.remove(sim_tests_dir)
+        rep = rtg.generate_report(
+            {
+                "Photobleaching": {"passed": False, "missing_key": "k_decay"},
+                "MSD": {"passed": False, "error": "missing_data"},
+            },
+            tmp_path / "gui_rep.md",
+            {},
+        )
+        assert "k_decay" in rep and "MSD" in rep
+
+        # #07, #08/#39, #29, #30: TASEP_models direct local checks (no network)
+        tasep = _load_module_from_path(
+            "_audit_tasep", REPO_ROOT / "modeling" / "TASEP" / "TASEP_models.py"
+        )
+        with pytest.raises(ValueError, match="multiple of 3"):
+            tasep.compute_CAI("ATGGC")
+        with pytest.raises(ValueError, match="invalid nucleotide"):
+            tasep.compute_CAI("ATGNNN")
+        assert np.isnan(tasep.compute_CAI("ATGTGG", skip_start=True))
+        with pytest.raises(ValueError, match="finite"):
+            tasep.simulate_TASEP_SSA(ki=float("nan"), ke=1.0, gene_length=10, t_max=2.0, number_repetitions=1)
+        with pytest.raises(ValueError, match="constant_elongation_rate"):
+            tasep.simulate_TASEP_SSA(
+                ki=0.5, ke=np.ones(10), gene_length=10, t_max=2.0,
+                constant_elongation_rate=1.0, pause_location=2, pause_elongation_rate=0.1,
+                number_repetitions=1,
+            )
+        # Verify t=0 starts strictly empty (càdlàg) with scalar ke and pause_location=0 valid
+        _, list_occ_0, _, _ = tasep.simulate_TASEP_SSA(
+            ki=1.0, ke=2.0, gene_length=10, t_max=3.0, time_interval_in_seconds=1.0,
+            number_repetitions=2, pause_location=0, pause_elongation_rate=0.5,
+            n_jobs=1, fast_output=0,
+        )
+        assert len(list_occ_0) == 2
+        assert np.all(list_occ_0[0][:, 0] == 0.0) and np.all(list_occ_0[1][:, 0] == 0.0)
+
+        # #19: run_test.test_position_accuracy defines cytosol_2d without NameError on 3D masks
+        sim_tests_dir = str(REPO_ROOT / "simulations" / "tests")
+        added_sim_tests = sim_tests_dir not in sys.path
+        if added_sim_tests:
+            sys.path.insert(0, sim_tests_dir)
+        try:
+            rt_mod = _load_module_from_path(
+                "_audit_rt", REPO_ROOT / "simulations" / "tests" / "run_test.py"
+            )
+        finally:
+            if added_sim_tests and sim_tests_dir in sys.path:
+                sys.path.remove(sim_tests_dir)
+        m3d_cyto = np.ones((2, 16, 16), dtype=np.uint8)
+        m3d_nuc = np.zeros((2, 16, 16), dtype=np.uint8)
+        gt_min = pd.DataFrame({
+            "frame": [0, 1], "particle": [0, 0], "cell_id": [1, 1],
+            "ch": [0, 0], "spot_type": [0, 0], "x": [8.0, 8.2], "y": [8.0, 8.1], "z": [1.0, 1.0],
+        })
+        trk_min = pd.DataFrame({
+            "frame": [0, 1], "particle": [0, 0], "cell_id": [1, 1],
+            "x": [8.0, 8.2], "y": [8.0, 8.1], "z": [1.0, 1.0],
+        })
+        res_pos = rt_mod.test_position_accuracy(
+            np.zeros((2, 2, 16, 16, 1), dtype=np.uint16),
+            gt_min, (m3d_cyto, m3d_nuc),
+            {"image": {"voxel_size_z_nm": 300.0, "voxel_size_yx_nm": 130.0}},
+            df_tracked=trk_min,
+        )
+        assert res_pos["n_tracked"] == 2
+
+        # #26: run_filter_and_rename cleans staged TIF on AVI failure & removes stale manifest
+        rfr = _load_module_from_path(
+            "_audit_rfr", REPO_ROOT / "notebooks" / "export_data" / "run_filter_and_rename.py"
+        )
+        lif_dir = tmp_path / "rfr_lifs"
+        res_dir = tmp_path / "rfr_results"
+        out_base = tmp_path / "rfr_out"
+        lif_dir.mkdir()
+        rfr_scene_dir = res_dir / "results_sample_scene0"
+        rfr_scene_dir.mkdir(parents=True)
+        (rfr_scene_dir / "tracking_results.csv").write_text("frame,x,y\n0,1,1\n", encoding="utf-8")
+        (lif_dir / "sample.lif").write_bytes(b"fake")
+        tag_out = out_base / "tagA"
+        tag_out.mkdir(parents=True)
+        stale_manifest = tag_out / "export_manifest.csv"
+        stale_manifest.write_text("Seq\n1\n", encoding="utf-8")
+
+        class _FakeRfrLif:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def read(self):
+                return (None, ["scene0"], 0.13, 0.30, ["Ch0"], 1, [1.0], 16, None, None, None)
+
+            def get_scene_pixel_sizes_um(self, idx):
+                return (0.13, 0.30)
+
+            def read_scene(self, idx):
+                return np.zeros((2, 1, 8, 8, 1), dtype=np.uint16)
+
+        def _fake_export_tif(image_stack, out_path, **kwargs):
+            Path(out_path).write_bytes(b"staged-tif")
+
+        with (
+            patch.object(rfr.mi, "ReadLif", _FakeRfrLif),
+            patch.object(rfr, "export_ome_tif", side_effect=_fake_export_tif),
+            patch.object(rfr, "export_avi", side_effect=RuntimeError("avi boom")),
+        ):
+            kept, skipped, manifest = rfr._process_tag(
+                "tagA",
+                {"lif_folder": str(lif_dir), "results_folder": str(res_dir), "rename_prefix": "S"},
+                str(out_base),
+                start_index=1, zero_pad=3,
+                should_export_tif=True, should_export_video=True,
+                should_max_project=False, is_dry_run=False, video_options={},
+            )
+        assert kept == 0 and skipped == 1 and manifest is None
+        assert not stale_manifest.exists()
+        assert list(tag_out.rglob("*.ome.tif")) == []
+        assert list(tag_out.rglob("*.tmp*")) == []
+
+        # #34: plot_merged_image with ROI near top edge preserves crop without error
+        img_pm = np.zeros((2, 1, 40, 40, 2), dtype=np.uint16)
+        img_pm[:, :, 4:10, 18:24, :] = 500
+        m_pm = np.zeros((2, 40, 40), dtype=np.uint8)
+        m_pm[:, 2:12, 16:26] = 1
+        roi_pm = np.array([[20.0, 5.0], [20.0, 5.0]])
+        with patch.object(plt, "show"):
+            out_pm = frap_utils.plot_merged_image(
+                img_pm, roi_pm, length_kymograph_line=10,
+                cmap_list_imagej=["Greens", "Reds"],
+                masks_TXY=m_pm, min_size_image=32,
+                frame=0, results_folder=tmp_path,
+            )
+        plt.close("all")
+        assert Path(out_pm).exists()
+    finally:
+        if added_root and repo_str in sys.path:
+            sys.path.remove(repo_str)
+
 

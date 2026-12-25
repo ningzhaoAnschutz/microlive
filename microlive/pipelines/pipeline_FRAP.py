@@ -385,15 +385,23 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
                     max_overlap = overlap
                     selected_mask_id = label
             if selected_mask_id is None:
-                # Use the previous selected_mask_id or default to the first label
-                if step > 0:
+                # Never assign label 0 (background) as a nuclear mask.
+                if step > 0 and list_selected_mask_id[step - 1] != 0:
                     selected_mask_id = list_selected_mask_id[step - 1]
+                elif len(labels) > 0:
+                    selected_mask_id = labels[0]
                 else:
-                    selected_mask_id = labels[0] if len(labels) > 0 else 0
+                    raise ValueError(
+                        f"Segmentation failed: no nucleus mask detected at sampled frame {i}."
+                    )
             list_selected_mask_id.append(selected_mask_id)
-            selected_masks = masks == selected_mask_id
+            selected_masks = (masks == selected_mask_id) if selected_mask_id != 0 else np.zeros_like(masks, dtype=bool)
         # Dilate the selected mask
         selected_masks = binary_dilation(selected_masks, iterations=num_pixels_to_dilate).astype('int')
+        if np.sum(selected_masks) == 0:
+            raise ValueError(
+                f"Segmentation failed: selected nucleus mask is empty at sampled frame {i}."
+            )
         list_selected_masks.append(selected_masks)
     # Ensure selected nuclear masks persist if segmentation fails in a frame
     for idx, mask in enumerate(list_selected_masks):
@@ -478,34 +486,47 @@ def concatenate_images(list_images, list_names, convert_to_8bit=False, list_time
     Returns:
     tuple: Two lists containing the concatenated images and their corresponding names.
     """
-    # Reading the file names and extracting the scene and series
-    list_scenes = [name.split('/')[0] for name in list_names]
-    list_unique_scenes = list(set(list_scenes))
-    # sort list_unique_scenes
-    list_unique_scenes.sort()
+    # Group strictly by exact first path component and match exact phase tokens in the remainder
+    grouped = {}
+    for k, name in enumerate(list_names):
+        if '/' in name:
+            cell_id, remainder = name.split('/', 1)
+        else:
+            cell_id, remainder = name, name
+        grouped.setdefault(cell_id, []).append((k, remainder, name))
+
+    phase_pat = re.compile(r'(?<![A-Za-z0-9])(Pre|Pb1|Pb2)(?![A-Za-z0-9])')
     list_concatenated_images = []
     list_names_concatenated_images = []
     list_time_concatenated = []
-    for i, cell_id in enumerate(list_unique_scenes):
-        cell_pat = re.compile(rf'(?:^|[/_ -]){re.escape(str(cell_id))}(?:$|[/_ -])')
-        # find the index of list_names that match cell_id on a token boundary and contain 'Pre'
-        try:
-            index_pre = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pre' in name][0]
-        except IndexError:
+    for cell_id in sorted(grouped.keys()):
+        phase_indices = {}
+        for k, remainder, full_name in grouped[cell_id]:
+            matched_phases = phase_pat.findall(remainder)
+            if len(matched_phases) > 1:
+                raise ValueError(
+                    f"Ambiguous FRAP phase tokens {matched_phases} in scene '{full_name}' for cell '{cell_id}'."
+                )
+            if not matched_phases:
+                continue
+            phase = matched_phases[0]
+            if phase in phase_indices:
+                raise ValueError(
+                    f"Duplicate FRAP phase '{phase}' for cell '{cell_id}': "
+                    f"'{list_names[phase_indices[phase]]}' and '{full_name}'."
+                )
+            phase_indices[phase] = k
+
+        if 'Pre' not in phase_indices:
             logger.debug("Skipping cell_id=%s: missing 'Pre' scene", cell_id)
             continue
-        # find the index of list_names that match cell_id on a token boundary and contain 'Pb1'
-        try:
-            index_pb1 = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pb1' in name][0]
-        except IndexError:
+        if 'Pb1' not in phase_indices:
             logger.debug("Skipping cell_id=%s: missing 'Pb1' scene", cell_id)
             continue
 
-        # attempt to find second post-bleach ("Pb2"), but allow if missing
-        try:
-            index_pb2 = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pb2' in name][0]
-        except IndexError:
-            index_pb2 = None
+        index_pre = phase_indices['Pre']
+        index_pb1 = phase_indices['Pb1']
+        index_pb2 = phase_indices.get('Pb2')
 
         # build list of images to concatenate: always Pre and Pb1, add Pb2 if it exists
         images_to_concat = [list_images[index_pre], list_images[index_pb1]]

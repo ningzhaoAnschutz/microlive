@@ -68,7 +68,7 @@ CZI_SUFFIXES = {'.czi'}
 # Input loading
 # =============================================================================
 
-def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
+def load_images(data_path, input_axis_order, pixel_size_xy_nm=None, voxel_size_z_nm=None):
     """Load one or more images from a TIFF, LIF, CZI file, or folder.
 
     Args:
@@ -76,19 +76,22 @@ def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
             that contains any mix of these formats.
         input_axis_order: Axis order for TIFF inputs (e.g. ['Z', 'Y', 'X', 'C']).
             Ignored for LIF and CZI. Required for TIFF unless file is already TZYXC.
-        pixel_size_xy_nm: XY pixel size in nm (user-provided, authoritative for TIFF).
-        voxel_size_z_nm: Z voxel size in nm.
+        pixel_size_xy_nm: Optional explicit XY pixel size override in nm.
+        voxel_size_z_nm: Optional explicit Z voxel size override in nm.
 
     Returns:
         tuple: (images, names, pixel_xy_nm, voxel_z_nm, channel_names)
             - images: list of np.ndarray, each [T, Z, Y, X, C]
             - names: list of str, one per image
-            - pixel_xy_nm: float (from LIF/CZI metadata if available, else user-supplied)
+            - pixel_xy_nm: float (from explicit override or embedded metadata)
             - voxel_z_nm: float
             - channel_names: list[str] or None
     """
+    explicit_xy = pixel_size_xy_nm is not None
+    explicit_z = voxel_size_z_nm is not None
     images, names, pixel_xy_nm, voxel_z_nm, channel_names, _ = load_images_with_voxels(
-        data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+        data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm,
+        explicit_xy=explicit_xy, explicit_z=explicit_z,
     )
     return images, names, pixel_xy_nm, voxel_z_nm, channel_names
 
@@ -190,7 +193,8 @@ def load_images_with_voxels(
 
     if data_path.is_file() and data_path.suffix.lower() in TIFF_SUFFIXES:
         img, sc_vox = _load_single_tiff_with_voxels(
-            data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+            data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm,
+            explicit_xy=explicit_xy, explicit_z=explicit_z, require_z=require_z,
         )
         return [img], [data_path.stem], sc_vox[1], sc_vox[0], None, [sc_vox]
 
@@ -211,7 +215,8 @@ def load_images_with_voxels(
             base = f"{p.stem}_{p.suffix.lstrip('.').lower()}"
             if suf in TIFF_SUFFIXES:
                 img, sc_vox = _load_single_tiff_with_voxels(
-                    p, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
+                    p, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm,
+                    explicit_xy=explicit_xy, explicit_z=explicit_z, require_z=require_z,
                 )
                 images.append(img)
                 names.append(base)
@@ -237,25 +242,59 @@ def load_images_with_voxels(
     )
 
 
-def _load_single_tiff_with_voxels(tiff_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
-    """Read a TIFF and extract embedded OME voxel sizes when available."""
-    xy_nm = float(pixel_size_xy_nm)
-    z_nm = float(voxel_size_z_nm)
+def _load_single_tiff_with_voxels(
+    tiff_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm,
+    *, explicit_xy=False, explicit_z=False, require_z=True,
+):
+    """Read a TIFF and resolve [voxel_z_nm, pixel_xy_nm] with consistent override precedence."""
+    def _valid_pos(v):
+        return v is not None and np.isfinite(float(v)) and float(v) > 0
+
+    arr = None
+    meta = {}
     if input_axis_order is None:
         try:
             arr, meta = mi.ReadTif(
                 tiff_path, show_metadata=False, format='TZYXC'
             ).read_tiff(allow_unmapped_axes=False)
-            meta_xy = meta.get('voxel_x_nm')
-            meta_z = meta.get('voxel_z_nm')
-            if meta_xy is not None and np.isfinite(float(meta_xy)) and float(meta_xy) > 0:
-                xy_nm = float(meta_xy)
-            if meta_z is not None and np.isfinite(float(meta_z)) and float(meta_z) > 0:
-                z_nm = float(meta_z)
-            return arr, [z_nm, xy_nm]
-        except ValueError:
-            pass
-    arr = load_single_tiff(tiff_path, input_axis_order)
+        except ValueError as exc:
+            msg = str(exc).lower()
+            if 'axes' in msg or 'dimension' in msg or 'map' in msg:
+                arr = None
+                meta = {}
+            else:
+                raise
+    if arr is None:
+        arr = load_single_tiff(tiff_path, input_axis_order)
+
+    meta_xy = meta.get('voxel_x_nm')
+    meta_z = meta.get('voxel_z_nm')
+    if explicit_xy and _valid_pos(pixel_size_xy_nm):
+        xy_nm = float(pixel_size_xy_nm)
+    elif _valid_pos(meta_xy):
+        xy_nm = float(meta_xy)
+    elif _valid_pos(pixel_size_xy_nm):
+        xy_nm = float(pixel_size_xy_nm)
+    else:
+        raise ValueError(
+            f"Missing valid XY pixel size (nm) for TIFF '{tiff_path}'. "
+            "Provide pixel_size_xy_nm explicitly or embed OME PhysicalSizeX/Y."
+        )
+
+    needs_z = bool(require_z) and arr.ndim >= 2 and arr.shape[1] > 1
+    if explicit_z and _valid_pos(voxel_size_z_nm):
+        z_nm = float(voxel_size_z_nm)
+    elif _valid_pos(meta_z):
+        z_nm = float(meta_z)
+    elif _valid_pos(voxel_size_z_nm):
+        z_nm = float(voxel_size_z_nm)
+    elif needs_z:
+        raise ValueError(
+            f"Missing valid Z voxel size (nm) for 3D TIFF '{tiff_path}' (Z={arr.shape[1]}). "
+            "Provide voxel_size_z_nm explicitly or embed OME PhysicalSizeZ."
+        )
+    else:
+        z_nm = xy_nm
     return arr, [z_nm, xy_nm]
 
 

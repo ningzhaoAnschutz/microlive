@@ -23,35 +23,53 @@ from snapgene_reader import snapgene_file_to_seqrecord
 
 def download_human_genome_cds(human_genome_path):
     human_genome_path = Path(human_genome_path)
-    if not human_genome_path.exists():
-        print("human_genome_path does not exist. Downloading...")
-        human_genome_dir = human_genome_path.parent
-        human_genome_dir.mkdir(parents=True, exist_ok=True)
-        url = (
-            "ftp://ftp.ensembl.org/pub/release-108/fasta/"
-            "homo_sapiens/cds/Homo_sapiens.GRCh38.cds.all.fa.gz"
+    if human_genome_path.exists() and human_genome_path.stat().st_size > 0:
+        return
+    if human_genome_path.exists():
+        human_genome_path.unlink(missing_ok=True)
+    print("human_genome_path does not exist or is empty. Downloading...")
+    human_genome_dir = human_genome_path.parent
+    human_genome_dir.mkdir(parents=True, exist_ok=True)
+    url = (
+        "https://ftp.ensembl.org/pub/release-108/fasta/"
+        "homo_sapiens/cds/Homo_sapiens.GRCh38.cds.all.fa.gz"
+    )
+    gz_path = human_genome_dir / f".{human_genome_path.name}.gz.tmp"
+    fa_tmp = human_genome_dir / f".{human_genome_path.name}.tmp"
+    prov_path = Path(f"{human_genome_path}.provenance.json")
+    prov_tmp = Path(f"{prov_path}.tmp")
+    try:
+        urllib.request.urlretrieve(url, gz_path)
+        if not gz_path.exists() or gz_path.stat().st_size == 0:
+            raise RuntimeError(f"Downloaded empty archive from {url}")
+        raw_sha256 = hashlib.sha256(gz_path.read_bytes()).hexdigest()
+        with gzip.open(gz_path, "rb") as f_in, open(fa_tmp, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        if not fa_tmp.exists() or fa_tmp.stat().st_size == 0:
+            raise RuntimeError(f"Extracted empty CDS file from {url}")
+        with open(fa_tmp, "rb") as f_chk:
+            first_byte = f_chk.read(1)
+        if first_byte != b">":
+            raise RuntimeError(f"Extracted CDS file from {url} is not valid FASTA.")
+        extracted_sha256 = hashlib.sha256(fa_tmp.read_bytes()).hexdigest()
+        fa_tmp.replace(human_genome_path)
+        prov = {
+            "url": url,
+            "release": "ensembl-108",
+            "retrieved_utc": datetime.now(timezone.utc).isoformat(),
+            "raw_gz_sha256": raw_sha256,
+            "extracted_sha256": extracted_sha256,
+        }
+        prov_tmp.write_text(json.dumps(prov, indent=2), encoding="utf-8")
+        prov_tmp.replace(prov_path)
+        print(
+            f"Downloaded {url} on {prov['retrieved_utc']} "
+            f"(raw_gz_sha256={raw_sha256}, extracted_sha256={extracted_sha256})"
         )
-        gz_path = human_genome_dir / (human_genome_path.name + ".gz")
-        try:
-            urllib.request.urlretrieve(url, gz_path)
-            if not gz_path.exists() or gz_path.stat().st_size == 0:
-                raise RuntimeError(f"Downloaded empty archive from {url}")
-            with gzip.open(gz_path, "rb") as f_in, open(human_genome_path, "wb") as f_out:
-                shutil.copyfileobj(f_in, f_out)
-            if human_genome_path.stat().st_size == 0:
-                raise RuntimeError(f"Extracted empty CDS file from {url}")
-            sha256 = hashlib.sha256(human_genome_path.read_bytes()).hexdigest()
-            print(
-                f"Downloaded {url} on {datetime.now(timezone.utc).isoformat()} "
-                f"(sha256={sha256})"
-            )
-        except Exception:
-            if human_genome_path.exists():
-                human_genome_path.unlink(missing_ok=True)
-            raise
-        finally:
-            if gz_path.exists():
-                gz_path.unlink(missing_ok=True)
+    finally:
+        for tmp_p in (gz_path, fa_tmp, prov_tmp):
+            if tmp_p.exists():
+                tmp_p.unlink(missing_ok=True)
 
 
 
@@ -280,9 +298,19 @@ def compute_CAI(sequence, skip_start=True):
     """
     Matches BioPython's calculation method.
     Exclude Met (ATG) and Trp (TGG) which have only one codon.
+    Returns np.nan if no scorable codons exist in the window.
     """
-    sequence = sequence.upper().replace("U", "T")
-    codons = [sequence[i:i+3] for i in range(0, len(sequence), 3)]
+    seq = sequence.upper().replace("U", "T")
+    if len(seq) < 3 or len(seq) % 3 != 0:
+        raise ValueError(
+            f"Sequence length must be a positive multiple of 3 for CAI calculation, got {len(seq)}."
+        )
+    invalid_chars = sorted(set(seq) - {'A', 'C', 'G', 'T'})
+    if invalid_chars:
+        raise ValueError(
+            f"Sequence contains invalid nucleotide character(s) for CAI calculation: {invalid_chars}."
+        )
+    codons = [seq[i:i+3] for i in range(0, len(seq), 3)]
     # Codons to exclude (following Sharp & Li 1987 convention)
     STOP_CODONS = {'TAA', 'TAG', 'TGA'}
     SINGLE_CODON_AA = {'ATG', 'TGG'}  # Met and Trp - only one codon each
@@ -298,7 +326,7 @@ def compute_CAI(sequence, skip_start=True):
         if codon in HUMAN_CODON_WEIGHTS and HUMAN_CODON_WEIGHTS[codon] > 0:
             valid_weights.append(HUMAN_CODON_WEIGHTS[codon])
     if not valid_weights:
-        return 0.0
+        return float("nan")
     # Geometric mean
     return math.exp(sum(math.log(w) for w in valid_weights) / len(valid_weights))
 
@@ -310,7 +338,7 @@ def sliding_window_cai(sequence, window_size=30, step=1):
     Parameters:
     -----------
     sequence : str
-        DNA sequence (must be divisible by 3)
+        DNA/RNA sequence (length must be divisible by 3, A/C/G/T/U only)
     window_size : int
         Window size in codons (default: 30)
     step : int
@@ -321,18 +349,26 @@ def sliding_window_cai(sequence, window_size=30, step=1):
     positions : np.ndarray
         Center position of each window (in codons)
     cai_values : np.ndarray
-        CAI value for each window
+        CAI value for each window (np.nan if window has no scorable codons)
     """
-    # Ensure sequence length is divisible by 3
-    seq_length_codons = len(sequence) // 3
+    seq = sequence.upper().replace("U", "T")
+    if len(seq) < 3 or len(seq) % 3 != 0:
+        raise ValueError(
+            f"Sequence length must be a positive multiple of 3 for sliding_window_cai, got {len(seq)}."
+        )
+    invalid_chars = sorted(set(seq) - {'A', 'C', 'G', 'T'})
+    if invalid_chars:
+        raise ValueError(
+            f"Sequence contains invalid nucleotide character(s) for sliding_window_cai: {invalid_chars}."
+        )
+    seq_length_codons = len(seq) // 3
     positions = []
     cai_values = []
     # Slide the window
     for start_codon in range(0, seq_length_codons - window_size + 1, step):
-        # Extract window in nucleotides (3 bases per codon)
         start_nt = start_codon * 3
         end_nt = (start_codon + window_size) * 3
-        window_seq = sequence[start_nt:end_nt]
+        window_seq = seq[start_nt:end_nt]
         cai = compute_CAI(window_seq, skip_start=(start_codon == 0))
         positions.append(start_codon + window_size / 2)  # center of window
         cai_values.append(cai)
@@ -639,11 +675,18 @@ def calculate_codon_elongation_rates( rna, global_elongation_rate=10,remove_last
         np.array: An array of elongation rates for each codon in the RNA sequence.
     """
     stop_codons = ['UAA', 'UAG', 'UGA']
+    rna_up = rna.upper()
+    if len(rna_up) < 3 or len(rna_up) % 3 != 0:
+        raise ValueError(f"RNA length must be a positive multiple of 3, got {len(rna_up)}.")
     average_codon_frequency = np.mean([freq for codon, freq in codon_frequency_dict.items() if codon not in stop_codons])
-    codon_frequency_in_gene = np.array([codon_frequency_dict[rna[i:i+3]] for i in range(0, len(rna), 3)])
+    codon_frequency_in_gene = np.array([codon_frequency_dict[rna_up[i:i+3]] for i in range(0, len(rna_up), 3)])
     codon_frequency_normalized = codon_frequency_in_gene / average_codon_frequency
     codon_elongation_rates = codon_frequency_normalized * global_elongation_rate
     if remove_last_stop_codon:
+        if rna_up[-3:] not in stop_codons:
+            raise ValueError(
+                f"remove_last_stop_codon=True requested, but terminal codon '{rna_up[-3:]}' is not a stop codon."
+            )
         codon_elongation_rates = codon_elongation_rates[:-1]
     return codon_elongation_rates
 
@@ -1253,67 +1296,21 @@ def TASEP_SSA_numba(k, t_array, timePerturbationApplication, evaluatingInhibitor
             event_counter += 1
 
         sum_prop = prop_arr.sum()
-        if sum_prop <= 0:
-            t = t_final
+        if (not np.isfinite(sum_prop)) or (sum_prop <= 0.0):
+            next_t = t_final
+            event_kind = 0  # 0: stop/no-event, 1: inhibitor boundary, 2: reaction
+            tau = 0.0
         else:
             tau = -np.log(np.random.rand()) / sum_prop
             if (evaluatingInhibitor == 1) and (t < timePerturbationApplication) and ((t + tau) > timePerturbationApplication):
-                t = timePerturbationApplication
+                next_t = timePerturbationApplication
+                event_kind = 1
             else:
-                t += tau
-                r2 = sum_prop * np.random.rand()
-                cumul = 0.0
-                i_rxn = 0
-                while i_rxn < total_events:
-                    cumul += prop_arr[i_rxn]
-                    if cumul >= r2:
-                        break
-                    i_rxn += 1
-                if i_rxn >= total_events:
-                    i_rxn = total_events - 1
-                r_type = reaction_type[i_rxn]
-                r_idx = reaction_index[i_rxn]
-                if r_type == 0:
-                    # Initiation.
-                    new_pos = 1
-                    insert_idx = 0
-                    while insert_idx < n_rib and active_positions[insert_idx] < new_pos:
-                        insert_idx += 1
-                    active_positions.insert(insert_idx, new_pos)
-                    initiation_times.insert(insert_idx, t)
-                    if fast_output == 0:
-                        new_row = np.full(num_timepoints, np.nan, dtype=np.float64)
-                        ribosome_positions_list.append(new_row)
-                        trajectory_indices.insert(insert_idx, len(ribosome_positions_list)-1)
-                elif r_type == 1:
-                    active_positions[r_idx] = active_positions[r_idx] + 1
-                    j = r_idx
-                    while (j < len(active_positions)-1) and (active_positions[j] > active_positions[j+1]):
-                        # Swap positions.
-                        tmp = active_positions[j]
-                        active_positions[j] = active_positions[j+1]
-                        active_positions[j+1] = tmp
-                        # Swap initiation times.
-                        tmp = initiation_times[j]
-                        initiation_times[j] = initiation_times[j+1]
-                        initiation_times[j+1] = tmp
-                        if fast_output == 0:
-                            tmp = trajectory_indices[j]
-                            trajectory_indices[j] = trajectory_indices[j+1]
-                            trajectory_indices[j+1] = tmp
-                        j += 1
-                elif r_type == 2:
-                    for j in range(r_idx, len(active_positions)-1):
-                        active_positions[j] = active_positions[j+1]
-                        initiation_times[j] = initiation_times[j+1]
-                        if fast_output == 0:
-                            trajectory_indices[j] = trajectory_indices[j+1]
-                    active_positions.pop()
-                    initiation_times.pop()
-                    if fast_output == 0:
-                        trajectory_indices.pop()
-        # (F) Record state.
-        while iter_time_idx < num_timepoints and t >= t_array[iter_time_idx]:
+                next_t = t + tau
+                event_kind = 2
+
+        # (F) Record pre-event (càdlàg) state for every sample time strictly before next_t
+        while iter_time_idx < num_timepoints and t_array[iter_time_idx] < next_t and t_array[iter_time_idx] <= t_final:
             if fast_output == 0:
                 occ_vec = np.zeros(gene_length, dtype=np.float64)
                 for i in range(len(active_positions)):
@@ -1341,6 +1338,94 @@ def TASEP_SSA_numba(k, t_array, timePerturbationApplication, evaluatingInhibitor
                             sum_occ += first_probe_position_vector[pos-1]
                     intensity_first_signal[iter_time_idx] = sum_occ
             iter_time_idx += 1
+
+        if event_kind == 0 or next_t > t_final:
+            t = t_final
+            break
+
+        t = next_t
+        if event_kind == 2:
+            r2 = sum_prop * np.random.rand()
+            cumul = 0.0
+            i_rxn = 0
+            while i_rxn < total_events:
+                cumul += prop_arr[i_rxn]
+                if cumul >= r2:
+                    break
+                i_rxn += 1
+            if i_rxn >= total_events:
+                i_rxn = total_events - 1
+            r_type = reaction_type[i_rxn]
+            r_idx = reaction_index[i_rxn]
+            if r_type == 0:
+                # Initiation.
+                new_pos = 1
+                insert_idx = 0
+                while insert_idx < n_rib and active_positions[insert_idx] < new_pos:
+                    insert_idx += 1
+                active_positions.insert(insert_idx, new_pos)
+                initiation_times.insert(insert_idx, t)
+                if fast_output == 0:
+                    new_row = np.full(num_timepoints, np.nan, dtype=np.float64)
+                    ribosome_positions_list.append(new_row)
+                    trajectory_indices.insert(insert_idx, len(ribosome_positions_list)-1)
+            elif r_type == 1:
+                active_positions[r_idx] = active_positions[r_idx] + 1
+                j = r_idx
+                while (j < len(active_positions)-1) and (active_positions[j] > active_positions[j+1]):
+                    # Swap positions.
+                    tmp = active_positions[j]
+                    active_positions[j] = active_positions[j+1]
+                    active_positions[j+1] = tmp
+                    # Swap initiation times.
+                    tmp = initiation_times[j]
+                    initiation_times[j] = initiation_times[j+1]
+                    initiation_times[j+1] = tmp
+                    if fast_output == 0:
+                        tmp = trajectory_indices[j]
+                        trajectory_indices[j] = trajectory_indices[j+1]
+                        trajectory_indices[j+1] = tmp
+                    j += 1
+            elif r_type == 2:
+                for j in range(r_idx, len(active_positions)-1):
+                    active_positions[j] = active_positions[j+1]
+                    initiation_times[j] = initiation_times[j+1]
+                    if fast_output == 0:
+                        trajectory_indices[j] = trajectory_indices[j+1]
+                active_positions.pop()
+                initiation_times.pop()
+                if fast_output == 0:
+                    trajectory_indices.pop()
+
+    # Fill any remaining sample times at or before t_final with the final state.
+    while iter_time_idx < num_timepoints:
+        if fast_output == 0:
+            occ_vec = np.zeros(gene_length, dtype=np.float64)
+            for i in range(len(active_positions)):
+                pos = active_positions[i]
+                if pos >= 1 and pos <= gene_length:
+                    occ_vec[pos-1] = 1.0
+            for j in range(gene_length):
+                occupancy_output[j+1, iter_time_idx] = occ_vec[j]
+            for i in range(len(trajectory_indices)):
+                row_idx = trajectory_indices[i]
+                p = active_positions[i]
+                if (p >= 1) and (p <= gene_length):
+                    if t_array[iter_time_idx] >= initiation_times[i]:
+                        ribosome_positions_list[row_idx][iter_time_idx] = p
+                    else:
+                        ribosome_positions_list[row_idx][iter_time_idx] = np.nan
+                else:
+                    ribosome_positions_list[row_idx][iter_time_idx] = np.nan
+        else:
+            if first_probe_position_vector.shape[0] > 0:
+                sum_occ = 0.0
+                for i in range(len(active_positions)):
+                    pos = active_positions[i]
+                    if (pos >= 1) and (pos <= gene_length):
+                        sum_occ += first_probe_position_vector[pos-1]
+                intensity_first_signal[iter_time_idx] = sum_occ
+        iter_time_idx += 1
 
     # End of main loop.
     if fast_output == 1:
@@ -1408,18 +1493,61 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
 
     t_array = np.arange(0, t_max, time_interval_in_seconds)
 
+    gene_length = int(gene_length)
+    if gene_length < 1:
+        raise ValueError(f"gene_length must be >= 1, got {gene_length}.")
+    ki_val = float(ki)
+    if not np.isfinite(ki_val) or ki_val < 0:
+        raise ValueError(f"Initiation rate ki must be finite and >= 0, got {ki!r}.")
     if isinstance(ke, (int, float)):
-        k_elongation = np.full(gene_length - 2, ke, dtype=np.float64)
+        ke_val = float(ke)
+        if not np.isfinite(ke_val) or ke_val < 0:
+            raise ValueError(f"Elongation rate ke must be finite and >= 0, got {ke!r}.")
+        k_elongation = np.full(gene_length, ke_val, dtype=np.float64)
     else:
-        k_elongation = np.array(ke, dtype=np.float64)
-    k_termination = k_elongation[-1]
-    k_full = np.concatenate(([ki], k_elongation, [k_termination])).astype(np.float64)
+        k_elongation = np.asarray(ke, dtype=np.float64)
+        if k_elongation.ndim != 1 or k_elongation.size != gene_length:
+            raise ValueError(
+                f"Vector elongation rate ke must have length gene_length={gene_length}, "
+                f"got shape {k_elongation.shape}."
+            )
+        if not np.all(np.isfinite(k_elongation)) or np.any(k_elongation < 0):
+            raise ValueError("All elongation rates in ke must be finite and >= 0.")
 
+    # Apply 0-based pause_location to k_elongation BEFORE prepending ki (never overwrites ki!).
     if pause_location is not None and pause_elongation_rate is not None:
+        if constant_elongation_rate is not None and constant_elongation_rate >= 0:
+            raise ValueError(
+                "Cannot specify pause_location with non-negative constant_elongation_rate "
+                "(which bypasses site-specific elongation rates)."
+            )
+        p_rate = float(pause_elongation_rate)
+        if not np.isfinite(p_rate) or p_rate < 0:
+            raise ValueError(f"pause_elongation_rate must be finite and >= 0, got {pause_elongation_rate!r}.")
         if 0 <= pause_location < gene_length:
-            k_full[pause_location] = pause_elongation_rate  # Set elongation rate at pause location
+            k_elongation[pause_location] = p_rate
         else:
-            raise ValueError("pause_location must be within the range of gene_length.")
+            raise ValueError(
+                f"pause_location must be a 0-based codon index in [0, {gene_length - 1}], got {pause_location!r}."
+            )
+
+    if first_probe_position_vector is not None:
+        first_probe_position_vector = np.asarray(first_probe_position_vector, dtype=np.float64)
+        if first_probe_position_vector.size not in (0, gene_length):
+            raise ValueError(
+                f"first_probe_position_vector must have length {gene_length}, got {first_probe_position_vector.size}."
+            )
+    if second_probe_position_vector is not None:
+        second_probe_position_vector = np.asarray(second_probe_position_vector, dtype=np.float64)
+        if second_probe_position_vector.size not in (0, gene_length):
+            raise ValueError(
+                f"second_probe_position_vector must have length {gene_length}, got {second_probe_position_vector.size}."
+            )
+
+    k_termination = float(k_elongation[-1])
+    k_full = np.concatenate(([ki_val], k_elongation, [k_termination])).astype(np.float64)
+    if not np.all(np.isfinite(k_full)) or np.any(k_full < 0):
+        raise ValueError("Assembled rate vector k_full contains invalid (negative or non-finite) values.")
     
     args_list = []
     for _ in range(number_repetitions):
@@ -1441,7 +1569,7 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
                 occ_slice = occ_out[1:-1, :]
                 if efficiency_list is not None and len(efficiency_list) > 0:
                     first_probe_position_detection = np.where(np.diff(first_probe_position_vector) != 0)[0] + 1
-                    first_probe_position_vector_eff = create_probe_vector(first_probe_position_detection, gene_length-1, efficiency=(efficiency_list[0] if efficiency_list is not None else 1.0))
+                    first_probe_position_vector_eff = create_probe_vector(first_probe_position_detection, gene_length, efficiency=(efficiency_list[0] if efficiency_list is not None else 1.0))
                 else:
                     first_probe_position_vector_eff = first_probe_position_vector
                 first_int = np.sum(first_probe_position_vector_eff * occ_slice.T, axis=1)
@@ -1452,7 +1580,7 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
                 occ_slice = occ_out[1:-1, :]
                 if efficiency_list is not None and len(efficiency_list) > 1:
                     second_probe_position_detection = np.where(np.diff(second_probe_position_vector) != 0)[0] + 1
-                    second_probe_position_vector_eff = create_probe_vector(second_probe_position_detection, gene_length-1, efficiency=(efficiency_list[1] if efficiency_list is not None else 1.0))
+                    second_probe_position_vector_eff = create_probe_vector(second_probe_position_detection, gene_length, efficiency=(efficiency_list[1] if efficiency_list is not None else 1.0))
                 else:
                     second_probe_position_vector_eff = second_probe_position_vector
                 second_int = np.sum(second_probe_position_vector_eff * occ_slice.T, axis=1)

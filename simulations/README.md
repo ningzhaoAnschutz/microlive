@@ -69,9 +69,9 @@ The automated test suite validates MicroLive's recovery of simulation parameters
 
 ### Latest Validation Run
 
-The single-cell simulation suite was last verified on **2026-07-06** using
-the `microlive` conda environment, the current working tree, and the checked-in
-`results_single_cell` dataset.
+The single-cell simulation suite was verified using the `microlive` conda
+environment and locally generated `simulations/results_single_cell/` inputs
+(gitignored; regenerate via `python simulations/run_simulation.py --output simulations/results_single_cell`).
 
 ```bash
 conda run -n microlive python simulations/tests/run_test.py \
@@ -341,9 +341,9 @@ VALIDATION SUMMARY
 | Ground Truth | <10% in background | 0.0% ✅ |
 | Colocalization | ≤25% error | <5% error |
 | Photobleaching | ≤0.10 final retained intensity error | max 0.053 ✅ |
-| Spot Detection | ≥80% recall, ≤2.5 px mean error, ≥2% precision | 95% matched |
-| Position | ≥10 matched (or ≥1% GT), ≥50% precision, ≤5.0 px mean error | 2.6px error |
-| Compartment | ≥75% accuracy | 80-97% |
+| Spot Detection | Raw 3D candidate recall ≥80%, ≤2.5 px mean XY error, ≥2% precision (multi-frame diagnostics reported) | 94% recall (illustrative) |
+| Position | ≥10 matched (or ≥1% GT), ≥50% precision, ≤5.0 px mean error | 0.39px error |
+| Compartment | ≥10 matched, ≥75% conditional accuracy (1-to-1 frame-wise; GT recall & precision reported) | 93.7% conditional |
 | MSD | ≤50% error on D | <5% error |
 | Colocalization Recovery | ≤25% error (ML) | <22% error |
 | GUI Syntax | Compiles without errors | ✅ |

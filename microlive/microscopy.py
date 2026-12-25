@@ -1968,12 +1968,26 @@ class Photobleaching:
         self.plot_name = plot_name
         self.radius = radius
         if mask_YX is not None:
-            # Handle both 2D (YX) and 3D (TYX) masks
-            if mask_YX.ndim == 3:
-                # TYX mask - convert to 2D by taking max across time
-                # This creates a union of all cells across all timepoints
-                mask_YX = np.max(mask_YX, axis=0)
-            self.mask_YX = (mask_YX > 0)
+            mask_arr = np.asarray(mask_YX)
+            T_img, _, H_img, W_img, _ = image_TZYXC.shape
+            if mask_arr.ndim == 2:
+                if mask_arr.shape != (H_img, W_img):
+                    raise ValueError(
+                        f"2D mask_YX shape {mask_arr.shape} does not match image XY shape {(H_img, W_img)}."
+                    )
+                mask_2d = mask_arr
+            elif mask_arr.ndim == 3:
+                if mask_arr.shape != (T_img, H_img, W_img):
+                    raise ValueError(
+                        f"3D mask_YX shape {mask_arr.shape} does not match expected TYX shape {(T_img, H_img, W_img)}."
+                    )
+                # TYX mask - convert to 2D union across time
+                mask_2d = np.max(mask_arr, axis=0)
+            else:
+                raise ValueError(
+                    f"mask_YX must be 2D (Y, X) or 3D (T, Y, X), got shape {mask_arr.shape}."
+                )
+            self.mask_YX = (mask_2d > 0)
             self.user_provided_mask = True
         else:
             self.mask_YX = np.ones((image_TZYXC.shape[2], image_TZYXC.shape[3]), dtype=bool)
@@ -1984,7 +1998,9 @@ class Photobleaching:
         """Construct and cache the 2D boolean ROI mask according to self.mode."""
         h, w = self.image_TZYXC.shape[2], self.image_TZYXC.shape[3]
         if self.mode == 'use_circular_region':
-            if self.user_provided_mask and self.mask_YX.any():
+            if self.user_provided_mask:
+                if not self.mask_YX.any():
+                    raise ValueError("Provided mask_YX for mode='use_circular_region' is empty.")
                 cy, cx = np.mean(np.argwhere(self.mask_YX), axis=0).astype(int)
             else:
                 cy, cx = h // 2, w // 2
@@ -1999,6 +2015,8 @@ class Photobleaching:
             mask = np.ones((h, w), dtype=bool)
         else:
             raise ValueError(f"Unsupported photobleaching mode: {self.mode!r}")
+        if not np.any(mask):
+            raise ValueError(f"Photobleaching ROI mask is empty for mode={self.mode!r}.")
         self.mask = mask
         return mask
 
@@ -2038,11 +2056,12 @@ class Photobleaching:
         for ch in range(C):
             raw_intensities = mean_intensities[:, ch]
             if len(raw_intensities) < 2:
-                params.extend([0.0, 0.01])  # [k_fit, I0_fit]
+                i0_val = float(raw_intensities[0]) if (len(raw_intensities) > 0 and np.isfinite(raw_intensities[0])) else 0.0
+                params.extend([0.0, i0_val])  # [k_fit, I0_fit]
                 logging.debug(f"Photobleaching: Not enough data for channel {ch}. No correction applied.")
                 continue
             if not np.isfinite(raw_intensities[0]) or raw_intensities[0] <= 0:
-                params.extend([0.0, 0.01])
+                params.extend([0.0, 0.0])
                 logging.debug(f"Photobleaching: Initial intensity is zero or non-finite for channel {ch}. No correction applied.")
                 continue
             if not np.isfinite(raw_intensities[-1]):
@@ -2133,20 +2152,40 @@ class Photobleaching:
                     - 'mean_intensities_corrected': np.ndarray [T, C]
                     - 'err_intensities_corrected': np.ndarray [T, C]
         """
-        params = self.precalculated_list_decay_rates or self.calculate_photobleaching()
         T, Z, Y, X, C = self.image_TZYXC.shape
+        if self.precalculated_list_decay_rates is not None:
+            raw_params = self.precalculated_list_decay_rates
+            if isinstance(raw_params, (str, bytes)):
+                raise ValueError(
+                    f"precalculated_list_decay_rates must be a numeric sequence of length {2 * C}, got {type(raw_params).__name__}."
+                )
+            try:
+                params_arr = np.asarray(raw_params, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"precalculated_list_decay_rates contains non-numeric entries: {raw_params!r}"
+                ) from exc
+            if params_arr.ndim != 1 or params_arr.size != 2 * C:
+                raise ValueError(
+                    f"precalculated_list_decay_rates must have length {2 * C} (2 values per channel), "
+                    f"got shape {params_arr.shape}."
+                )
+            if not np.all(np.isfinite(params_arr)):
+                raise ValueError(
+                    f"precalculated_list_decay_rates must contain only finite values, got {params_arr.tolist()}."
+                )
+            for ch_idx in range(C):
+                if params_arr[2 * ch_idx] < 0 or params_arr[2 * ch_idx + 1] <= 0:
+                    raise ValueError(
+                        f"precalculated_list_decay_rates for ch={ch_idx} must satisfy k >= 0 and I0 > 0, "
+                        f"got k={params_arr[2 * ch_idx]}, I0={params_arr[2 * ch_idx + 1]}."
+                    )
+            params = params_arr.tolist()
+        else:
+            params = list(self.calculate_photobleaching())
         time_array = np.arange(T, dtype=float) * self.time_interval_seconds
         # Track the actual parameters used to build correction factors (per channel: [k, I0]).
         applied_params = [0.0] * (2 * C)
-        if params is not None:
-            try:
-                params = list(params)
-            except Exception as exc:
-                logging.warning(
-                    "Photobleaching: Ignoring malformed precalculated_list_decay_rates (%r): %s",
-                    params, exc,
-                )
-                params = []
         
         # Ensure mask exists
         if not hasattr(self, 'mask'):
@@ -2248,8 +2287,10 @@ class Photobleaching:
                     log_int = np.log(raw_intensities[valid] + eps)
                     try:
                         slope, intercept = np.polyfit(time_array[valid], log_int, 1)
-                    except Exception:
-                        slope, intercept = 0.0, float(np.log(initial_intensity + eps))
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Photobleaching log-linear fit failed for channel {ch}: {exc}"
+                        ) from exc
                     if np.isfinite(slope) and np.isfinite(intercept):
                         k_fit = max(-float(slope), 0.0)
                         I0_fit = float(np.exp(intercept))
@@ -2709,7 +2750,9 @@ class CellposeTimeSeries:
     max_timepoints : int
         Maximum number of timepoints to sample. If less than T, temporal downsampling is applied.
     linking_memory : int
-        Number of frames a cell can disappear before getting a new ID. Default is 5.
+        Maximum number of consecutive missing sampled masks tolerated before a cell gets a new ID.
+        A cell reappearing after up to ``linking_memory`` missing masks keeps its ID and expires on
+        the ``linking_memory + 1``-th missing mask (matching ``trackpy.link(..., memory=m)``). Default is 5.
     min_iou_threshold : float
         Minimum IoU for cell linking. Default is 0.3.
     model_type_cyto : str
@@ -2885,10 +2928,10 @@ class CellposeTimeSeries:
             prev_ids = [i for i in np.unique(prev_mask) if i > 0]
             curr_ids = [i for i in np.unique(curr_mask) if i > 0]
             
-            # Include disappeared cells that are still within memory
+            # Include disappeared cells that are still within memory (tolerate up to linking_memory gaps)
             active_prev_ids = prev_ids.copy()
             for old_id, (last_mask_idx, frames_gone) in list(disappeared_cells.items()):
-                if frames_gone < self.linking_memory and old_id not in active_prev_ids:
+                if frames_gone <= self.linking_memory and old_id not in active_prev_ids:
                     active_prev_ids.append(old_id)
             
             if len(active_prev_ids) == 0 or len(curr_ids) == 0:
@@ -2907,7 +2950,7 @@ class CellposeTimeSeries:
                         disappeared_cells[pid] = (t - 1, 1)
                 to_remove = [
                     pid for pid, (_, frames) in disappeared_cells.items()
-                    if frames >= self.linking_memory
+                    if frames > self.linking_memory
                 ]
                 for pid in to_remove:
                     del disappeared_cells[pid]
@@ -2971,7 +3014,7 @@ class CellposeTimeSeries:
             
             # Remove cells that exceeded memory
             to_remove = [pid for pid, (_, frames) in disappeared_cells.items() 
-                        if frames >= self.linking_memory]
+                        if frames > self.linking_memory]
             for pid in to_remove:
                 del disappeared_cells[pid]
             
@@ -3896,21 +3939,32 @@ class ManualSegmentation():
 # =============================================================================
 
 def _sanitize_spot_detection_image(image):
-    """Preserve Big-FISH-supported native dtypes and replace NaN/Inf in floating arrays."""
+    """Preserve Big-FISH-supported native dtypes and fail loudly on non-finite or lossy values."""
     arr = np.asarray(image)
-    if arr.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
-        arr = arr.astype(np.float32)
-    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
-        finite_vals = arr[np.isfinite(arr)]
-        fill = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
-        arr = arr.copy()
-        arr[np.isnan(arr)] = fill
-        if finite_vals.size > 0:
-            arr[np.isposinf(arr)] = float(np.max(finite_vals))
-            arr[np.isneginf(arr)] = float(np.min(finite_vals))
-        else:
-            arr[~np.isfinite(arr)] = 0.0
-    return arr
+    if arr.dtype in (np.float32, np.float64):
+        bad_mask = ~np.isfinite(arr)
+        if np.any(bad_mask):
+            raise ValueError(
+                f"Spot detection image contains {int(np.count_nonzero(bad_mask))} non-finite "
+                f"pixel(s) (shape={arr.shape}, dtype={arr.dtype})."
+            )
+        if arr.dtype == np.float64 and arr.size > 0:
+            f32_max = float(np.finfo(np.float32).max)
+            if float(np.max(np.abs(arr))) > f32_max:
+                raise ValueError(
+                    f"Spot detection float64 image exceeds float32 range (max abs={float(np.max(np.abs(arr)))})."
+                )
+        return arr
+    if arr.dtype in (np.uint8, np.uint16):
+        return arr
+    if np.issubdtype(arr.dtype, np.integer) and arr.size > 0:
+        max_abs = max(abs(int(np.min(arr))), abs(int(np.max(arr))))
+        if max_abs > (1 << 24):
+            raise ValueError(
+                f"Spot detection integer image (dtype={arr.dtype}, max_abs={max_abs}) "
+                "exceeds exact float32 integer range (2^24)."
+            )
+    return arr.astype(np.float32)
 
 
 def _validate_list_voxels(list_voxels, use_maximum_projection, default_voxels=None):
@@ -4115,7 +4169,7 @@ class AutoThreshold:
         if mask is not None:
             m = np.asarray(mask)
             if m.ndim == 3:
-                m = m[0] if m.shape[1:] == img2.shape else np.max(m, axis=0)
+                m = m[0] if m.shape[0] == 1 else np.max(m, axis=0)
             if m.shape == img2.shape and np.any(m > 0):
                 return m > 0
         pos = img2[np.isfinite(img2) & (img2 > 0)]
@@ -4255,7 +4309,11 @@ class AutoThreshold:
             )
             if len(spots_init) > 0:
                 if self.mask is not None and np.any(np.asarray(self.mask) > 0):
-                    in_fg = fg_2d[spots_init[:, 1], spots_init[:, 2]]
+                    m_arr = np.asarray(self.mask)
+                    if m_arr.ndim == 3 and m_arr.shape == self.filtered_image.shape:
+                        in_fg = (m_arr > 0)[spots_init[:, 0], spots_init[:, 1], spots_init[:, 2]]
+                    else:
+                        in_fg = fg_2d[spots_init[:, 1], spots_init[:, 2]]
                 else:
                     pos3 = self.image[np.isfinite(self.image) & (self.image > 0)]
                     if pos3.size >= 16 and float(np.max(pos3)) > float(np.min(pos3)):
@@ -7004,10 +7062,7 @@ class ParticleMotion:
         self._validate_tracking_dataframe(trackpy_dataframe)
         self._validate_time_column(trackpy_dataframe)
         if 'spot_type' in trackpy_dataframe.columns:
-            if len(trackpy_dataframe['spot_type'].unique()) > 1:
-                self.trackpy_dataframe = trackpy_dataframe[trackpy_dataframe['spot_type'] == spot_type]
-            else:
-                self.trackpy_dataframe = trackpy_dataframe
+            self.trackpy_dataframe = trackpy_dataframe[trackpy_dataframe['spot_type'] == spot_type]
             if self.trackpy_dataframe.empty:
                 avail = sorted(trackpy_dataframe['spot_type'].dropna().unique().tolist())
                 raise ValueError(
@@ -8056,20 +8111,30 @@ class Correlation:
         figsize=(8, 6),
         detrend_photobleaching: bool = False,
     ):
-        # Promote to float64 and convert ±Inf to NaN to prevent float32 overflow/poisoning
+        # Promote to float64, normalize 1D -> 2D, and convert ±Inf to NaN to prevent overflow/poisoning
         primary_data = np.asarray(primary_data, dtype=np.float64)
+        if primary_data.ndim == 1:
+            primary_data = primary_data[np.newaxis, :]
         if np.isinf(primary_data).any():
             primary_data = np.where(np.isinf(primary_data), np.nan, primary_data)
         if secondary_data is not None:
             secondary_data = np.asarray(secondary_data, dtype=np.float64)
+            if secondary_data.ndim == 1:
+                secondary_data = secondary_data[np.newaxis, :]
             if np.isinf(secondary_data).any():
                 secondary_data = np.where(np.isinf(secondary_data), np.nan, secondary_data)
-            if primary_data.ndim == 2 and secondary_data.ndim == 2 and primary_data.shape[0] != secondary_data.shape[0]:
-                raise ValueError(
-                    f"Cross-correlation requires particle-aligned rows: primary_data has "
-                    f"{primary_data.shape[0]} rows, secondary_data has {secondary_data.shape[0]} rows. "
-                    "Use Utilities.df_fields_to_arrays_aligned to align trajectories by particle ID."
-                )
+            if primary_data.ndim == 2 and secondary_data.ndim == 2:
+                if primary_data.shape[0] != secondary_data.shape[0]:
+                    raise ValueError(
+                        f"Cross-correlation requires particle-aligned rows: primary_data has "
+                        f"{primary_data.shape[0]} rows, secondary_data has {secondary_data.shape[0]} rows. "
+                        "Use Utilities.df_fields_to_arrays_aligned to align trajectories by particle ID."
+                    )
+                if primary_data.shape[1] != secondary_data.shape[1]:
+                    raise ValueError(
+                        f"Cross-correlation requires equal frame lengths: primary_data has "
+                        f"{primary_data.shape[1]} frames, secondary_data has {secondary_data.shape[1]} frames."
+                    )
 
         # Optional shift to remove leading NaNs
         def shift_and_fill(data1, data2=None, min_nan_threshold=3, fill_with_nans=True):
@@ -8453,9 +8518,7 @@ class Correlation:
                                 weights[j + self.max_lag] = overlap
                     return out, weights
                 except Exception as e:
-                    L = 2 * self.max_lag + 1
-                    print(f"Error in process_sample_linear for sample {i}: {e}")
-                    return np.full(L, np.nan), np.zeros(L)
+                    raise RuntimeError(f"Error in process_sample_linear for sample {i}: {e}") from e
 
             results = Parallel(n_jobs=-1, prefer="threads")(
                 delayed(process_sample_linear)(i) for i in range(n_samples)
@@ -8501,6 +8564,7 @@ class Correlation:
                     c1_full, c2_full, mask1_full, mask2_full, denom, use_masks = prepared
                     out = np.full(len(global_lags_idx), np.nan, dtype=np.float64)
                     wv  = np.zeros(len(global_lags_idx), dtype=np.float64)
+                    filled = np.zeros(len(global_lags_idx), dtype=bool)
                     MIN_OVERLAP = 5
                     stage = 0
                     current_c1 = c1_full.copy()
@@ -8532,9 +8596,10 @@ class Correlation:
                             raw_sum = np.sum(current_c1[:curN - j] * current_c2[j:curN])
                             lag_index = j * dt
                             idx = idx_map.get(lag_index, None)
-                            if idx is not None:
+                            if idx is not None and not filled[idx]:
                                 out[idx] = (raw_sum / overlap) / denom
                                 wv[idx]  = overlap
+                                filled[idx] = True
                         # prepare next stage (downsample by 2)
                         new_len = curN // 2
                         if new_len < 2:
@@ -8565,8 +8630,7 @@ class Correlation:
                         stage += 1
                     return out, wv
                 except Exception as e:
-                    print(f"Error in process_sample_multi_tau for sample {i}: {e}")
-                    return np.full(len(global_lags_idx), np.nan), np.zeros(len(global_lags_idx))
+                    raise RuntimeError(f"Error in process_sample_multi_tau for sample {i}: {e}") from e
             results = Parallel(n_jobs=-1, prefer="threads")(
                 delayed(process_sample_multi_tau)(i) for i in range(n_samples)
             )
@@ -8622,22 +8686,27 @@ class Correlation:
                 yy = c[pos_idx0:]
                 mask = np.isfinite(tt) & np.isfinite(yy)
                 if np.sum(mask) < 3:
-                    B = np.nanpercentile(yy[np.isfinite(yy)], self.baseline_percentile) if np.any(np.isfinite(yy)) else 0.0
-                else:
-                    try:
-                        y_fit = yy[mask]
-                        t_fit = tt[mask]
-                        # guard initial guesses
-                        B_guess = np.nanpercentile(y_fit, 10)
-                        c_lag0 = c[len(c) // 2] if symmetric else c[0]
-                        A_guess = (c_lag0 if np.isfinite(c_lag0) else np.nanmax(y_fit)) - B_guess
-                        tau_guess = (t_fit[-1] - t_fit[0]) / 2.0 if len(t_fit) > 1 else 1.0
-                        popt, _ = curve_fit(lambda t, A, tau, B: A*np.exp(-t/tau) + B,
-                                            t_fit, y_fit, p0=[A_guess, tau_guess, B_guess],
-                                            maxfev=10000)
-                        B = float(popt[2])
-                    except Exception:
-                        B = np.nanpercentile(y_fit, self.baseline_percentile) if np.any(np.isfinite(y_fit)) else 0.0
+                    raise RuntimeError(
+                        f"Correlation baseline_method='exp_tail' requires at least 3 finite positive lags; "
+                        f"got {int(np.sum(mask))}."
+                    )
+                y_fit = yy[mask]
+                t_fit = tt[mask]
+                B_guess = np.nanpercentile(y_fit, 10)
+                c_lag0 = c[len(c) // 2] if symmetric else c[0]
+                A_guess = (c_lag0 if np.isfinite(c_lag0) else np.nanmax(y_fit)) - B_guess
+                tau_guess = (t_fit[-1] - t_fit[0]) / 2.0 if len(t_fit) > 1 else 1.0
+                try:
+                    popt, _ = curve_fit(
+                        lambda t, A, tau, B: A * np.exp(-t / tau) + B,
+                        t_fit, y_fit, p0=[A_guess, tau_guess, B_guess],
+                        maxfev=10000,
+                    )
+                    B = float(popt[2])
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Correlation baseline_method='exp_tail' curve fit failed: {exc}"
+                    ) from exc
                 return c - B, B
             elif self.baseline_method == 'percentile':
                 finite_c = c[np.isfinite(c)]
@@ -8649,7 +8718,41 @@ class Correlation:
                 return c - B, B
             else:
                 return c, 0.0
+        def _project_lag0(c_arr):
+            if not (self.use_linear_projection_for_lag_0 and not self.multi_tau):
+                return c_arr, False
+            center_idx = self.max_lag
+            projected = False
+            c_out = c_arr.copy()
+            if self.secondary_data is None:
+                if center_idx - 5 >= 0:
+                    x = lags[center_idx - 5: center_idx]
+                    y = c_out[center_idx - 5: center_idx]
+                    if len(x) > 1 and np.all(np.isfinite(y)):
+                        _, intercept, _, _, _ = linregress(x, y)
+                        c_out[center_idx] = intercept
+                        projected = True
+            else:
+                corr_before = None
+                corr_after = None
+                if center_idx - 5 >= 0:
+                    x_bef = lags[center_idx - 5: center_idx]
+                    y_bef = c_out[center_idx - 5: center_idx]
+                    if len(x_bef) > 1 and np.all(np.isfinite(y_bef)):
+                        corr_before = linregress(x_bef, y_bef).intercept
+                if center_idx + 6 < len(c_out):
+                    x_aft = lags[center_idx + 1: center_idx + 6]
+                    y_aft = c_out[center_idx + 1: center_idx + 6]
+                    if len(x_aft) > 1 and np.all(np.isfinite(y_aft)):
+                        corr_after = linregress(x_aft, y_aft).intercept
+                candidates = [v for v in (corr_before, corr_after) if v is not None and np.isfinite(v)]
+                if candidates:
+                    c_out[center_idx] = max(candidates)
+                    projected = True
+            return c_out, projected
+
         mean_correlation, _ = apply_baseline(mean_correlation, lag_weights_total)
+        mean_correlation, lag0_projected = _project_lag0(mean_correlation)
         # ----- Bootstrap error -----
         num_kept = correlations_array.shape[0]
         if self.use_bootstrap and num_kept > 1:
@@ -8659,6 +8762,8 @@ class Correlation:
                 sample = correlations_array[idx, :]
                 m = np.nanmean(sample, axis=0)
                 m, _ = apply_baseline(m, lag_weights_total)
+                if lag0_projected:
+                    m, _ = _project_lag0(m)
                 return m
             all_means = np.array(
                 Parallel(n_jobs=-1, prefer="threads")(
@@ -8669,34 +8774,8 @@ class Correlation:
             error_correlation = np.nanstd(all_means, axis=0)
         else:
             error_correlation = np.nanstd(correlations_array, axis=0) / np.sqrt(num_kept)
-        # ----- Linear projection for lag=0 (unchanged policy) -----
-        if self.use_linear_projection_for_lag_0 and not self.multi_tau:
-            center_idx = self.max_lag
-            if self.secondary_data is None:
-                if center_idx - 5 >= 0:
-                    x = lags[center_idx - 5: center_idx]
-                    y = mean_correlation[center_idx - 5: center_idx]
-                    if len(x) > 1 and np.all(np.isfinite(y)):
-                        _, intercept, _, _, _ = linregress(x, y)
-                        mean_correlation[center_idx] = intercept
-                if center_idx < len(error_correlation):
-                    error_correlation[center_idx] = 0.0
-            else:
-                if center_idx - 5 >= 0:
-                    x_bef = lags[center_idx - 5: center_idx]
-                    y_bef = mean_correlation[center_idx - 5: center_idx]
-                    corr_before = linregress(x_bef, y_bef).intercept if len(x_bef) > 1 and np.all(np.isfinite(y_bef)) else mean_correlation[center_idx]
-                else:
-                    corr_before = mean_correlation[center_idx]
-                if center_idx + 6 < len(mean_correlation):
-                    x_aft = lags[center_idx + 1: center_idx + 6]
-                    y_aft = mean_correlation[center_idx + 1: center_idx + 6]
-                    corr_after = linregress(x_aft, y_aft).intercept if len(x_aft) > 1 and np.all(np.isfinite(y_aft)) else mean_correlation[center_idx]
-                else:
-                    corr_after = mean_correlation[center_idx]
-                mean_correlation[center_idx] = np.nanmax([corr_before, corr_after])
-                if center_idx < len(error_correlation):
-                    error_correlation[center_idx] = 0.0
+            if lag0_projected and self.max_lag < len(error_correlation):
+                error_correlation[self.max_lag] = np.nan
 
         # ----- Return only positive lags if requested (uniform-lag path) -----
         if not self.multi_tau and not self.return_full:

@@ -112,6 +112,7 @@ def test_pipeline_particle_tracking_process_single_image_linked_and_unlinked(tmp
         list_names=["synthetic_track_cell"],
         pixel_xy_um=0.13,
         voxel_z_um=0.3,
+        image_time_interval=1.0,
         channel_names=["green"],
         recalculate_mask=False,
         particle_detection_threshold=300,
@@ -318,7 +319,7 @@ def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, mo
         out_df, _, _, _ = pipeline_particle_tracking.process_single_image(
             data_folder_path=tmp_path, selected_image=0, channels_spots=[0],
             show_plot=False, list_images=[vol], list_names=["synthetic"],
-            pixel_xy_um=0.13, voxel_z_um=0.30, MINIMAL_SNR=0.5,
+            pixel_xy_um=0.13, voxel_z_um=0.30, image_time_interval=1.0, MINIMAL_SNR=0.5,
             calculate_MSD=False, calculate_correlations=False,
             results_folder_path=tmp_path / "out_pt",
         )
@@ -457,7 +458,7 @@ def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
         out_mc, _, _, d_mc = pipeline_particle_tracking.process_single_image(
             data_folder_path=tmp_path, selected_image=0, channels_spots=[1, 2],
             show_plot=False, list_images=[vol_mc], list_names=["mc_synth"],
-            pixel_xy_um=0.13, voxel_z_um=0.30, MINIMAL_SNR=2.0,
+            pixel_xy_um=0.13, voxel_z_um=0.30, image_time_interval=1.0, MINIMAL_SNR=2.0,
             particle_detection_threshold=100.0, calculate_MSD=True,
             calculate_correlations=True, max_percentage_empty_data_in_trajectory=0.1,
             results_folder_path=tmp_path / "out_mc",
@@ -475,7 +476,7 @@ def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
         pipeline_particle_tracking.process_single_image(
             data_folder_path=tmp_path, selected_image=0, channels_spots=[0],
             show_plot=False, list_images=[vol_mc], list_names=["fail_synth"],
-            pixel_xy_um=0.13, voxel_z_um=0.30, particle_detection_threshold=100.0,
+            pixel_xy_um=0.13, voxel_z_um=0.30, image_time_interval=1.0, particle_detection_threshold=100.0,
             results_folder_path=tmp_path / "out_fail",
         )
 
@@ -644,7 +645,9 @@ def test_wave_c_pipeline_dedup_regressions(tmp_path):
         return_value=(fake_imgs, ["s0"], 130.0, 300.0, ["ch0"], [[300.0, 130.0]]),
     ) as mock_liv:
         res = pipeline_FISH.load_images(tmp_path, None, 130.0, 300.0)
-    mock_liv.assert_called_once_with(tmp_path, None, 130.0, 300.0)
+    mock_liv.assert_called_once_with(
+        tmp_path, None, 130.0, 300.0, explicit_xy=True, explicit_z=True
+    )
     assert res == (fake_imgs, ["s0"], 130.0, 300.0, ["ch0"])
 
     # 2. pipeline_multicell_spot_detection skips wasted renders when save_pdf_report=False and save_individual_images=False
@@ -695,6 +698,185 @@ def test_wave_c_pipeline_dedup_regressions(tmp_path):
     assert inspect.signature(pipeline_particle_tracking.process_single_image).parameters[
         "MINIMAL_SNR"
     ].default == pipeline_particle_tracking.DEFAULT_MINIMAL_SNR
+
+
+def test_audit_8917da0_pipeline_regressions(tmp_path):
+    """Regressions for Audit 8917da0 pipeline fixes (#03, #04, #05, #11, #16, #17)."""
+    import tifffile
+    from microlive.pipelines import pipeline_folding_efficiency as pfe
+
+    # #04: process_single_image requires finite positive time interval (never falls back to 1.0)
+    img_dummy = np.zeros((3, 1, 16, 16, 1), dtype=np.uint16)
+    mask_dummy = np.ones((16, 16), dtype=np.uint8)
+    with (
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask_dummy, None, None)),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        pytest.raises(ValueError, match="Missing valid frame time interval"),
+    ):
+        pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path,
+            selected_image=0,
+            channels_spots=[0],
+            list_images=[img_dummy],
+            list_names=["s0"],
+            pixel_xy_um=0.13,
+            voxel_z_um=0.30,
+            image_time_interval=0.0,
+            step_size_in_sec=None,
+            particle_detection_threshold=100.0,
+            results_folder_path=tmp_path / "pt_bad_dt",
+            show_plot=False,
+        )
+
+    # #03: Ch1-only rows remain in tracking CSV, but Ch0 MSD and Correlation skip without substituting Ch1
+    img_2ch = np.zeros((6, 1, 16, 16, 2), dtype=np.uint16)
+    df_ch1_only = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 1, "particle": 0, "frame": t,
+         "x": 8.0 + 0.1 * t, "y": 8.0, "z": 0.0, "spot_int_ch_0": 10.0, "spot_int_ch_1": 100.0 + t,
+         "snr_ch_0": 0.1, "snr_ch_1": 5.0}
+        for t in range(6)
+    ])
+    with (
+        patch.object(mi.ParticleTracking, "run", return_value=([pd.DataFrame(), df_ch1_only], None)),
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask_dummy, None, None)),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Plots, "plot_histograms_from_df", return_value=[5.0]),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[1.0, 1.0]),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+        patch.object(mi.Correlation, "run") as m_corr,
+    ):
+        df_res, _, _, d_res = pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path,
+            selected_image=0,
+            channels_spots=[0, 1],
+            list_images=[img_2ch],
+            list_names=["s0_ch1_only"],
+            pixel_xy_um=0.13,
+            voxel_z_um=0.30,
+            image_time_interval=1.0,
+            particle_detection_threshold=100.0,
+            calculate_MSD=True,
+            calculate_correlations=True,
+            results_folder_path=tmp_path / "pt_ch1_only",
+            show_plot=False,
+        )
+    assert set(df_res["spot_type"].unique()) == {1}
+    assert d_res is None
+    m_corr.assert_not_called()
+
+    # #04: uncalibrated scene 1 does not inherit scene 0's pixel sizes in pipeline_particle_tracking
+    seen_vox = []
+
+    class _FakeLifMixedCal:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def read(self):
+            return (
+                [img_dummy, img_dummy], ["s0", "s1"], 0.13, 0.30, ["Ch0"], 1, [1.0, 1.0], 16
+            )
+
+        def get_scene_pixel_sizes_um(self, idx):
+            return (0.13, 0.30) if idx == 0 else (None, None)
+
+    def _capture_scene_vox(*args, **kwargs):
+        seen_vox.append((kwargs.get("selected_image"), kwargs.get("pixel_xy_um"), kwargs.get("voxel_z_um")))
+        return (pd.DataFrame(), None, None, None)
+
+    with (
+        patch.object(mi, "ReadLif", _FakeLifMixedCal),
+        patch.object(pipeline_particle_tracking, "process_single_image", side_effect=_capture_scene_vox),
+    ):
+        pipeline_particle_tracking.pipeline_particle_tracking(
+            data_folder_path=tmp_path / "mixed.lif", selected_image=None,
+            channels_spots=[0], show_plot=False,
+        )
+    assert seen_vox == [(0, 0.13, 0.30), (1, None, None)]
+
+    # #05: FRAP concatenate_images separates Cell1 vs Cell1_foo, rejects Pb10!=Pb1 & duplicate phases
+    img_a = np.zeros((2, 1, 8, 8, 1), dtype=np.uint16)
+    out_c, out_n, _ = pipeline_FRAP.concatenate_images(
+        [img_a, img_a, img_a, img_a],
+        ["Cell1/Pre", "Cell1/Pb1", "Cell1_foo/Pre", "Cell1_foo/Pb1"],
+        convert_to_8bit=False,
+    )
+    assert out_n == ["Cell1", "Cell1_foo"] and len(out_c) == 2
+    out_pb10, out_n10, _ = pipeline_FRAP.concatenate_images(
+        [img_a, img_a],
+        ["Cell1/Pre", "Cell1/Pb10"],
+        convert_to_8bit=False,
+    )
+    assert out_pb10 == [] and out_n10 == []
+    with pytest.raises(ValueError, match="Duplicate FRAP phase"):
+        pipeline_FRAP.concatenate_images(
+            [img_a, img_a, img_a],
+            ["Cell1/Pre", "Cell1/Pb1", "Cell1/Pb1_dup"],
+            convert_to_8bit=False,
+        )
+
+    # #17: FRAP segment_image never assigns label 0 / empty mask
+    mov_frap_seg = np.zeros((3, 120, 120), dtype=np.uint16)
+    mov_frap_seg[0, 30:80, 30:80] = 1000
+    mov_frap_seg[1, 30:80, 30:80] = 200
+    mov_frap_seg[2, 30:80, 30:80] = 500
+    m_good = np.zeros((120, 120), dtype=np.int32)
+    m_good[30:80, 30:80] = 1
+    m_zero = np.zeros((120, 120), dtype=np.int32)
+    call_idx = {"n": 0}
+
+    class _FakeCP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def eval(self, image, **kwargs):
+            call_idx["n"] += 1
+            return (m_good if call_idx["n"] == 1 else m_zero, None, None)
+
+    with (
+        patch.object(pipeline_FRAP.models, "CellposeModel", _FakeCP),
+        patch.object(pipeline_FRAP, "find_frap_coordinates", return_value=(55, 55)),
+    ):
+        with pytest.raises(ValueError, match="no nucleus mask"):
+            pipeline_FRAP.segment_image(
+                mov_frap_seg, step_size=1, pretrained_model_segmentation=None, frap_time=1,
+            )
+
+    # #11: pipeline_FISH.load_images honors explicit overrides for None vs TZYX and rejects bare uncalibrated TIFF
+    bare_tif = tmp_path / "bare_3d.tif"
+    tifffile.imwrite(str(bare_tif), np.zeros((1, 2, 8, 8, 1), dtype=np.uint16))
+    with pytest.raises(ValueError, match="Missing valid XY pixel size"):
+        pipeline_FISH.load_images(bare_tif, None, None, None)
+    _, _, xy_ov, z_ov, _ = pipeline_FISH.load_images(bare_tif, None, 155.0, 420.0)
+    assert xy_ov == pytest.approx(155.0) and z_ov == pytest.approx(420.0)
+    _, _, xy_tzyx, z_tzyx, _ = pipeline_FISH.load_images(
+        tmp_path / "bare_3d.tif", ["T", "Z", "Y", "X", "C"], 165.0, 440.0
+    )
+    assert xy_tzyx == pytest.approx(165.0) and z_tzyx == pytest.approx(440.0)
+
+    # #16: metadata_folding_efficiency enforces strict positive um contract (no < 10 heuristic)
+    meta_file_1 = tmp_path / "meta_1.txt"
+    meta_file_130 = tmp_path / "meta_130.txt"
+    _meta_base = dict(
+        computer_user_name="u", original_lif_name="lif",
+        SNR_SELECTION_FOR_CHANNEL_1=1.0, SNR_SELECTION_FOR_CHANNEL_0=1.0,
+        MIN_LEN_TRAJECTORY=5, MEMORY=0, SPOT_SIZE_PX=5, PLOT_FILTERED_IMAGES=False,
+        MIN_INTENSITY_FOR_BACKGROUND=0, MIN_SPOTS_FOR_BACKGROUND=0,
+        use_max_tem_projection_for_plotting=True, max_spots_for_threshold=100,
+        channels_cytosol=[0], channels_nucleus=None,
+        channel_for_tracking=0, channel_folding=1, CROP_SIZE_PX=11,
+        max_crops_to_display=4, selected_time_point=0, list_quality_text=["ok"],
+        maximum_spots_cluster=5, ml_threshold=0.5, use_ml_for_spot_clasification=True,
+    )
+    pfe.metadata_folding_efficiency(filename=meta_file_1, pixel_xy_um=1.0, voxel_z_um=0.3, **_meta_base)
+    txt_1 = meta_file_1.read_text(encoding="utf-8")
+    assert "pixel_xy_nm" in txt_1 and ": 1000\n" in txt_1 and ": 300\n" in txt_1
+    pfe.metadata_folding_efficiency(filename=meta_file_130, pixel_xy_um=130.0, voxel_z_um=0.3, **_meta_base)
+    txt_130 = meta_file_130.read_text(encoding="utf-8")
+    assert ": 130000\n" in txt_130
+    with pytest.raises(ValueError, match="pixel_xy_um"):
+        pfe.metadata_folding_efficiency(filename=tmp_path / "meta_bad.txt", pixel_xy_um=0.0, voxel_z_um=0.3, **_meta_base)
 
 
 

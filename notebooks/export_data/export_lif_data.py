@@ -40,6 +40,7 @@ import sys
 import re
 import logging
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -144,16 +145,17 @@ def export_ome_tif(
     channel_metadata = {'Name': channel_names} if channel_names else {}
     ome_meta = {
         'axes': 'TCZYX',
-        'TimeIncrement': float(time_interval),
-        'TimeIncrementUnit': 's',
         'SignificantBits': bit_depth,
         'Channel': channel_metadata,
     }
-    if voxel_yx_nm is not None and float(voxel_yx_nm) > 0:
+    if time_interval is not None and np.isfinite(float(time_interval)) and float(time_interval) > 0:
+        ome_meta['TimeIncrement'] = float(time_interval)
+        ome_meta['TimeIncrementUnit'] = 's'
+    if voxel_yx_nm is not None and np.isfinite(float(voxel_yx_nm)) and float(voxel_yx_nm) > 0:
         physical_size_x = float(voxel_yx_nm) / 1000.0
         ome_meta['PhysicalSizeX'] = physical_size_x
         ome_meta['PhysicalSizeY'] = physical_size_x
-    if voxel_z_nm is not None and float(voxel_z_nm) > 0:
+    if voxel_z_nm is not None and np.isfinite(float(voxel_z_nm)) and float(voxel_z_nm) > 0:
         ome_meta['PhysicalSizeZ'] = float(voxel_z_nm) / 1000.0
 
     tifffile.imwrite(
@@ -248,9 +250,13 @@ def export_avi(
         ax.imshow(normalized, cmap='gray', vmin=0, vmax=1, aspect='equal')
         ax.axis('off')
 
-        # Scale bar
-        if show_scalebar and voxel_yx_nm is not None and voxel_yx_nm > 0:
-            microns_per_pixel = voxel_yx_nm / 1000.0
+        # Scale bar (fail loudly when requested without valid calibration)
+        if show_scalebar:
+            if voxel_yx_nm is None or not np.isfinite(float(voxel_yx_nm)) or float(voxel_yx_nm) <= 0:
+                raise ValueError(
+                    f"Cannot render scalebar in '{out_path.name}' without positive voxel_yx_nm (got {voxel_yx_nm!r})."
+                )
+            microns_per_pixel = float(voxel_yx_nm) / 1000.0
             scalebar = ScaleBar(
                 microns_per_pixel,
                 units='um',
@@ -407,12 +413,28 @@ def process_lif_file(
 
     for idx in range(num_scenes):
         series_name = _sanitize(list_names[idx])
+        # Per-scene pixel sizes (never reuse file-level defaults across mixed-objective scenes)
+        sc_xy_um, sc_z_um = (
+            reader.get_scene_pixel_sizes_um(idx)
+            if hasattr(reader, 'get_scene_pixel_sizes_um')
+            else (pixel_xy_um, pixel_z_um)
+        )
+        scene_voxel_yx_nm = float(sc_xy_um) * 1000.0 if (sc_xy_um is not None and float(sc_xy_um) > 0) else None
+        scene_voxel_z_nm = float(sc_z_um) * 1000.0 if (sc_z_um is not None and float(sc_z_um) > 0) else None
+
         # Cast to float — LIF metadata may return CycleTime as a string
         try:
             time_interval = float(list_time_intervals[idx])
         except (TypeError, ValueError):
-            time_interval = 0.0
-        log.info("  [%d/%d] %s  (dt=%.4f s)", idx + 1, num_scenes, series_name, time_interval)
+            time_interval = None
+        if time_interval is not None and (not np.isfinite(time_interval) or time_interval <= 0):
+            time_interval = None
+        log.info(
+            "  [%d/%d] %s  (dt=%s, XY=%s nm)",
+            idx + 1, num_scenes, series_name,
+            f"{time_interval:.4f} s" if time_interval is not None else "N/A",
+            f"{scene_voxel_yx_nm:.1f}" if scene_voxel_yx_nm is not None else "N/A",
+        )
 
         # Read scene data (lazy — only loads this scene)
         image_stack = reader.read_scene(idx)  # shape: (T, Z, Y, X, C)
@@ -435,8 +457,8 @@ def process_lif_file(
                 export_ome_tif(
                     image_stack=image_stack,
                     out_path=tif_path,
-                    voxel_yx_nm=voxel_yx_nm,
-                    voxel_z_nm=voxel_z_nm,
+                    voxel_yx_nm=scene_voxel_yx_nm,
+                    voxel_z_nm=scene_voxel_z_nm,
                     time_interval=time_interval,
                     bit_depth=bit_depth,
                     channel_names=channel_names,
@@ -456,7 +478,7 @@ def process_lif_file(
                 export_avi(
                     image_stack=image_stack,
                     out_path=avi_path,
-                    voxel_yx_nm=voxel_yx_nm,
+                    voxel_yx_nm=scene_voxel_yx_nm,
                     time_interval=time_interval,
                     show_timestamp=show_timestamp,
                     show_scalebar=show_scalebar,
@@ -1005,43 +1027,88 @@ def filter_exported_data(
     return kept, skipped, manifest_df
 
 
+def _parse_ome_metadata_for_projection(ome_xml):
+    """Extract valid physical metadata fields from source OME-XML for regenerating XML after Z-projection."""
+    meta = {}
+    if not ome_xml:
+        return meta
+    try:
+        root = ET.fromstring(ome_xml)
+    except ET.ParseError:
+        return meta
+    pixels = None
+    for elem in root.iter():
+        if elem.tag.split('}')[-1] == 'Pixels':
+            pixels = elem
+            break
+    if pixels is None:
+        return meta
+    for attr in ('PhysicalSizeX', 'PhysicalSizeY', 'PhysicalSizeZ', 'TimeIncrement'):
+        raw = pixels.attrib.get(attr)
+        if raw is not None:
+            try:
+                val = float(raw)
+                if np.isfinite(val) and val > 0:
+                    meta[attr] = val
+                    unit = pixels.attrib.get(f'{attr}Unit')
+                    if unit:
+                        meta[f'{attr}Unit'] = unit
+            except ValueError:
+                pass
+    sig_bits = pixels.attrib.get('SignificantBits')
+    if sig_bits is not None:
+        try:
+            meta['SignificantBits'] = int(sig_bits)
+        except ValueError:
+            pass
+    ch_names = []
+    for child in pixels:
+        if child.tag.split('}')[-1] == 'Channel':
+            name = child.attrib.get('Name')
+            if name is not None:
+                ch_names.append(name)
+    if ch_names:
+        meta['Channel'] = {'Name': ch_names}
+    return meta
+
+
 def _copy_with_max_projection(src_path: Path, dst_path: Path):
-    """Read an OME-TIFF, apply max-Z projection along the true Z axis, and save preserving OME metadata."""
+    """Max-project an OME-TIFF strictly along an explicitly identified Z axis and regenerate valid OME-XML."""
     with tifffile.TiffFile(str(src_path)) as tif:
         data = tif.asarray()
         series = tif.series[0] if tif.series else None
         axes = getattr(series, 'axes', '') if series is not None else ''
         ome_xml = tif.ome_metadata
+    if not axes or len(axes) != data.ndim:
+        raise ValueError(
+            f"Cannot safely max-project '{src_path.name}': missing or mismatched axes {axes!r} "
+            f"for array shape {data.shape}."
+        )
     if 'Z' in axes:
         z_axis = axes.index('Z')
         if data.shape[z_axis] <= 1:
             shutil.copy2(str(src_path), str(dst_path))
             return
         projected = np.max(data, axis=z_axis, keepdims=True)
-        out_axes = axes
-    elif data.ndim == 5:
-        if data.shape[2] <= 1:
-            shutil.copy2(str(src_path), str(dst_path))
-            return
-        projected = np.max(data, axis=2, keepdims=True)
-        out_axes = 'TCZYX'
-    elif data.ndim == 3:
-        if data.shape[0] <= 1:
-            shutil.copy2(str(src_path), str(dst_path))
-            return
-        projected = np.max(data, axis=0, keepdims=True)
-        out_axes = 'ZYX'
-    else:
-        raise ValueError(
-            f"Cannot determine Z axis for max projection of {src_path.name} "
-            f"(shape={data.shape}, axes={axes!r})."
-        )
-
-    write_kwargs = {'metadata': {'axes': out_axes}}
-    if ome_xml:
-        write_kwargs['description'] = ome_xml
-    tifffile.imwrite(str(dst_path), projected.astype(data.dtype), **write_kwargs)
-    log.info("    Max-Z projected: %s → shape %s", src_path.name, projected.shape)
+        out_meta = _parse_ome_metadata_for_projection(ome_xml)
+        out_meta['axes'] = axes
+        tmp_dst = dst_path.with_suffix(dst_path.suffix + '.tmp')
+        try:
+            tifffile.imwrite(str(tmp_dst), projected.astype(data.dtype), ome=True, metadata=out_meta)
+            tmp_dst.replace(dst_path)
+        finally:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        log.info("    Max-Z projected: %s → shape %s", src_path.name, projected.shape)
+        return
+    if set(axes).issubset({'T', 'C', 'Y', 'X'}) and 'Y' in axes and 'X' in axes:
+        # Valid single-plane / no-Z OME data: copy unchanged (never collapse T or C as Z!)
+        shutil.copy2(str(src_path), str(dst_path))
+        return
+    raise ValueError(
+        f"Cannot safely max-project '{src_path.name}': ambiguous or unsupported axes {axes!r} "
+        f"for array shape {data.shape}."
+    )
 
 
 if __name__ == "__main__":

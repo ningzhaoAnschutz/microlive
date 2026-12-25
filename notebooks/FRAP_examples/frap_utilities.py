@@ -134,6 +134,12 @@ def save_image_as_tiff(
     ... )
     """
     output_path = Path(output_path)
+    if pixel_xy_um is None or not np.isfinite(float(pixel_xy_um)) or float(pixel_xy_um) <= 0:
+        raise ValueError(f"pixel_xy_um must be finite and > 0, got {pixel_xy_um!r}")
+    if voxel_z_um is None or not np.isfinite(float(voxel_z_um)) or float(voxel_z_um) <= 0:
+        raise ValueError(f"voxel_z_um must be finite and > 0, got {voxel_z_um!r}")
+    pixel_xy_um = float(pixel_xy_um)
+    voxel_z_um = float(voxel_z_um)
     
     # Convert from TZYXC to TZCYX for ImageJ compatibility
     # T=0, Z=1, Y=2, X=3, C=4 -> T=0, Z=1, C=4, Y=2, X=3
@@ -145,9 +151,11 @@ def save_image_as_tiff(
         imagej=True,
         ome=False,
         resolution=(1.0 / pixel_xy_um, 1.0 / pixel_xy_um),
-        resolutionunit='MICROMETER',
+        resolutionunit='NONE',
         metadata={
             'axes': 'TZCYX',
+            'unit': 'um',
+            'spacing': voxel_z_um,
             'PhysicalSizeX': pixel_xy_um,
             'PhysicalSizeY': pixel_xy_um,
             'PhysicalSizeZ': voxel_z_um,
@@ -408,26 +416,33 @@ def plot_kymograph(
         cmap_list = [base_cmaps[i % len(base_cmaps)] for i in range(number_of_channels)]
     
     kymographs = []
-    min_kymo_height = y  # Track minimum height across all channels
-    
+    half_kymo = y // 2
+
     for selected_color_channel in range(number_of_channels):
-        kymograph = np.zeros((y, x))
+        kymograph = np.full((y, x), np.nan, dtype=np.float64)
         for i in range(x):
-            coord_x_time_point = int(np.round(coordinates_roi[i, 0]))
-            coord_y_time_point = int(np.round(coordinates_roi[i, 1]))
-            coord_x_time_point = np.clip(coord_x_time_point, 0, width - 1)
-            coord_y_time_point = np.clip(coord_y_time_point, 0, height - 1)
-            start_x = max(coord_x_time_point - y // 2, 0)
-            end_x = min(coord_x_time_point + y // 2, width)
-            range_x = np.arange(start_x, end_x, dtype=int)
-            current_y = len(range_x)
-            line_profile = image_TZXYC[i, 0, coord_y_time_point, range_x, selected_color_channel]
-            kymograph[:current_y, i] = line_profile
-            min_kymo_height = min(min_kymo_height, current_y)
+            rx = float(coordinates_roi[i, 0])
+            ry = float(coordinates_roi[i, 1])
+            if not (np.isfinite(rx) and np.isfinite(ry)):
+                raise ValueError(f"Non-finite ROI coordinate at frame {i}: ({rx}, {ry})")
+            coord_x_time_point = int(np.round(rx))
+            coord_y_time_point = int(np.round(ry))
+            if not (0 <= coord_x_time_point < width and 0 <= coord_y_time_point < height):
+                raise ValueError(
+                    f"ROI coordinate ({coord_x_time_point}, {coord_y_time_point}) at frame {i} "
+                    f"is outside image bounds ({width}x{height})."
+                )
+            start_x = coord_x_time_point - half_kymo
+            end_x = start_x + y
+            src_start = max(start_x, 0)
+            src_end = min(end_x, width)
+            if src_end > src_start:
+                dst_start = src_start - start_x
+                dst_end = dst_start + (src_end - src_start)
+                kymograph[dst_start:dst_end, i] = image_TZXYC[
+                    i, 0, coord_y_time_point, src_start:src_end, selected_color_channel
+                ]
         kymographs.append(kymograph)
-    
-    # Bug fix: Truncate all kymographs to the same height
-    kymographs = [k[:min_kymo_height, :] for k in kymographs]
     
     fig, axes = plt.subplots(nrows=number_of_channels, ncols=1, figsize=(9, 5), sharex=True)
     if number_of_channels == 1:
@@ -534,7 +549,17 @@ def plot_merged_image(
     
     line_len = length_kymograph_line
     H0, W0 = image_TZXYC.shape[2], image_TZXYC.shape[3]
-    
+    if coordinates_roi is not None:
+        raw_rx = float(coordinates_roi[frame, 0])
+        raw_ry = float(coordinates_roi[frame, 1])
+        if not (np.isfinite(raw_rx) and np.isfinite(raw_ry)):
+            raise ValueError(f"Non-finite ROI coordinate at frame {frame}: ({raw_rx}, {raw_ry})")
+        if not (0 <= int(round(raw_rx)) < W0 and 0 <= int(round(raw_ry)) < H0):
+            raise ValueError(
+                f"ROI coordinate ({raw_rx}, {raw_ry}) at frame {frame} "
+                f"is outside image bounds ({W0}x{H0})."
+            )
+
     if masks_TXY is not None:
         mask_xy = masks_TXY.max(axis=0)
         ys, xs = np.where(mask_xy > 0)
@@ -572,12 +597,12 @@ def plot_merged_image(
         # Bug fix: Get updated dimensions after padding
         H_padded, W_padded = image_TZXYC.shape[2], image_TZXYC.shape[3]
         
-        # Optional shift for better framing
-        shift_for_top = 15
-        y0 = max(0, y0 - shift_for_top)
-        y1 = max(0, y1 - shift_for_top)  # Bug fix: Also shift y1
+        # Optional shift for better framing (bound once so crop height is preserved)
+        shift_for_top = min(15, y0)
+        y0 -= shift_for_top
+        y1 -= shift_for_top
         
-        # Bug fix: Ensure crop doesn't exceed padded dimensions
+        # Ensure crop doesn't exceed padded dimensions
         y1 = min(H_padded, y1)
         x1 = min(W_padded, x1)
         
@@ -750,7 +775,9 @@ def plot_cell_images_individual(
     if masks_TXY is not None:
         mask_xy = masks_TXY.max(axis=0)
         ys, xs = np.where(mask_xy > 0)
-        if ys.size > 0:
+        if ys.size == 0:
+            raise ValueError("masks_TXY provided but contains no foreground pixels")
+        if True:
             y_min, y_max = ys.min(), ys.max()
             x_min, x_max = xs.min(), xs.max()
             center_y = (y_min + y_max) // 2
@@ -1004,7 +1031,9 @@ def plot_combined_cell_and_kymograph(
     if masks_TXY is not None:
         mask_xy = masks_TXY.max(axis=0)
         ys, xs = np.where(mask_xy > 0)
-        if ys.size > 0:
+        if ys.size == 0:
+            raise ValueError("masks_TXY provided but contains no foreground pixels")
+        if True:
             y_min, y_max = ys.min(), ys.max()
             x_min, x_max = xs.min(), xs.max()
             center_y = (y_min + y_max) // 2
@@ -1041,27 +1070,32 @@ def plot_combined_cell_and_kymograph(
     # Build kymographs
     y_kymo = length_kymograph_line
     x_kymo = num_time_points
+    half_kymo = y_kymo // 2
     kymographs = []
-    min_kymo_height = y_kymo  # Track minimum height
 
     for ch in range(number_of_channels):
-        kymograph = np.zeros((y_kymo, x_kymo))
+        kymograph = np.full((y_kymo, x_kymo), np.nan, dtype=np.float64)
         for i in range(x_kymo):
-            coord_x = int(np.round(coordinates_roi[i, 0]))
-            coord_y = int(np.round(coordinates_roi[i, 1]))
-            coord_x = np.clip(coord_x, 0, width - 1)
-            coord_y = np.clip(coord_y, 0, height - 1)
-            start_x = max(coord_x - y_kymo // 2, 0)
-            end_x = min(coord_x + y_kymo // 2, width)
-            range_x = np.arange(start_x, end_x, dtype=int)
-            current_y = len(range_x)
-            line_profile = image_TZXYC[i, 0, coord_y, range_x, ch]
-            kymograph[:current_y, i] = line_profile
-            min_kymo_height = min(min_kymo_height, current_y)
+            rx = float(coordinates_roi[i, 0])
+            ry = float(coordinates_roi[i, 1])
+            if not (np.isfinite(rx) and np.isfinite(ry)):
+                raise ValueError(f"Non-finite ROI coordinate at frame {i}: ({rx}, {ry})")
+            coord_x = int(np.round(rx))
+            coord_y = int(np.round(ry))
+            if not (0 <= coord_x < width and 0 <= coord_y < height):
+                raise ValueError(
+                    f"ROI coordinate ({coord_x}, {coord_y}) at frame {i} "
+                    f"is outside image bounds ({width}x{height})."
+                )
+            start_x = coord_x - half_kymo
+            end_x = start_x + y_kymo
+            src_start = max(start_x, 0)
+            src_end = min(end_x, width)
+            if src_end > src_start:
+                dst_start = src_start - start_x
+                dst_end = dst_start + (src_end - src_start)
+                kymograph[dst_start:dst_end, i] = image_TZXYC[i, 0, coord_y, src_start:src_end, ch]
         kymographs.append(kymograph)
-    
-    # Bug fix: Truncate all kymographs to same height
-    kymographs = [k[:min_kymo_height, :] for k in kymographs]
 
     # Create merged image
     frame = frame_for_merge
@@ -1635,6 +1669,7 @@ def plot_mean_trajectories_all(
         results_folder = Path('.').resolve()
     if color_map is None:
         color_map = ['darkgreen', 'black']
+    fig, ax = plt.subplots(figsize=fig_size)
     ax.set_facecolor('white')
 
     for index, ds in enumerate(selected_datasets):
@@ -2061,75 +2096,90 @@ def load_frap_datasets(
     subfolders = sorted(f for f in results_main_folder.iterdir() if f.is_dir())
 
     list_df_FRAP = []
-    total_number_cells = 0
+    rejection_reasons = []
 
-    for dataset_type in list_datasets:
-        for subfolder in subfolders:
-            match_patterns = subfolder_strings[dataset_type]
-            if not any(pat in subfolder.stem for pat in match_patterns):
-                continue
-
-            csv_files = sorted(
-                f for f in subfolder.glob("*.csv")
-                if "no_roi_detected" not in f.name
-                and "df_FRAP_fit" not in f.name
-                and not f.name.startswith("results_quantification_frap_")
+    for subfolder in subfolders:
+        matched_types = [
+            ds for ds in list_datasets
+            if any(pat in subfolder.stem for pat in subfolder_strings[ds])
+        ]
+        if not matched_types:
+            continue
+        if len(matched_types) > 1:
+            raise ValueError(
+                f"Subfolder '{subfolder.stem}' ambiguously matches multiple dataset types: {matched_types}."
             )
-            if not csv_files:
-                continue
+        dataset_type = matched_types[0]
 
-            selected_df = pd.read_csv(csv_files[0])
-            df = selected_df[['frame', selected_field, 'image_name']].copy()
-            df['dataset_type'] = dataset_type
-            df['subfolder_id'] = subfolder.stem
+        csv_files = sorted(
+            f for f in subfolder.glob("*.csv")
+            if "no_roi_detected" not in f.name
+            and "df_FRAP_fit" not in f.name
+            and not f.name.startswith("results_quantification_frap_")
+        )
+        if not csv_files:
+            rejection_reasons.append(f"{subfolder.stem}: no eligible CSV file")
+            continue
+        if len(csv_files) > 1:
+            raise ValueError(
+                f"Subfolder '{subfolder.stem}' contains multiple eligible CSV files: "
+                f"{[f.name for f in csv_files]}. Keep exactly one input table per subfolder."
+            )
 
-            # Unique cell IDs
-            unique_cells = df['image_name'].unique()
-            cell_id_map = {
-                cell: f"{subfolder.stem}_{i}"
-                for i, cell in enumerate(unique_cells, start=1)
-            }
-            df['cell_id'] = df['image_name'].map(cell_id_map)
+        selected_df = pd.read_csv(csv_files[0])
+        df = selected_df[['frame', selected_field, 'image_name']].copy()
+        df['dataset_type'] = dataset_type
+        df['subfolder_id'] = subfolder.stem
 
-            # Quality check
-            if apply_quality_check:
-                keep = []
-                for cell in df['image_name'].unique():
-                    cell_data = df[df['image_name'] == cell]
-                    subset = cell_data[cell_data['frame'] <= 20]
-                    if subset.empty:
-                        continue
-                    drop = subset[selected_field].iloc[0] - subset[selected_field].min()
-                    if drop > drop_threshold:
-                        keep.append(cell_data)
-                    else:
-                        print(
-                            f"Cell {cell} in {subfolder.stem} dropped "
-                            f"due to insufficient drop ({drop:.2f})"
-                        )
-                df = pd.concat(keep, ignore_index=True) if keep else pd.DataFrame()
+        # Unique cell IDs
+        unique_cells = df['image_name'].unique()
+        cell_id_map = {
+            cell: f"{subfolder.stem}_{i}"
+            for i, cell in enumerate(unique_cells, start=1)
+        }
+        df['cell_id'] = df['image_name'].map(cell_id_map)
 
-            # Min–max normalization
-            if apply_min_max_normalization and not df.empty:
-                normalized = []
-                for cell in df['image_name'].unique():
-                    cell_data = df[df['image_name'] == cell].copy()
-                    mn = cell_data[selected_field].min()
-                    mx = cell_data[selected_field].max()
-                    if mx > mn:
-                        cell_data[selected_field] = (
-                            cell_data[selected_field] - mn
-                        ) / (mx - mn)
-                    else:
-                        cell_data[selected_field] = 0.0
-                    normalized.append(cell_data)
-                df = pd.concat(normalized, ignore_index=True)
+        # Quality check
+        if apply_quality_check:
+            keep = []
+            for cell in df['image_name'].unique():
+                cell_data = df[df['image_name'] == cell]
+                subset = cell_data[cell_data['frame'] <= 20]
+                if subset.empty:
+                    rejection_reasons.append(f"{subfolder.stem}/{cell}: no frames <= 20")
+                    continue
+                drop = subset[selected_field].iloc[0] - subset[selected_field].min()
+                if np.isfinite(drop) and drop > drop_threshold:
+                    keep.append(cell_data)
+                else:
+                    msg = f"{subfolder.stem}/{cell}: insufficient drop ({drop:.2f})"
+                    rejection_reasons.append(msg)
+                    print(f"Cell {cell} in {subfolder.stem} dropped due to insufficient drop ({drop:.2f})")
+            df = pd.concat(keep, ignore_index=True) if keep else pd.DataFrame()
 
-            if not df.empty:
-                list_df_FRAP.append(df)
-                total_number_cells += df['cell_id'].nunique()
+        # Min–max normalization
+        if apply_min_max_normalization and not df.empty:
+            normalized = []
+            for cell in df['image_name'].unique():
+                cell_data = df[df['image_name'] == cell].copy()
+                mn = cell_data[selected_field].min()
+                mx = cell_data[selected_field].max()
+                if mx > mn:
+                    cell_data[selected_field] = (cell_data[selected_field] - mn) / (mx - mn)
+                else:
+                    cell_data[selected_field] = 0.0
+                normalized.append(cell_data)
+            df = pd.concat(normalized, ignore_index=True)
+
+        if not df.empty:
+            list_df_FRAP.append(df)
+
+    if not list_df_FRAP:
+        detail = "; ".join(rejection_reasons[:10]) if rejection_reasons else "no matching subfolders"
+        raise ValueError(f"No FRAP trajectories loaded from '{results_main_folder}' ({detail}).")
 
     combined_df = pd.concat(list_df_FRAP, ignore_index=True)
+    total_number_cells = int(combined_df['cell_id'].nunique())
     print("Combined DataFrame shape:", combined_df.shape)
     print("Total number of processed cells:", total_number_cells)
     return combined_df, total_number_cells

@@ -1377,7 +1377,19 @@ def test_wave_b_engine_and_ml_regressions(tmp_path):
     loss_fold_logits = ML.validate(model, loader, bce_logits, "cpu", fold_idx=0)
     loss_fold_prob = ML.validate(model, loader, bce_prob, "cpu", fold_idx=0)
     assert loss_fold_logits == pytest.approx(loss_fold_prob, rel=1e-4, abs=1e-4)
-    assert np.isnan(ML.validate(model, [], bce_logits, "cpu"))
+    with pytest.raises(ValueError, match="zero samples"):
+        ML.validate(model, [], bce_logits, "cpu")
+    # Unequal batch sizes must be sample-weighted under reduction='mean'
+    x_b1 = torch.zeros((1, 2, 11, 11), dtype=torch.float32)
+    y_b1 = torch.tensor([0.0], dtype=torch.float32)
+    x_b3 = torch.zeros((3, 2, 11, 11), dtype=torch.float32)
+    y_b3 = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32)
+    l_b1 = ML.validate(model, [(x_b1, y_b1)], bce_logits, "cpu", fold_idx=0)
+    l_b3 = ML.validate(model, [(x_b3, y_b3)], bce_logits, "cpu", fold_idx=0)
+    l_weighted = ML.validate(model, [(x_b1, y_b1), (x_b3, y_b3)], bce_logits, "cpu", fold_idx=0)
+    assert l_weighted == pytest.approx((1.0 * l_b1 + 3.0 * l_b3) / 4.0, rel=1e-5, abs=1e-5)
+    with pytest.raises(ValueError, match="reduction"):
+        ML.validate(model, loader, torch.nn.BCEWithLogitsLoss(reduction="none"), "cpu")
 
     # 2. ParticleDataset raises FileNotFoundError on empty directory
     empty_dir = tmp_path / "empty_crops"
@@ -1423,14 +1435,22 @@ def test_wave_b_engine_and_ml_regressions(tmp_path):
     assert arr_a[0, 0] == 2.0 and arr_a[0, 1] == 10.0 and arr_a[0, 2] == -1.0
     assert arr_b[0, 0] == 20.0 and arr_b[0, 1] == 100.0 and arr_b[0, 2] == -1.0
 
-    # 7. CellposeTimeSeries._link_cells_across_time expires disappeared cells across empty frames
+    # 7. CellposeTimeSeries._link_cells_across_time matches exact linking_memory boundary (m-1, m, m+1)
     m_cell = np.zeros((16, 16), dtype=np.int32)
     m_cell[4:10, 4:10] = 1
     m_empty = np.zeros((16, 16), dtype=np.int32)
-    cts = mi.CellposeTimeSeries(np.zeros((5, 1, 16, 16, 1), dtype=np.uint16), linking_memory=2)
-    linked = cts._link_cells_across_time([m_cell, m_empty, m_empty, m_empty, m_cell])
-    assert int(np.max(linked[0])) == 1
-    assert int(np.max(linked[-1])) == 2  # original cell 1 expired after >=2 empty frames
+    m_other = np.zeros((16, 16), dtype=np.int32)
+    m_other[11:15, 11:15] = 1
+    cts = mi.CellposeTimeSeries(np.zeros((6, 1, 16, 16, 1), dtype=np.uint16), linking_memory=2)
+    # m-1 = 1 gap -> relinked (id 1)
+    assert int(np.max(cts._link_cells_across_time([m_cell, m_empty, m_cell])[-1])) == 1
+    assert int(cts._link_cells_across_time([m_cell, m_other, m_cell])[-1][6, 6]) == 1
+    # m = 2 gap -> relinked (id 1)
+    assert int(np.max(cts._link_cells_across_time([m_cell, m_empty, m_empty, m_cell])[-1])) == 1
+    assert int(cts._link_cells_across_time([m_cell, m_other, m_other, m_cell])[-1][6, 6]) == 1
+    # m+1 = 3 gap -> expired (new id 2)
+    assert int(np.max(cts._link_cells_across_time([m_cell, m_empty, m_empty, m_empty, m_cell])[-1])) == 2
+    assert int(cts._link_cells_across_time([m_cell, m_other, m_other, m_other, m_cell])[-1][6, 6]) == 3
 
     # 8. SpotDetection(calculate_intensity=False) retains all channels
     mov_2ch = np.zeros((1, 32, 32, 2), dtype=np.uint16)
@@ -1536,17 +1556,16 @@ def test_wave_c_dedup_and_cleanup_regressions(tmp_path, caplog):
     assert fake_stream.closed is True
     assert list(dst_dir.iterdir()) == []
 
-    # 3. _sanitize_spot_detection_image preserves native dtypes and cleans NaN/Inf
+    # 3. _sanitize_spot_detection_image preserves native dtypes and fails loudly on NaN/Inf or int32 > 2**24
     u16 = np.array([[0, 10]], dtype=np.uint16)
     assert mi._sanitize_spot_detection_image(u16).dtype == np.uint16
-    f32 = np.array([[1.0, np.nan, np.inf, -np.inf, 5.0]], dtype=np.float32)
-    f32_clean = mi._sanitize_spot_detection_image(f32)
-    assert f32_clean.dtype == np.float32 and np.all(np.isfinite(f32_clean))
-    assert f32_clean[0, 1] == pytest.approx(3.0)
-    assert f32_clean[0, 2] == pytest.approx(5.0)
-    assert f32_clean[0, 3] == pytest.approx(1.0)
+    for bad in (np.array([[1.0, np.nan]], dtype=np.float32), np.array([[1.0, np.inf]], dtype=np.float32)):
+        with pytest.raises(ValueError, match="non-finite"):
+            mi._sanitize_spot_detection_image(bad)
+    with pytest.raises(ValueError, match="exact float32 integer range"):
+        mi._sanitize_spot_detection_image(np.array([[0, 2**24 + 5]], dtype=np.int32))
 
-    # 4. Photobleaching._build_roi_mask works and malformed precalculated_list_decay_rates logs warning
+    # 4. Photobleaching._build_roi_mask validates masks/ROIs & rejects malformed precalculated rates loudly
     mov_pb = np.zeros((6, 1, 16, 16, 1), dtype=np.float32)
     for t in range(6):
         mov_pb[t, :, :, :, 0] = 100.0 * np.exp(-0.15 * t)
@@ -1556,9 +1575,19 @@ def test_wave_c_dedup_and_cleanup_regressions(tmp_path, caplog):
         precalulated_list_decay_rates=["bad", "entry"], show_plot=False,
     )
     assert pb._build_roi_mask().shape == (16, 16)
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(ValueError, match="non-numeric"):
         pb.apply_photobleaching_correction()
-    assert any("malformed decay rate" in rec.message for rec in caplog.records)
+    # Accepts valid 2-element NumPy array (no ambiguous truth-value error)
+    pb_ok = mi.Photobleaching(
+        mov_pb, mask_YX=mask_pb, mode="inside_cell",
+        precalulated_list_decay_rates=np.array([0.15, 100.0], dtype=float), show_plot=False,
+    )
+    pb_res = pb_ok.apply_photobleaching_correction()
+    assert pb_res is not None
+    with pytest.raises(ValueError, match="mask_YX"):
+        mi.Photobleaching(mov_pb, mask_YX=np.ones((2, 16, 16), dtype=bool), mode="inside_cell", show_plot=False)
+    with pytest.raises(ValueError, match="empty"):
+        mi.Photobleaching(mov_pb, mask_YX=np.zeros((16, 16), dtype=bool), mode="inside_cell", show_plot=False)._build_roi_mask()
 
     # 5. Correlation linear vs multi-tau lag-0 parity after _prepare_sample_pair extraction
     rng = np.random.default_rng(7)
@@ -1597,6 +1626,80 @@ def test_wave_c_dedup_and_cleanup_regressions(tmp_path, caplog):
         np.arange(200, dtype=np.float32).reshape(10, 10, 2), show_plot=False
     )
     plt.close("all")
+
+
+def test_audit_8917da0_engine_regressions():
+    """Regressions for Audit 8917da0 core engine fixes (#03, #15, #22, #23, #24)."""
+    # #03: ParticleMotion always filters spot_type even when only Ch1 rows exist
+    df_ch1_only = pd.DataFrame({
+        "frame": [0, 1, 2],
+        "particle": [0, 0, 0],
+        "cell_id": [1, 1, 1],
+        "spot_type": [1, 1, 1],
+        "x": [1.0, 2.0, 3.0],
+        "y": [1.0, 1.5, 2.0],
+    })
+    with pytest.raises(ValueError, match="spot_type"):
+        mi.ParticleMotion(
+            df_ch1_only, step_size_in_sec=1.0, microns_per_pixel=0.13,
+            spot_type=0, show_plot=False,
+        )
+
+    # #23: Correlation rejects mismatched 2D primary vs 1D secondary row count & failed exp_tail
+    with pytest.raises(ValueError, match="rows|samples|shape|match"):
+        mi.Correlation(np.ones((3, 20)), secondary_data=np.ones(20), show_plot=False)
+    with pytest.raises(RuntimeError, match="exp_tail"):
+        mi.Correlation(
+            np.ones((2, 10)), max_lag=2, multi_tau=False, return_full=False,
+            correct_baseline=True, baseline_method="exp_tail",
+            use_linear_projection_for_lag_0=False, show_plot=False,
+        ).run()
+
+    # #15: Lag-0 error untouched when unprojected; NaN when projected without bootstrap; finite SE with bootstrap
+    rng = np.random.default_rng(123)
+    t_sig = 5.0 + np.cumsum(rng.normal(0.0, 1.0, size=(8, 60)), axis=1)
+    _, err_noproj, lags_np, _, _ = mi.Correlation(
+        t_sig, max_lag=12, multi_tau=False, return_full=False,
+        use_linear_projection_for_lag_0=False, use_bootstrap=False, show_plot=False,
+    ).run()
+    assert lags_np[0] == 0 and np.isfinite(err_noproj[0]) and err_noproj[0] >= 0.0
+    _, err_proj_noboot, _, _, _ = mi.Correlation(
+        t_sig, max_lag=12, multi_tau=False, return_full=False,
+        use_linear_projection_for_lag_0=True, use_bootstrap=False, show_plot=False,
+    ).run()
+    assert np.isnan(err_proj_noboot[0])
+    c_boot = mi.Correlation(
+        t_sig, max_lag=12, multi_tau=False, return_full=False,
+        use_linear_projection_for_lag_0=True, use_bootstrap=True, show_plot=False,
+    )
+    c_boot.BOOTSTRAP_ITERATIONS = 30
+    _, err_proj_boot, _, _, _ = c_boot.run()
+    assert np.isfinite(err_proj_boot[0]) and err_proj_boot[0] > 0.0
+
+    # #22: Multi-tau Stage 1 never overwrites raw finest-stage lag 8
+    sig_mt = 10.0 + rng.normal(0.0, 1.0, size=(4, 64))
+    c_lin, _, lags_lin, _, _ = mi.Correlation(
+        sig_mt, max_lag=12, multi_tau=False, return_full=False,
+        use_linear_projection_for_lag_0=False, nan_handling="ignore", show_plot=False,
+    ).run()
+    c_mt, _, lags_mt, _, _ = mi.Correlation(
+        sig_mt, max_lag=12, multi_tau=True, return_full=False,
+        use_linear_projection_for_lag_0=False, nan_handling="ignore", show_plot=False,
+    ).run()
+    idx_lin_8 = int(np.where(lags_lin == 8)[0][0])
+    idx_mt_8 = int(np.where(lags_mt == 8)[0][0])
+    assert c_mt[idx_mt_8] == pytest.approx(c_lin[idx_lin_8], rel=1e-6, abs=1e-6)
+
+    # #24: AutoThreshold.resolve_foreground_mask_2d max-projects 3D masks instead of taking slice 0
+    mask_3d = np.zeros((3, 12, 12), dtype=bool)
+    mask_3d[2, 4:8, 4:8] = True
+    resolved_2d = mi.AutoThreshold.resolve_foreground_mask_2d(np.zeros((12, 12), dtype=np.float32), mask=mask_3d)
+    assert resolved_2d.shape == (12, 12) and int(resolved_2d.sum()) == 16
+    img_3d = np.full((3, 12, 12), 100.0, dtype=np.float32)
+    img_3d[2, 6, 6] = 2000.0
+    th_3d = mi.AutoThreshold(img_3d, mask=mask_3d, use_3d=True).calculate()
+    assert np.isfinite(th_3d)
+
 
 
 

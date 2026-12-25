@@ -323,14 +323,23 @@ class ParticleDataset(Dataset):
 
 
 def validate(model, loader, criterion, device, fold_idx=None):
-    """Evaluate average validation loss while preserving the model's training mode."""
+    """Evaluate sample-weighted average validation loss while preserving training mode."""
+    reduction = getattr(criterion, "reduction", "mean")
+    if reduction not in ("mean", "sum"):
+        raise ValueError(
+            f"Unsupported criterion reduction for validate(): {reduction!r}. "
+            "Expected 'mean' or 'sum'."
+        )
     was_training = model.training
     model.eval()
-    validation_loss = 0.0
-    n_batches = 0
+    total_loss = 0.0
+    total_samples = 0
     try:
         with torch.no_grad():
             for inputs, labels in loader:
+                batch_size = int(inputs.size(0))
+                if batch_size == 0:
+                    continue
                 inputs = inputs.float().to(device)
                 labels = labels.unsqueeze(1).float().to(device)
                 if isinstance(criterion, nn.BCEWithLogitsLoss):
@@ -345,11 +354,14 @@ def validate(model, loader, criterion, device, fold_idx=None):
                         )
                     else:
                         outputs = model(inputs)
-                validation_loss += criterion(outputs, labels).item()
-                n_batches += 1
+                batch_loss = float(criterion(outputs, labels).item())
+                total_loss += batch_loss * batch_size if reduction == "mean" else batch_loss
+                total_samples += batch_size
     finally:
         model.train(was_training)
-    return validation_loss / n_batches if n_batches > 0 else float("nan")
+    if total_samples == 0:
+        raise ValueError("Validation loader yielded zero samples.")
+    return total_loss / total_samples
 
 
 def run_network(

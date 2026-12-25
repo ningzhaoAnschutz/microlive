@@ -1,6 +1,6 @@
 # MicroLive Simulation Validation Report
 
-**Generated:** 2026-12-24 18:51:44  
+**Generated:** 2026-12-24 19:58:12  
 **Status:** ✅ ALL PASS
 
 ---
@@ -109,11 +109,22 @@
 
 *Evaluates spot detection accuracy using MicroLive automatic thresholding. Measures ground truth recall (≥80%), mean matched position error (≤2.5 px), and precision (≥2%) using a 5-pixel matching radius.*
 
-- Recall (true positive rate): 94.0%
-- Precision: 3.2%
-- Mean matched error: 0.55 px
+- Recall (true positive rate, frame 60): 94.0%
+- Precision: 3.22%
+- F1: 6.23%
+- Mean matched XY error: 0.55 px
 - Ground truth: 50
 - Detected: 1460
+
+*Multi-frame raw 3D candidate diagnostics (pre-tracking LoG maxima):*
+
+| Frame | GT | Detected | Matched | Recall | Precision | F1 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 0 | 8 | 1499 | 8 | 100.0% | 0.53% | 1.06% |
+| 30 | 43 | 1444 | 41 | 95.3% | 2.84% | 5.51% |
+| 60 | 50 | 1460 | 47 | 94.0% | 3.22% | 6.23% |
+| 90 | 44 | 1503 | 43 | 97.7% | 2.86% | 5.56% |
+| 119 | 3 | 1489 | 3 | 100.0% | 0.20% | 0.40% |
 
 ---
 
@@ -132,10 +143,12 @@
 
 **Status:** ✅ PASS
 
-*Validates that detected spots are correctly assigned to nucleus or cytosol. Compares tracked spot compartment labels against ground truth. Requires ≥50% detection recall and ≥75% compartment accuracy.*
+*Validates that tracked spots are correctly assigned to nucleus or cytosol using frame-wise 1-to-1 matching against ground truth (no GT row reuse). Requires ≥10 matched tracked spots and ≥75% conditional compartment accuracy; all-movie GT recall and precision are reported alongside accuracy.*
 
-- Compartment accuracy: 93.7%
+- Conditional compartment accuracy: 93.7%
 - Correct: 1277/1363
+- GT recall (vs 4532 all-movie Ch0 rows): 30.1%
+- Precision: 100.0%
 
 ---
 
@@ -148,6 +161,8 @@
 - Tracking channel: Ch 0
 - Config D: 0.000169 µm²/s
 - Measured D: 0.000141 µm²/s
+- Measured D (px): 0.008332 px²/s
+- Linear fit R²: 0.9901
 - Error: 16.7%
 - Particles tracked: 28
 
@@ -174,11 +189,11 @@
 
 **Status:** ✅ PASS
 
-*Validates that the MicroLive GUI module compiles without syntax errors. Checks: (1) Python syntax validation using py_compile, (2) module spec validation using importlib, and (3) core package import verification. Reports file size and line count for the GUI module.*
+*Validates that the MicroLive GUI module compiles without syntax errors. Checks: (1) Python syntax validation using in-memory compile(), (2) module spec validation using importlib, and (3) core package import verification. Reports file size and line count for the GUI module.*
 
 - File: app.py
-- Lines of code: 23,476
-- File size: 1,148,162 bytes
+- Lines of code: 23,397
+- File size: 1,144,389 bytes
 - Syntax OK: ✅
 - Package import OK: ✅
 

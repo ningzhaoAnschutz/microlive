@@ -2735,5 +2735,56 @@ def test_wave_c_gui_dedup_regressions(design_window, tmp_path):
     assert ax_corr.yaxis.label.get_fontsize() == pytest.approx(8.0)
 
 
+def test_audit_8917da0_gui_regressions(design_window):
+    """Regressions for Audit 8917da0 GUI fixes (#27, #35, #36/#48)."""
+    win = design_window
+
+    # #27: on_remove_unpaired_cells_changed invalidates downstream tracking & photobleaching state
+    win.cellpose_masks_cyto = np.ones((16, 16), dtype=np.int32)
+    win.cellpose_masks_nuc = np.ones((16, 16), dtype=np.int32)
+    win.corrected_image = np.zeros((2, 1, 16, 16, 1), dtype=np.float32)
+    win.photobleaching_calculated = True
+    win.df_tracking = pd.DataFrame({"frame": [0], "particle": [0], "cell_id": [1], "x": [1.0], "y": [1.0]})
+    with patch.object(win, "plot_cellpose_results"):
+        win.on_remove_unpaired_cells_changed(Qt.Checked)
+    assert win.corrected_image is None
+    assert win.photobleaching_calculated is False
+    assert win.df_tracking is None or win.df_tracking.empty
+
+    # #35: Rapid double-save preserves and restores original Apply button text
+    win.edit_working_mask = np.ones((16, 16), dtype=np.int32)
+    win.edit_current_mask_key = "cellpose_cyto"
+    win.edit_source_is_tyx = False
+    win.edit_original_mask = win.edit_working_mask.copy()
+    win.edit_original_2d = win.edit_working_mask.copy()
+    win.edit_target_is_3d = False
+    win.edit_target_mask_type = "cyto"
+    win.cellpose_masks_cyto = np.ones((16, 16), dtype=np.int32)
+    win.btn_apply_edits.setText("Apply & Save Edits")
+    win._apply_btn_feedback_active = False
+    with (
+        patch.object(win, "_refresh_edit_mask_selector"),
+        patch.object(win, "plot_cellpose_results"),
+        patch.object(win, "plot_edit_mode"),
+        patch.object(win, "_update_edit_buttons_state"),
+    ):
+        win.apply_and_save_edits()
+        win.apply_and_save_edits()
+    assert win.btn_apply_edits.text() == "✓ Saved!"
+    win._restore_apply_button()
+    assert win.btn_apply_edits.text() == "Apply & Save Edits"
+
+    # #36/#48: Hidden scatter radio controls removed; overlay draw invoked directly
+    assert not hasattr(win, "dist_view_scatter_radio")
+    assert not hasattr(win, "dist_view_overlay_radio")
+    assert not hasattr(win, "_draw_distance_scatter")
+    win.distance_coloc_results = {"dummy": True}
+    with patch.object(win, "_draw_distance_overlay") as m_ov:
+        win.on_distance_frame_changed(0)
+    m_ov.assert_called_once()
+    win.distance_coloc_results = None
+
+
+
 
 

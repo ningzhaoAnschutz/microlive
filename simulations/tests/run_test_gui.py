@@ -356,12 +356,17 @@ def test_compartment_assignment(gui_dir: Path, gt_dir: Path) -> Dict:
                 matched += 1
                 gt_match = gt_frame.iloc[distances.argmin()]
                 
-                # Compare compartment (derive from 'compartment' text if 'is_nuc' is absent)
+                # Compare compartment (derive strictly from 'compartment' text if 'is_nuc' is absent)
                 if 'is_nuc' in gui_row.index and pd.notna(gui_row['is_nuc']):
                     gui_is_nuc = int(bool(gui_row['is_nuc']))
                 else:
                     comp_val = str(gui_row.get('compartment', '')).strip().lower()
-                    gui_is_nuc = 1 if comp_val in ('nucleus', 'nuc') else 0
+                    if comp_val in ('nucleus', 'nuc'):
+                        gui_is_nuc = 1
+                    elif comp_val in ('cytosol', 'cyto', 'cytoplasm'):
+                        gui_is_nuc = 0
+                    else:
+                        raise ValueError(f"Unknown compartment value in GUI tracking output: {gui_row.get('compartment')!r}")
                 gt_is_nuc = int(bool(gt_match.get('is_nuc', 0)))
                 
                 if gui_is_nuc == gt_is_nuc:
@@ -495,12 +500,14 @@ def test_msd(metadata: Dict, config: Dict) -> Dict:
     print(f"  Config D: {D_config:.6f} µm²/s")
     print(f"  GUI D: {D_gui:.6f} µm²/s")
     
-    if D_config > 0:
+    if D_config < 0:
+        raise ValueError(f"Configured D must be >= 0, got {D_config}")
+    elif D_config > 0:
         error = abs(D_gui - D_config) / D_config
+        passed = error <= THRESHOLD_MSD
     else:
-        error = 0
-    
-    passed = error <= THRESHOLD_MSD
+        error = abs(D_gui)
+        passed = error <= 1e-6
     status = "✅" if passed else "❌"
     
     print(f"  Error: {error:.1%} {status}")
@@ -880,7 +887,9 @@ def generate_report(results: Dict, output_path: Path, config: Dict) -> str:
             lines.append(f"- Cell matching complete: {'Yes' if result.get('matching_complete') else 'No'}")
         
         elif name == 'Photobleaching':
-            if 'channel_results' in result:
+            if 'missing_key' in result:
+                lines.append(f"- Missing metadata key: `{result['missing_key']}`")
+            elif 'channel_results' in result:
                 lines.append("")
                 lines.append("| Channel | Config k | GUI k | Config retained | GUI retained | Abs retained error |")
                 lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
@@ -891,9 +900,18 @@ def generate_report(results: Dict, output_path: Path, config: Dict) -> str:
                     )
         
         elif name == 'MSD':
-            lines.append(f"- Config D: {result.get('D_config', 0):.6f} µm²/s")
-            lines.append(f"- GUI D: {result.get('D_gui', 0):.6f} µm²/s")
-            lines.append(f"- Error: {result.get('error', 0):.1%}")
+            if 'missing_key' in result:
+                lines.append(f"- Missing metadata key: `{result['missing_key']}`")
+            else:
+                d_cfg = result.get('D_config')
+                d_gui = result.get('D_gui')
+                err_val = result.get('error')
+                lines.append(f"- Config D: {f'{d_cfg:.6f} µm²/s' if isinstance(d_cfg, (int, float)) else 'N/A'}")
+                lines.append(f"- GUI D: {f'{d_gui:.6f} µm²/s' if isinstance(d_gui, (int, float)) else 'N/A'}")
+                if isinstance(err_val, (int, float)):
+                    lines.append(f"- Error: {err_val:.1%}")
+                else:
+                    lines.append(f"- Error: {err_val if err_val is not None else 'N/A'}")
         
         elif name == 'Colocalization':
             lines.append("")

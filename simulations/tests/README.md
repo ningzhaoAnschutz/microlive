@@ -23,10 +23,10 @@ python run_test.py --sim-dir ../results_multicell --config ../config_multicell.y
 | Ground Truth Quality | <10% particles in background |
 | Colocalization | ≤25% error on Ch1/Ch2 rates |
 | Photobleaching | ≤0.10 retained intensity error |
-| Spot Detection | ≥80% true positive rate, ≤2.5 px mean error, ≥2% precision |
+| Spot Detection | Raw 3D candidate recall ≥80%, ≤2.5 px mean XY error, ≥2% precision (multi-frame F1 reported) |
 | Position Accuracy | ≥min_matches (≥10 or ≥1% GT), ≥50% precision, ≤5.0 px mean error |
-| Compartment Assignment | ≥75% nucleus/cytosol accuracy |
-| MSD Recovery | ≤50% error on D coefficient |
+| Compartment Assignment | ≥10 matched tracked spots (1-to-1 frame-wise), ≥75% conditional accuracy (GT recall & precision reported) |
+| MSD Recovery | ≤50% error on D (µm²/s); reports both `D_px2_s` and true linear fit `R²` |
 | Colocalization Recovery | ≤25% error (ML-based) |
 | GUI Syntax | app.py compiles without errors |
 

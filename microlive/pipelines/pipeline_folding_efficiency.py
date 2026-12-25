@@ -10,12 +10,14 @@ def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, S
                     CROP_SIZE_PX, max_crops_to_display, selected_time_point, list_quality_text,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,
                     list_psfs=None):
     
-    def _to_nm(val):
+    def _um_to_nm(val, name):
         fval = float(val)
-        return int(round(fval * 1000)) if 0 < fval < 10 else int(round(fval))
+        if not np.isfinite(fval) or fval <= 0:
+            raise ValueError(f"{name} must be a finite positive value in micrometers, got {val!r}.")
+        return int(round(fval * 1000.0))
 
-    pixel_xy_nm = _to_nm(pixel_xy_um)
-    voxel_z_nm = _to_nm(voxel_z_um)
+    pixel_xy_nm = _um_to_nm(pixel_xy_um, "pixel_xy_um")
+    voxel_z_nm = _um_to_nm(voxel_z_um, "voxel_z_um")
     metadata = {
         "computer_user_name": computer_user_name,
         "Date and Time": pd.Timestamp.now().round('min'),
@@ -364,8 +366,8 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         max_spots_for_threshold=max_spots_for_threshold,
         channels_cytosol=channels_cytosol,
         channels_nucleus=channels_nucleus,
-        pixel_xy_um=list_voxels[1],
-        voxel_z_um=list_voxels[0], 
+        pixel_xy_um=float(list_voxels[1]) / 1000.0,
+        voxel_z_um=float(list_voxels[0]) / 1000.0, 
         channel_for_tracking=channel_for_tracking, 
         channel_folding=channel_folding, 
         CROP_SIZE_PX=crop_size,    

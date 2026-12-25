@@ -6549,7 +6549,11 @@ class MicroLiveGUI(QMainWindow):
                     self.cellpose_masks_cyto, self.cellpose_masks_nuc = mi.CellSegmentation.synchronize_masks(
                         self.cellpose_masks_cyto, self.cellpose_masks_nuc
                     )
-        
+
+        # Invalidate downstream results whose cell_id labels depended on prior masks
+        self.corrected_image = None
+        self.photobleaching_calculated = False
+        self._clear_all_tracking_data()
         self.plot_cellpose_results()
 
     def get_border_touching_labels(self, masks):
@@ -8593,24 +8597,21 @@ class MicroLiveGUI(QMainWindow):
         self.edit_original_2d = self.edit_working_mask.copy()
         
         # Provide prominent visual feedback on the button itself
-        original_text = self.btn_apply_edits.text()
-        original_style = self.btn_apply_edits.styleSheet()
+        if not getattr(self, '_apply_btn_feedback_active', False):
+            self._apply_btn_default_text = self.btn_apply_edits.text()
+            self._apply_btn_default_style = self.btn_apply_edits.styleSheet()
+            self._apply_btn_feedback_active = True
         self.btn_apply_edits.setText("✓ Saved!")
         self.btn_apply_edits.setStyleSheet("background-color: #228B22; font-weight: bold; color: white;")
         # Restore button after 2 seconds (parented QTimer auto-cancels if window closes)
-        prev_timer = getattr(self, '_apply_btn_restore_timer', None)
-        if prev_timer is not None:
-            try:
-                prev_timer.stop()
-                prev_timer.deleteLater()
-            except RuntimeError:
-                pass
-        self._apply_btn_restore_timer = QTimer(self)
-        self._apply_btn_restore_timer.setSingleShot(True)
-        self._apply_btn_restore_timer.timeout.connect(
-            lambda: self._restore_apply_button(original_text, original_style)
-        )
-        self._apply_btn_restore_timer.start(2000)
+        timer = getattr(self, '_apply_btn_restore_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._restore_apply_button)
+            self._apply_btn_restore_timer = timer
+        timer.stop()
+        timer.start(2000)
         
         # Update mask selector to reflect changes
         self._refresh_edit_mask_selector()
@@ -8630,13 +8631,16 @@ class MicroLiveGUI(QMainWindow):
         self._update_edit_buttons_state()
         self.plot_edit_mode()
 
-    def _restore_apply_button(self, original_text, original_style):
+    def _restore_apply_button(self, original_text=None, original_style=None):
         """Restore the Apply & Save button to its original state."""
+        text = getattr(self, '_apply_btn_default_text', original_text)
+        style = getattr(self, '_apply_btn_default_style', original_style)
+        self._apply_btn_feedback_active = False
         btn = getattr(self, 'btn_apply_edits', None)
-        if btn is not None:
+        if btn is not None and text is not None:
             try:
-                btn.setText(original_text)
-                btn.setStyleSheet(original_style)
+                btn.setText(text)
+                btn.setStyleSheet(style or "")
             except RuntimeError:
                 pass
 
@@ -17714,13 +17718,7 @@ class MicroLiveGUI(QMainWindow):
         layout.addWidget(self.dist_percell_group)
         
         # Hidden radio buttons (keep for functionality but don't show)
-        self.dist_view_scatter_radio = QRadioButton("Scatter")
-        self.dist_view_scatter_radio.setChecked(False)  # Default to overlay
-        self.dist_view_scatter_radio.setVisible(False)
-        self.dist_view_overlay_radio = QRadioButton("Overlay")
-        self.dist_view_overlay_radio.setChecked(True)  # Default to overlay
-        self.dist_view_overlay_radio.setVisible(False)
-        self.dist_view_scatter_radio.toggled.connect(self.display_distance_colocalization)
+        # Overlay is the sole active distance-colocalization view mode.
         
         # Matplotlib canvas with Z-slider (matching Tracking tab layout)
         self.figure_dist_coloc = Figure(facecolor='black')
@@ -18497,12 +18495,8 @@ class MicroLiveGUI(QMainWindow):
         # Update per-cell table from frame-correct tracking data
         self._update_distance_percell_table(ch0, ch1, cell_selection)
         
-        # Draw visualization
-        is_scatter = self.dist_view_scatter_radio.isChecked()
-        if is_scatter:
-            self._draw_distance_scatter()
-        else:
-            self._draw_distance_overlay()
+        # Draw overlay visualization
+        self._draw_distance_overlay()
 
     def _update_distance_percell_table(self, ch0, ch1, cell_selection=None):
         """Update the per-cell results table from frame-correct tracking data."""
@@ -18537,79 +18531,6 @@ class MicroLiveGUI(QMainWindow):
             lines.append(f"{int(cell_id):>6} | {ch0_only:>10} | {ch1_only:>10} | {coloc:>11} | {total:>6} | {pct:>7.1f}%")
         
         self.dist_percell_table.setText("\n".join(lines))
-
-    def _draw_distance_scatter(self):
-        """Draw scatter plot of spot classifications for the current frame.
-        
-        Uses df_tracking['is_colocalized_distance'] for frame-correct classification.
-        """
-        fig = self.figure_dist_coloc
-        fig.clear()
-        ax = fig.add_subplot(111)
-        ax.set_facecolor('#1a1a1a')
-        
-        results = self.distance_coloc_results
-        ch0, ch1 = results['channel_0'], results['channel_1']
-        cell_selection = results.get('cell_selection')
-        frame_idx = self.dist_frame_slider.value() if hasattr(self, 'dist_frame_slider') else self.current_frame
-        
-        # Get colors for each channel
-        color_ch0 = self._get_channel_color_for_scatter(ch0)
-        color_ch1 = self._get_channel_color_for_scatter(ch1)
-        
-        # Use frame-correct tracking data
-        if 'is_colocalized_distance' in self.df_tracking.columns:
-            df_frame = self.df_tracking[
-                (self.df_tracking['frame'] == frame_idx) &
-                self.df_tracking['spot_type'].isin([ch0, ch1]) &
-                self.df_tracking['is_colocalized_distance'].notna()
-            ].copy()
-            if cell_selection is not None and cell_selection >= 0:
-                df_frame = df_frame[df_frame['cell_id'] == cell_selection]
-            
-            coloc_mask = df_frame['is_colocalized_distance'].astype(bool)
-            df_ch0_only = df_frame[(df_frame['spot_type'] == ch0) & ~coloc_mask]
-            df_ch1_only = df_frame[(df_frame['spot_type'] == ch1) & ~coloc_mask]
-            df_both = df_frame[coloc_mask]
-        else:
-            # Fallback to engine output
-            df_ch0_only = results['df_ch0_only']
-            df_ch1_only = results['df_ch1_only']
-            df_both = results['df_colocalized']
-        
-        # Plot each category
-        if not df_ch0_only.empty:
-            ax.scatter(df_ch0_only['x'], df_ch0_only['y'], c=[color_ch0], 
-                       s=20, alpha=0.7, label=f'Ch{ch0} only ({len(df_ch0_only)})', 
-                       marker='o', edgecolors='none')
-        if not df_ch1_only.empty:
-            ax.scatter(df_ch1_only['x'], df_ch1_only['y'], c=[color_ch1],
-                       s=20, alpha=0.7, label=f'Ch{ch1} only ({len(df_ch1_only)})',
-                       marker='o', edgecolors='none')
-        if not df_both.empty:
-            ax.scatter(df_both['x'], df_both['y'], c='white', edgecolors='yellow',
-                       s=40, alpha=0.9, label=f'Colocalized ({len(df_both)})',
-                       marker='o', linewidths=1)
-        
-        ax.set_xlabel('X (pixels)', color='white')
-        ax.set_ylabel('Y (pixels)', color='white')
-        ax.tick_params(colors='white')
-        ax.legend(loc='upper right', facecolor='#333333', edgecolor='white', 
-                  labelcolor='white', fontsize=9)
-        ax.invert_yaxis()  # Image coordinates
-        ax.set_aspect('equal')
-        
-        # Add title with threshold info
-        threshold_px = results['threshold_distance_px']
-        threshold_nm = results['threshold_distance_nm']
-        use_3d = results['use_3d']
-        dim_str = "3D" if use_3d else "2D"
-        nm_str = f" ({threshold_nm:.0f} nm)" if threshold_nm is not None else " (N/A nm)"
-        ax.set_title(f"Distance Colocalization ({dim_str}): Threshold = {threshold_px:.1f} px{nm_str}  [Frame {frame_idx}]",
-                     color='white', fontsize=11)
-        
-        fig.tight_layout()
-        self.canvas_dist_coloc.draw()
 
     def _draw_distance_overlay(self):
         """Draw image overlay with spot markers for the current frame (tracking-like style)."""
@@ -18849,8 +18770,8 @@ class MicroLiveGUI(QMainWindow):
             max_val = self.dist_frame_slider.maximum()
             self.dist_frame_label.setText(f"Frame: {value}/{max_val}")
         
-        # Re-run analysis for this frame if overlay mode
-        if self.dist_view_overlay_radio.isChecked() and hasattr(self, 'distance_coloc_results') and self.distance_coloc_results is not None:
+        # Re-run overlay visualization for this frame
+        if hasattr(self, 'distance_coloc_results') and self.distance_coloc_results is not None:
             self._draw_distance_overlay()
 
     def populate_verify_visual(self):

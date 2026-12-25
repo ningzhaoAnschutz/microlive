@@ -257,16 +257,21 @@ def load_series(meta: dict, series_index: int) -> dict:
     T, Z, Y, X, C = image_stack.shape
     s_name = meta['list_names'][series_index]
     ch_names = meta['channel_names']
-    vox = meta['pixel_xy_um'] * 1000.0
+    sc_xy_um, _sc_z_um = (
+        reader.get_scene_pixel_sizes_um(series_index)
+        if hasattr(reader, 'get_scene_pixel_sizes_um')
+        else (meta['pixel_xy_um'], meta.get('pixel_z_um'))
+    )
+    vox = float(sc_xy_um) * 1000.0 if (sc_xy_um is not None and float(sc_xy_um) > 0) else None
     try:
         dt = float(meta['list_time_intervals'][series_index])
     except (TypeError, ValueError):
-        dt = 0.0
+        dt = None
 
     print(f"Loaded series [{series_index}]: '{s_name}'")
     print(f"  Shape : T={T}, Z={Z}, Y={Y}, X={X}, C={C}")
-    print(f"  dt    : {dt:.4f} s")
-    print(f"  Pixel : {vox:.1f} nm/px  ({meta['pixel_xy_um']:.4f} µm/px)")
+    print(f"  dt    : {f'{dt:.4f} s' if dt is not None else 'N/A'}")
+    print(f"  Pixel : {f'{vox:.1f} nm/px ({float(sc_xy_um):.4f} µm/px)' if vox is not None else 'N/A'}")
     print(f"  Channels: {ch_names}")
 
     print("\nPre-computing max-Z projections …")
@@ -390,8 +395,12 @@ def _render_single_frame(maxz, t, channel_order, colors,
 
     # Overlays
     all_axes = fig.axes
-    if show_scalebar and voxel_yx_nm is not None and voxel_yx_nm > 0:
-        um_px = voxel_yx_nm / 1000.0
+    if show_scalebar:
+        if voxel_yx_nm is None or not np.isfinite(float(voxel_yx_nm)) or float(voxel_yx_nm) <= 0:
+            raise ValueError(
+                f"Cannot render scalebar without positive voxel_yx_nm (got {voxel_yx_nm!r})."
+            )
+        um_px = float(voxel_yx_nm) / 1000.0
         for ax in all_axes:
             ax.add_artist(ScaleBar(
                 um_px, units='um', length_fraction=0.2,

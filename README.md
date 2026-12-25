@@ -236,7 +236,7 @@ microlive/
 │   ├── user_guide.md             # User manual
 │   ├── tutorial.md               # Step-by-step tutorials
 │   ├── api_reference.md          # API documentation
-│   └── FISH_parameters.md        # Telomere PNA-FISH parameter notes
+│   └── FISH_parameters.md        # Local optional telomere PNA-FISH notes (gitignored)
 ├── modeling/                     # Research/development (not in pip package)
 ├── notebooks/                    # Example Jupyter notebooks
 ├── installation/                 # Environment files

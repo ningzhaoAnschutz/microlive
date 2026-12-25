@@ -77,7 +77,7 @@ def pipeline_particle_tracking(
     photobleaching_mode='inside_cell',
     use_maximum_projection=False,
     max_lag_for_MSD=30,
-    step_size_in_sec=1,
+    step_size_in_sec=None,
     separate_clusters_and_spots=False,
     maximum_range_search_pixels=10,
     results_folder_path=None,
@@ -207,10 +207,12 @@ def pipeline_particle_tracking(
     def _scene_voxels_um(scene_idx):
         if hasattr(reader, 'get_scene_pixel_sizes_um'):
             sc_xy, sc_z = reader.get_scene_pixel_sizes_um(scene_idx)
-            eff_xy = sc_xy if (sc_xy is not None and sc_xy > 0) else pixel_xy_um
-            eff_z = sc_z if (sc_z is not None and sc_z > 0) else voxel_z_um
+            eff_xy = sc_xy if (sc_xy is not None and np.isfinite(float(sc_xy)) and float(sc_xy) > 0) else None
+            eff_z = sc_z if (sc_z is not None and np.isfinite(float(sc_z)) and float(sc_z) > 0) else None
             return eff_xy, eff_z
-        return pixel_xy_um, voxel_z_um
+        eff_xy = pixel_xy_um if (pixel_xy_um is not None and np.isfinite(float(pixel_xy_um)) and float(pixel_xy_um) > 0) else None
+        eff_z = voxel_z_um if (voxel_z_um is not None and np.isfinite(float(voxel_z_um)) and float(voxel_z_um) > 0) else None
+        return eff_xy, eff_z
 
     # Keep a complete copy for reference
     list_images_complete = list_images.copy()
@@ -361,7 +363,7 @@ def process_single_image(
     max_percentage_empty_data_in_trajectory=0.1,
     use_maximum_projection=False,
     max_lag_for_MSD=30,
-    step_size_in_sec=1,
+    step_size_in_sec=None,
     separate_clusters_and_spots=False,
     maximum_range_search_pixels=10,
     results_folder_path=None,
@@ -621,21 +623,21 @@ def process_single_image(
         and float(image_time_interval) > 0
     ):
         effective_time_interval = float(image_time_interval)
-    else:
-        effective_time_interval = step_size_in_sec
+    elif (
+        step_size_in_sec is not None
+        and np.isfinite(float(step_size_in_sec))
+        and float(step_size_in_sec) > 0
+    ):
+        effective_time_interval = float(step_size_in_sec)
         print(
             f'Warning: image_time_interval missing or non-positive ({image_time_interval!r}). '
-            f'Using step_size_in_sec: {step_size_in_sec} seconds.'
+            f'Using explicit step_size_in_sec: {step_size_in_sec} seconds.'
         )
-    if (
-        effective_time_interval is None
-        or not np.isfinite(float(effective_time_interval))
-        or float(effective_time_interval) <= 0
-    ):
+    else:
         raise ValueError(
-            f"Effective frame time interval must be finite and > 0 (got {effective_time_interval!r})."
+            f"Missing valid frame time interval: image_time_interval={image_time_interval!r}, "
+            f"step_size_in_sec={step_size_in_sec!r}. Provide a finite positive interval."
         )
-    effective_time_interval = float(effective_time_interval)
 
     # Run particle tracking (propagate errors loudly per AGENTS.md §1)
     list_dataframes_trajectories, _ = mi.ParticleTracking(
@@ -849,17 +851,31 @@ def process_single_image(
             )
         diffusion_coefficient = None
     elif calculate_MSD:
-        # calculate_msd() returns: D_um2_s, D_px2_s, em_um2, em_px2, fit_times, fit_line_msd, trackpy_df
-        diffusion_coefficient, _, _, _, _, _, _ = mi.ParticleMotion(
-            df_tracking,
-            microns_per_pixel=pixel_xy_um,
-            step_size_in_sec=image_time_interval,
-            max_lagtime=max_lag_for_MSD,
-            show_plot=show_plot,
-            remove_drift=False,
-            plot_name=plot_name_MSD,
-            spot_type=channels_spots[0],
-        ).calculate_msd()
+        lead_ch = channels_spots[0]
+        df_msd = (
+            df_tracking[df_tracking['spot_type'] == lead_ch]
+            if 'spot_type' in df_tracking.columns
+            else df_tracking
+        )
+        if df_msd.empty:
+            print(
+                f'Warning: Skipping MSD because no linked trajectories exist for lead channel '
+                f'spot_type={lead_ch!r} (available: '
+                f'{sorted(df_tracking["spot_type"].dropna().unique().tolist()) if "spot_type" in df_tracking.columns else []}).'
+            )
+            diffusion_coefficient = None
+        else:
+            # calculate_msd() returns: D_um2_s, D_px2_s, em_um2, em_px2, fit_times, fit_line_msd, trackpy_df
+            diffusion_coefficient, _, _, _, _, _, _ = mi.ParticleMotion(
+                df_msd,
+                microns_per_pixel=pixel_xy_um,
+                step_size_in_sec=effective_time_interval,
+                max_lagtime=max_lag_for_MSD,
+                show_plot=show_plot,
+                remove_drift=False,
+                plot_name=plot_name_MSD,
+                spot_type=lead_ch,
+            ).calculate_msd()
     else:
         diffusion_coefficient = None
 
@@ -874,88 +890,91 @@ def process_single_image(
             else df_tracking
         )
         if df_corr.empty:
-            df_corr = df_tracking
-
-        if ch_b is not None and f'spot_int_ch_{ch_b}' in df_corr.columns:
-            array_ch0, array_ch1, _ = mi.Utilities().df_fields_to_arrays_aligned(
-                dataframe=df_corr,
-                selected_field_a=f'spot_int_ch_{ch_a}',
-                selected_field_b=f'spot_int_ch_{ch_b}',
-                require_both_non_nan=True,
-            )
-            intensity_array_ch0_short, intensity_array_ch1_short = mi.Utilities().shift_trajectories(
-                array_ch0,
-                array_ch1,
-                min_percentage_data_in_trajectory=min_pct_valid
+            print(
+                f'Warning: Skipping correlations because no linked trajectories exist for lead channel '
+                f'spot_type={ch_a!r}.'
             )
         else:
-            array_ch0 = mi.Utilities().df_trajectories_to_array(
-                dataframe=df_corr,
-                selected_field=f'spot_int_ch_{ch_a}',
-                fill_value='nans'
+            if ch_b is not None and f'spot_int_ch_{ch_b}' in df_corr.columns:
+                array_ch0, array_ch1, _ = mi.Utilities().df_fields_to_arrays_aligned(
+                    dataframe=df_corr,
+                    selected_field_a=f'spot_int_ch_{ch_a}',
+                    selected_field_b=f'spot_int_ch_{ch_b}',
+                    require_both_non_nan=True,
+                )
+                intensity_array_ch0_short, intensity_array_ch1_short = mi.Utilities().shift_trajectories(
+                    array_ch0,
+                    array_ch1,
+                    min_percentage_data_in_trajectory=min_pct_valid
+                )
+            else:
+                array_ch0 = mi.Utilities().df_trajectories_to_array(
+                    dataframe=df_corr,
+                    selected_field=f'spot_int_ch_{ch_a}',
+                    fill_value='nans'
+                )
+                array_ch1 = None
+                intensity_array_ch0_short = mi.Utilities().shift_trajectories(
+                    array_ch0,
+                    min_percentage_data_in_trajectory=min_pct_valid
+                )
+                intensity_array_ch1_short = None
+
+            plot_name_intensity_matrix = results_folder.joinpath('intensity_matrix.png')
+            mi.Plots().plot_matrix_sample_time(
+                intensity_array_ch0_short,
+                intensity_array_ch1_short,
+                plot_name=plot_name_intensity_matrix,
+                show_plot=show_plot,
             )
-            array_ch1 = None
-            intensity_array_ch0_short = mi.Utilities().shift_trajectories(
-                array_ch0,
-                min_percentage_data_in_trajectory=min_pct_valid
-            )
-            intensity_array_ch1_short = None
 
-        plot_name_intensity_matrix = results_folder.joinpath('intensity_matrix.png')
-        mi.Plots().plot_matrix_sample_time(
-            intensity_array_ch0_short,
-            intensity_array_ch1_short,
-            plot_name=plot_name_intensity_matrix,
-            show_plot=show_plot,
-        )
-
-        plot_name_AC_ch0 = results_folder.joinpath('AC_plot_ch0.png')
-        mi.Correlation(
-            primary_data=intensity_array_ch0_short,
-            max_lag=None,
-            nan_handling='ignore',
-            shift_data=True,
-            return_full=False,
-            time_interval_between_frames_in_seconds=image_time_interval,
-            show_plot=show_plot,
-            start_lag=1,
-            fit_type='exponential',
-            use_linear_projection_for_lag_0=True,
-            save_plots=True,
-            plot_name=plot_name_AC_ch0
-        ).run()
-
-        if array_ch1 is not None:
-            plot_name_AC_ch1 = results_folder.joinpath('AC_plot_ch1.png')
+            plot_name_AC_ch0 = results_folder.joinpath('AC_plot_ch0.png')
             mi.Correlation(
-                primary_data=intensity_array_ch1_short,
+                primary_data=intensity_array_ch0_short,
                 max_lag=None,
                 nan_handling='ignore',
                 shift_data=True,
                 return_full=False,
-                time_interval_between_frames_in_seconds=image_time_interval,
+                time_interval_between_frames_in_seconds=effective_time_interval,
                 show_plot=show_plot,
                 start_lag=1,
                 fit_type='exponential',
                 use_linear_projection_for_lag_0=True,
                 save_plots=True,
-                plot_name=plot_name_AC_ch1
+                plot_name=plot_name_AC_ch0
             ).run()
 
-            # Plot cross-correlation
-            plot_name_cross_correlation = results_folder.joinpath('cross_correlation.png')
-            mi.Correlation(
-                primary_data=intensity_array_ch0_short,
-                secondary_data=intensity_array_ch1_short,
-                max_lag=None,
-                nan_handling='ignore',
-                shift_data=False,
-                return_full=True,
-                time_interval_between_frames_in_seconds=image_time_interval,
-                show_plot=show_plot,
-                save_plots=True,
-                plot_name=plot_name_cross_correlation
-            ).run()
+            if array_ch1 is not None:
+                plot_name_AC_ch1 = results_folder.joinpath('AC_plot_ch1.png')
+                mi.Correlation(
+                    primary_data=intensity_array_ch1_short,
+                    max_lag=None,
+                    nan_handling='ignore',
+                    shift_data=True,
+                    return_full=False,
+                    time_interval_between_frames_in_seconds=effective_time_interval,
+                    show_plot=show_plot,
+                    start_lag=1,
+                    fit_type='exponential',
+                    use_linear_projection_for_lag_0=True,
+                    save_plots=True,
+                    plot_name=plot_name_AC_ch1
+                ).run()
+
+                # Plot cross-correlation
+                plot_name_cross_correlation = results_folder.joinpath('cross_correlation.png')
+                mi.Correlation(
+                    primary_data=intensity_array_ch0_short,
+                    secondary_data=intensity_array_ch1_short,
+                    max_lag=None,
+                    nan_handling='ignore',
+                    shift_data=False,
+                    return_full=True,
+                    time_interval_between_frames_in_seconds=effective_time_interval,
+                    show_plot=show_plot,
+                    save_plots=True,
+                    plot_name=plot_name_cross_correlation
+                ).run()
 
     # Log completion
     print(f'Image {list_names[selected_image]} has been processed.')

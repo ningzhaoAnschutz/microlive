@@ -11,10 +11,12 @@ to avoid repeated downloads.
 
 import os
 import ssl
+import json
 import shutil
 import hashlib
 import tempfile
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -150,8 +152,8 @@ def download_url_to_file(
                 hasher.update(buffer)
 
         f.close()
+        actual_sha256 = hasher.hexdigest()
         if expected_sha256 is not None:
-            actual_sha256 = hasher.hexdigest()
             if actual_sha256.lower() != expected_sha256.lower():
                 tmp_path.unlink(missing_ok=True)
                 tmp_path = None
@@ -161,6 +163,21 @@ def download_url_to_file(
                 )
         tmp_path.replace(dst_path)
         tmp_path = None
+        # Write durable provenance sidecar atomically alongside verified weights
+        prov_path = Path(f"{dst_path}.provenance.json")
+        prov_tmp = Path(f"{prov_path}.tmp")
+        prov_record = {
+            "url": url,
+            "retrieved_utc": datetime.now(timezone.utc).isoformat(),
+            "sha256": actual_sha256,
+            "expected_sha256": expected_sha256,
+        }
+        try:
+            prov_tmp.write_text(json.dumps(prov_record, indent=2), encoding="utf-8")
+            prov_tmp.replace(prov_path)
+        finally:
+            if prov_tmp.exists():
+                prov_tmp.unlink(missing_ok=True)
         logger.info(f"Successfully downloaded model to {dst_path}")
 
     except (ValueError, URLError, HTTPError):

@@ -19,7 +19,6 @@ plt.ioff()  # Turn off interactive mode
 
 import argparse
 import importlib.util
-import py_compile
 import sys
 import traceback
 from datetime import datetime
@@ -265,8 +264,56 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         print(f"  Precision: {precision:.1%}  |  False positives: {false_positives} (FDR: {false_positive_rate:.1%})")
         print(f"  Mean matched error: {mean_match_error:.2f} px")
 
-        # Pass requires recall >= 80%, sub-2.5px mean matched error, and minimal precision
-        # (precision floor accounts for unmasked simulated 3D Z-slab boundary LoG maxima).
+        # Pass requires recall >= 80%, sub-2.5px mean matched error, and minimal precision.
+        # Labelled transparently as Raw 3D Candidate Recall (pre-tracking LoG maxima);
+        # precision and F1 are reported across multiple frames alongside 3D XYZ error.
+        frame_diagnostics = []
+        n_frames_total = image_tzyxc.shape[0]
+        diag_frames = sorted({0, n_frames_total // 4, test_frame, (3 * n_frames_total) // 4, n_frames_total - 1})
+        for f_idx in diag_frames:
+            f_data = image_tzyxc[f_idx]
+            gt_f = df_gt[(df_gt['frame'] == f_idx) & (df_gt['spot_type'] == 0)]
+            if f_idx == test_frame:
+                f_spots = spots
+            else:
+                f_det = mi.BigFISH(
+                    image=f_data, channels_spots=0, voxel_size_z=voxel_z, voxel_size_yx=voxel_yx,
+                    yx_spot_size_in_px=yx_spot_size, z_spot_size_in_px=2, show_plot=False, save_files=False,
+                )
+                f_spots, _, _ = f_det.detect()
+            f_matched = 0
+            f_err_3d = float('inf')
+            if len(f_spots) > 0 and len(gt_f) > 0:
+                d_xy = cdist(gt_f[['y', 'x']].to_numpy(dtype=float), f_spots[:, 1:3].astype(float))
+                cost_f = np.where(d_xy <= match_radius, d_xy, 1e6)
+                ri, ci = linear_sum_assignment(cost_f)
+                keep = d_xy[ri, ci] <= match_radius
+                f_matched = int(np.sum(keep))
+                if f_matched > 0:
+                    dz_nm = (gt_f['z'].to_numpy(dtype=float)[ri[keep]] - f_spots[ci[keep], 0].astype(float)) * voxel_z
+                    dy_nm = (gt_f['y'].to_numpy(dtype=float)[ri[keep]] - f_spots[ci[keep], 1].astype(float)) * voxel_yx
+                    dx_nm = (gt_f['x'].to_numpy(dtype=float)[ri[keep]] - f_spots[ci[keep], 2].astype(float)) * voxel_yx
+                    f_err_3d = float(np.mean(np.sqrt(dz_nm**2 + dy_nm**2 + dx_nm**2)))
+            f_rec = f_matched / len(gt_f) if len(gt_f) > 0 else 0.0
+            f_prec = f_matched / len(f_spots) if len(f_spots) > 0 else 0.0
+            f_f1 = (2 * f_matched / (len(f_spots) + len(gt_f))) if (len(f_spots) + len(gt_f)) > 0 else 0.0
+            frame_diagnostics.append({
+                'frame': int(f_idx), 'n_gt': int(len(gt_f)), 'n_detected': int(len(f_spots)),
+                'n_matched': f_matched, 'false_positives': max(0, int(len(f_spots)) - f_matched),
+                'recall': f_rec, 'precision': f_prec, 'f1': f_f1, 'mean_error_3d_nm': f_err_3d,
+            })
+
+        f1_score = (2 * n_matched / (n_detected + n_gt)) if (n_detected + n_gt) > 0 else 0.0
+        print(f"  Raw 3D Candidate Recall F1 (frame {test_frame}): {f1_score:.1%}")
+        for fd in frame_diagnostics:
+            print(
+                f"    frame {fd['frame']:3d}: GT={fd['n_gt']:2d}, det={fd['n_detected']:4d}, "
+                f"matched={fd['n_matched']:2d}, rec={fd['recall']:5.1%}, prec={fd['precision']:5.2%}, "
+                f"F1={fd['f1']:5.2%}"
+            )
+        print("  Note: Unmasked 3D LoG on the 4-Z-slice synthetic hemisphere produces a broad Z-slab pedestal (~1,400 raw candidates);")
+        print("        linked tracking filters these to high precision (see Position Accuracy).")
+
         passed = (
             (true_positive_rate >= 0.80)
             and (mean_match_error <= 2.5)
@@ -277,16 +324,19 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         print(f"  Overall: {overall}")
 
         return {
+            'frame': test_frame,
             'n_ground_truth': n_gt,
             'n_detected': n_detected,
             'n_matched': n_matched,
             'true_positive_rate': true_positive_rate,
             'precision': precision,
+            'f1': f1_score,
             'mean_match_error': mean_match_error,
             'false_positives': false_positives,
             'false_positive_rate': false_positive_rate,
             'expected_threshold': expected_threshold,
             'auto_threshold': auto_threshold,
+            'frame_diagnostics': frame_diagnostics,
             'passed': passed
         }
         
@@ -325,7 +375,8 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D mask to 2D if needed
+    # Convert 3D masks to 2D if needed
+    cytosol_2d = cytosol_mask.max(axis=0) if cytosol_mask.ndim == 3 else cytosol_mask
     nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     print(f"  Testing on {n_frames} frames")
@@ -465,7 +516,8 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D mask to 2D if needed
+    # Convert 3D masks to 2D if needed
+    cytosol_2d = cytosol_mask.max(axis=0) if cytosol_mask.ndim == 3 else cytosol_mask
     nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     match_radius = 5.0
@@ -480,27 +532,31 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         gt_ch0 = df_gt[df_gt['spot_type'] == 0]
         total_matched = 0
         correct_compartment = 0
+        # Frame-wise 1-to-1 matching (no GT row reuse!)
         for frame, tr_f in df_tracked.groupby('frame'):
             gt_f = gt_ch0[gt_ch0['frame'] == frame]
-            if gt_f.empty:
+            if gt_f.empty or tr_f.empty:
                 continue
-            gt_y = gt_f['y'].to_numpy()
-            gt_x = gt_f['x'].to_numpy()
+            gt_xy = gt_f[['y', 'x']].to_numpy(dtype=float)
+            tr_xy = tr_f[['y', 'x']].to_numpy(dtype=float)
             gt_nuc = gt_f['is_nuc'].to_numpy()
-            for _, tr_row in tr_f.iterrows():
-                distances = np.hypot(gt_y - tr_row['y'], gt_x - tr_row['x'])
-                min_idx = int(np.argmin(distances))
-                if distances[min_idx] <= match_radius:
+            tr_nuc = tr_f['is_nuc'].to_numpy()
+            dist_matrix = cdist(gt_xy, tr_xy, metric='euclidean')
+            gated_cost = np.where(dist_matrix <= match_radius, dist_matrix, 1e6)
+            row_ind, col_ind = linear_sum_assignment(gated_cost)
+            for ri, ci in zip(row_ind, col_ind):
+                if dist_matrix[ri, ci] <= match_radius:
                     total_matched += 1
-                    if bool(tr_row['is_nuc']) == bool(gt_nuc[min_idx]):
+                    if bool(tr_nuc[ci]) == bool(gt_nuc[ri]):
                         correct_compartment += 1
         n_detected = len(df_tracked)
         n_gt = len(gt_ch0)
         accuracy = correct_compartment / total_matched if total_matched > 0 else 0.0
-        recall = total_matched / n_detected if n_detected > 0 else 0.0
-        print(f"  Evaluated tracked spots: {n_detected}")
-        print(f"  Matched to GT: {total_matched}")
-        print(f"  Correct compartment: {correct_compartment}/{total_matched} ({accuracy:.1%})")
+        recall_gt = total_matched / n_gt if n_gt > 0 else 0.0
+        precision = total_matched / n_detected if n_detected > 0 else 0.0
+        print(f"  Evaluated tracked spots: {n_detected} (all-movie Ch0 GT rows: {n_gt})")
+        print(f"  Matched 1-to-1 to GT: {total_matched} (GT recall: {recall_gt:.1%}, precision: {precision:.1%})")
+        print(f"  Conditional compartment accuracy: {correct_compartment}/{total_matched} ({accuracy:.1%})")
         passed = total_matched >= 10 and accuracy >= 0.75
         overall = "✅ PASS" if passed else "❌ FAIL"
         print(f"  Overall: {overall}")
@@ -508,7 +564,8 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
             'n_detected': n_detected,
             'n_ground_truth': n_gt,
             'n_matched': total_matched,
-            'recall': recall,
+            'recall': recall_gt,
+            'precision': precision,
             'correct_compartment': correct_compartment,
             'accuracy': accuracy,
             'passed': passed,
@@ -628,15 +685,23 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
     print("TEST: MSD Diffusion Coefficient Recovery")
     print("=" * 60)
     
-    # Get config values
-    motion_cfg = config.get('motion', {})
-    if not motion_cfg:
-        motion_cfg = config.get('particle_motion', {})
-    D_px_per_frame = motion_cfg.get('diffusion_coefficient', 0.05)
-    
+    # Get required config values (fail loudly instead of fabricating fixture defaults!)
+    motion_cfg = config.get('motion') or config.get('particle_motion')
+    if not motion_cfg or 'diffusion_coefficient' not in motion_cfg:
+        raise ValueError("Missing required config key: motion.diffusion_coefficient")
+    if 'voxel_size_yx_nm' not in config.get('image', {}):
+        raise ValueError("Missing required config key: image.voxel_size_yx_nm")
+    if 'frame_rate_seconds' not in config.get('simulation', {}):
+        raise ValueError("Missing required config key: simulation.frame_rate_seconds")
+    D_px_per_frame = float(motion_cfg['diffusion_coefficient'])
+    if not np.isfinite(D_px_per_frame) or D_px_per_frame < 0:
+        raise ValueError(f"motion.diffusion_coefficient must be finite and >= 0, got {D_px_per_frame!r}")
+
     voxel_z = config.get('image', {}).get('voxel_size_z_nm', 300)
-    voxel_yx_nm = config.get('image', {}).get('voxel_size_yx_nm', 130)
-    frame_rate = config.get('simulation', {}).get('frame_rate_seconds', 5.0)
+    voxel_yx_nm = float(config['image']['voxel_size_yx_nm'])
+    frame_rate = float(config['simulation']['frame_rate_seconds'])
+    if voxel_yx_nm <= 0 or frame_rate <= 0:
+        raise ValueError(f"Invalid calibration: voxel_size_yx_nm={voxel_yx_nm}, frame_rate_seconds={frame_rate}")
     
     # Convert D to physical units (µm²/s)
     D_config_um2_s = D_px_per_frame * (voxel_yx_nm)**2 / frame_rate / 1e6
@@ -645,7 +710,8 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D mask to 2D if needed
+    # Convert 3D masks to 2D if needed
+    cytosol_2d = cytosol_mask.max(axis=0) if cytosol_mask.ndim == 3 else cytosol_mask
     nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     try:
@@ -728,26 +794,35 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
         
         if msd_result is not None:
             if isinstance(msd_result, tuple):
-                D_measured = msd_result[0]
-                r2 = msd_result[1] if len(msd_result) > 1 else None
+                D_measured = float(msd_result[0])
+                D_px2_s = float(msd_result[1]) if len(msd_result) > 1 else None
             else:
-                D_measured = msd_result
-                r2 = None
-            
+                D_measured = float(msd_result)
+                D_px2_s = None
+            r2 = getattr(pm, 'fit_r_squared', None)
+            if r2 is None and getattr(pm, 'normal_fit', None) is not None:
+                r2 = pm.normal_fit.r_squared
+
             print(f"  Measured D: {D_measured:.6f} µm²/s")
-            if r2 is not None:
+            if D_px2_s is not None:
+                print(f"  Measured D (px): {D_px2_s:.6f} px²/s")
+            if r2 is not None and np.isfinite(r2):
                 print(f"  R²: {r2:.4f}")
-            
-            # Calculate error
-            if D_config_um2_s > 0:
+
+            # Calculate error (reject negative target; use absolute tolerance for zero target)
+            if D_config_um2_s < 0:
+                raise ValueError(f"Configured D must be >= 0, got {D_config_um2_s}")
+            elif D_config_um2_s > 0:
                 error = abs(D_measured - D_config_um2_s) / D_config_um2_s
                 print(f"  Error: {error:.1%}")
+                passed = error <= THRESHOLD_DIFFUSION
             else:
-                error = 0.0
-            
-            passed = error <= THRESHOLD_DIFFUSION
+                error = abs(D_measured)
+                print(f"  Abs error (zero target): {error:.6f} µm²/s")
+                passed = error <= 1e-6
         else:
             D_measured = 0.0
+            D_px2_s = None
             r2 = None
             error = 1.0
             passed = False
@@ -759,7 +834,8 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
         return {
             'D_config': D_config_um2_s,
             'D_measured': D_measured,
-            'r2': r2,
+            'D_px2_s': D_px2_s,
+            'r2': float(r2) if (r2 is not None and np.isfinite(r2)) else None,
             'error': error,
             'n_particles': n_valid,
             'n_tracked': n_tracked,
@@ -797,11 +873,11 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
     print("=" * 60)
     
     try:
-        # Lazy-load ML model (fail loudly if present weights cannot be loaded)
+        # Lazy-load ML model (fail loudly when weights are missing or corrupt)
         model_ML = _get_ml_model()
         if model_ML is None:
-            print("  ⚠️ ML model not available, skipping test")
-            return {'passed': True, 'skipped': True, 'reason': 'ML model not available'}
+            print("  ❌ ML model weights not found")
+            return {'passed': False, 'error': 'ML model weights not found'}
         
         # Load ML-related parameters from config `test:` section when available
         test_cfg = config.get('test', {}) if config is not None else {}
@@ -829,8 +905,13 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
         )
         n_tracking_particles = count_unique_particles(df_tracking_src)
         use_ground_truth = trajectory_source == 'ground_truth'
-        if trajectory_source == 'auto':
-            use_ground_truth = n_tracking_particles < min_valid_crops
+        if trajectory_source == 'auto' and n_tracking_particles < min_valid_crops:
+            print(f"  ❌ Insufficient tracked trajectories for ML colocalization ({n_tracking_particles} < {min_valid_crops})")
+            return {
+                'passed': False,
+                'error': f'Insufficient tracked trajectories ({n_tracking_particles} < {min_valid_crops})',
+                'trajectory_source': 'tracking',
+            }
 
         if use_ground_truth:
             if df_gt is None or len(df_gt) == 0:
@@ -1171,13 +1252,13 @@ def test_gui_syntax() -> Dict:
         
         print(f"  Checking: {gui_path.name}")
         
-        # Step 1: Syntax check (py_compile)
+        # Step 1: Syntax check in memory (never emit __pycache__/*.pyc under -B)
         print(f"  Step 1: Syntax validation...")
         try:
-            py_compile.compile(str(gui_path), doraise=True)
+            compile(gui_path.read_text(encoding='utf-8'), str(gui_path), 'exec')
             print(f"    ✅ Syntax OK")
             syntax_ok = True
-        except py_compile.PyCompileError as e:
+        except SyntaxError as e:
             print(f"    ❌ Syntax error: {e}")
             return {'passed': False, 'error': f'Syntax error: {e}'}
         
@@ -1409,9 +1490,10 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
                 "Uses min_length_trajectory=15 and memory=0 for realistic tracking parameters."
             ),
             'Compartment Assignment': (
-                "Validates that detected spots are correctly assigned to nucleus or cytosol. "
-                "Compares tracked spot compartment labels against ground truth. "
-                "Requires ≥50% detection recall and ≥75% compartment accuracy."
+                "Validates that tracked spots are correctly assigned to nucleus or cytosol using "
+                "frame-wise 1-to-1 matching against ground truth (no GT row reuse). "
+                "Requires ≥10 matched tracked spots and ≥75% conditional compartment accuracy; "
+                "all-movie GT recall and precision are reported alongside accuracy."
             ),
             'MSD Recovery': (
                 "Tests diffusion coefficient (D) recovery from Mean Squared Displacement analysis. "
@@ -1428,7 +1510,7 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             ),
             'GUI Syntax': (
                 "Validates that the MicroLive GUI module compiles without syntax errors. "
-                "Checks: (1) Python syntax validation using py_compile, "
+                "Checks: (1) Python syntax validation using in-memory compile(), "
                 "(2) module spec validation using importlib, and "
                 "(3) core package import verification. "
                 "Reports file size and line count for the GUI module."
@@ -1456,13 +1538,26 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             lines.append("")
         
         if 'true_positive_rate' in result:
-            lines.append(f"- Recall (true positive rate): {result['true_positive_rate']:.1%}")
+            lines.append(f"- Recall (true positive rate, frame {result.get('frame', 'N/A')}): {result['true_positive_rate']:.1%}")
             if 'precision' in result:
-                lines.append(f"- Precision: {result['precision']:.1%}")
+                lines.append(f"- Precision: {result['precision']:.2%}")
+            if 'f1' in result:
+                lines.append(f"- F1: {result['f1']:.2%}")
             if 'mean_match_error' in result:
-                lines.append(f"- Mean matched error: {result['mean_match_error']:.2f} px")
+                lines.append(f"- Mean matched XY error: {result['mean_match_error']:.2f} px")
             lines.append(f"- Ground truth: {result['n_ground_truth']}")
             lines.append(f"- Detected: {result['n_detected']}")
+            if result.get('frame_diagnostics'):
+                lines.append("")
+                lines.append("*Multi-frame raw 3D candidate diagnostics (pre-tracking LoG maxima):*")
+                lines.append("")
+                lines.append("| Frame | GT | Detected | Matched | Recall | Precision | F1 |")
+                lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+                for fd in result['frame_diagnostics']:
+                    lines.append(
+                        f"| {fd['frame']} | {fd['n_gt']} | {fd['n_detected']} | {fd['n_matched']} | "
+                        f"{fd['recall']:.1%} | {fd['precision']:.2%} | {fd['f1']:.2%} |"
+                    )
             lines.append("")
         
         if 'ch1_measured' in result and 'ml_threshold' not in result:
@@ -1473,8 +1568,12 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             lines.append("")
         
         if 'accuracy' in result and 'correct_compartment' in result:
-            lines.append(f"- Compartment accuracy: {result['accuracy']:.1%}")
+            lines.append(f"- Conditional compartment accuracy: {result['accuracy']:.1%}")
             lines.append(f"- Correct: {result['correct_compartment']}/{result['n_matched']}")
+            if 'recall' in result:
+                lines.append(f"- GT recall (vs {result.get('n_ground_truth', 'N/A')} all-movie Ch0 rows): {result['recall']:.1%}")
+            if 'precision' in result:
+                lines.append(f"- Precision: {result['precision']:.1%}")
             lines.append("")
         
         if 'D_measured' in result and 'D_config' in result:
@@ -1482,6 +1581,10 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
                 lines.append(f"- Tracking channel: Ch {result['tracking_channel']}")
             lines.append(f"- Config D: {result['D_config']:.6f} µm²/s")
             lines.append(f"- Measured D: {result['D_measured']:.6f} µm²/s")
+            if result.get('D_px2_s') is not None:
+                lines.append(f"- Measured D (px): {result['D_px2_s']:.6f} px²/s")
+            if result.get('r2') is not None:
+                lines.append(f"- Linear fit R²: {result['r2']:.4f}")
             if result.get('error') is not None:
                 lines.append(f"- Error: {result['error']:.1%}")
             if result.get('n_particles') is not None:
@@ -1559,11 +1662,14 @@ Examples:
     
     args = parser.parse_args()
     
-    # Resolve paths
+    # Resolve paths cleanly so `--report simulations/tests/report.md` never nests twice
     test_dir = Path(__file__).parent
-    sim_dir = (test_dir / args.sim_dir).resolve()
-    config_path = (test_dir / args.config).resolve()
-    report_path = test_dir / args.report
+    sim_arg = Path(args.sim_dir)
+    cfg_arg = Path(args.config)
+    rep_arg = Path(args.report)
+    sim_dir = (sim_arg if (sim_arg.is_absolute() or sim_arg.exists()) else (test_dir / sim_arg)).resolve()
+    config_path = (cfg_arg if (cfg_arg.is_absolute() or cfg_arg.exists()) else (test_dir / cfg_arg)).resolve()
+    report_path = rep_arg if (rep_arg.is_absolute() or rep_arg.parent != Path('.')) else (test_dir / rep_arg)
     
     print("=" * 60)
     print("MICROLIVE SIMULATION VALIDATION TEST SUITE")
@@ -1653,7 +1759,7 @@ Examples:
     except Exception as e:
         print(f"  ❌ Photobleaching correction failed: {e}")
         results['Photobleaching Correction'] = {'passed': False, 'error': str(e)}
-        image_corrected = image_tzyxc
+        image_corrected = None
     
     print("\n" + "=" * 60)
     print("Running shared ParticleTracking for validation...")
@@ -1662,33 +1768,37 @@ Examples:
     voxel_z = config.get('image', {}).get('voxel_size_z_nm', 300)
     voxel_yx = config.get('image', {}).get('voxel_size_yx_nm', 130)
     
-    try:
-        tracker = mi.ParticleTracking(
-            image=image_corrected,  # Use photobleaching-corrected image
-            channels_spots=[0],
-            list_voxels=[voxel_z, voxel_yx],
-            channels_cytosol=[0],
-            channels_nucleus=[1],
-            masks=cytosol_2d,
-            masks_nuclei=nucleus_2d,
-            yx_spot_size_in_px=5,
-            z_spot_size_in_px=2,
-            threshold_for_spot_detection=shared_tracking_threshold,
-            min_length_trajectory=shared_tracking_min_length,
-            memory=shared_tracking_memory,
-            use_maximum_projection=True,
-            verbose=False
-        )
-        
-        with parallel_backend("threading"):
-            result = tracker.run()
-        df_tracked_shared = extract_tracking_dataframe(result)
-        n_tracked = len(df_tracked_shared) if df_tracked_shared is not None else 0
-        n_particles = count_unique_particles(df_tracked_shared)
-        print(f"  Tracked spots: {n_tracked}, Particles: {n_particles}")
-    except Exception as e:
-        print(f"  ⚠️ Tracking failed: {e}")
+    if image_corrected is None:
+        print("  ❌ Skipping shared tracking because photobleaching correction failed.")
         df_tracked_shared = None
+    else:
+        try:
+            tracker = mi.ParticleTracking(
+                image=image_corrected,  # Use photobleaching-corrected image
+                channels_spots=[0],
+                list_voxels=[voxel_z, voxel_yx],
+                channels_cytosol=[0],
+                channels_nucleus=[1],
+                masks=cytosol_2d,
+                masks_nuclei=nucleus_2d,
+                yx_spot_size_in_px=5,
+                z_spot_size_in_px=2,
+                threshold_for_spot_detection=shared_tracking_threshold,
+                min_length_trajectory=shared_tracking_min_length,
+                memory=shared_tracking_memory,
+                use_maximum_projection=True,
+                verbose=False
+            )
+            
+            with parallel_backend("threading"):
+                result = tracker.run()
+            df_tracked_shared = extract_tracking_dataframe(result)
+            n_tracked = len(df_tracked_shared) if df_tracked_shared is not None else 0
+            n_particles = count_unique_particles(df_tracked_shared)
+            print(f"  Tracked spots: {n_tracked}, Particles: {n_particles}")
+        except Exception as e:
+            print(f"  ⚠️ Tracking failed: {e}")
+            df_tracked_shared = None
 
     results['Position Accuracy'] = test_position_accuracy(
         image_tzyxc, df_gt, (cytosol_mask, nucleus_mask), config,

@@ -36,6 +36,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
+
 # Auto-relaunch in microlive conda environment when run as a script (never on import)
 def _relaunch_in_microlive_env_if_needed():
     if "microlive" in Path(sys.prefix).name.lower():
@@ -336,7 +338,17 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
             try:
                 time_interval = float(list_time_intervals[idx])
             except (TypeError, ValueError):
-                time_interval = 0.0
+                time_interval = None
+            if time_interval is not None and (not np.isfinite(time_interval) or time_interval <= 0):
+                time_interval = None
+
+            sc_xy_um, sc_z_um = (
+                reader.get_scene_pixel_sizes_um(idx)
+                if hasattr(reader, 'get_scene_pixel_sizes_um')
+                else (pixel_xy_um, pixel_z_um)
+            )
+            scene_voxel_yx_nm = float(sc_xy_um) * 1000.0 if (sc_xy_um is not None and float(sc_xy_um) > 0) else None
+            scene_voxel_z_nm = float(sc_z_um) * 1000.0 if (sc_z_um is not None and float(sc_z_um) > 0) else None
 
             if matching_results:
                 sequence_text = str(sequence_counter).zfill(zero_pad)
@@ -353,6 +365,7 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
                 )
 
                 scene_ok = True
+                staged_pairs = []
                 if not is_dry_run:
                     # Read the scene data
                     try:
@@ -362,45 +375,58 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
                         scene_ok = False
                         image_stack = None
 
-                    # Export TIF
+                    # Stage TIF
                     if scene_ok and should_export_tif:
                         tif_dir = output_dir / "tif"
                         tif_dir.mkdir(parents=True, exist_ok=True)
                         tif_suffix = "_maxZ" if should_max_project else ""
                         tif_name = f"{new_base}{tif_suffix}.ome.tif"
                         tif_path = tif_dir / tif_name
+                        tif_tmp = tif_dir / f".{tif_name}.tmp.tif"
                         try:
                             export_ome_tif(
                                 image_stack=image_stack,
-                                out_path=tif_path,
-                                voxel_yx_nm=voxel_yx_nm,
-                                voxel_z_nm=voxel_z_nm,
+                                out_path=tif_tmp,
+                                voxel_yx_nm=scene_voxel_yx_nm,
+                                voxel_z_nm=scene_voxel_z_nm,
                                 time_interval=time_interval,
                                 bit_depth=bit_depth,
                                 channel_names=channel_names,
                                 max_projection=should_max_project,
                             )
+                            staged_pairs.append((tif_tmp, tif_path))
                         except Exception as exc:
                             log.error("      TIF export failed: %s", exc)
+                            tif_tmp.unlink(missing_ok=True)
                             scene_ok = False
 
-                    # Export AVI
+                    # Stage AVI
                     if scene_ok and should_export_video:
                         avi_dir = output_dir / "avi"
                         avi_dir.mkdir(parents=True, exist_ok=True)
                         avi_name = f"{new_base}.avi"
                         avi_path = avi_dir / avi_name
+                        avi_tmp = avi_dir / f".{avi_name}.tmp.avi"
                         try:
                             export_avi(
                                 image_stack=image_stack,
-                                out_path=avi_path,
-                                voxel_yx_nm=voxel_yx_nm,
+                                out_path=avi_tmp,
+                                voxel_yx_nm=scene_voxel_yx_nm,
                                 time_interval=time_interval,
                                 **video_options,
                             )
+                            staged_pairs.append((avi_tmp, avi_path))
                         except Exception as exc:
                             log.error("      AVI export failed: %s", exc)
+                            avi_tmp.unlink(missing_ok=True)
                             scene_ok = False
+
+                    if scene_ok:
+                        for tmp_p, final_p in staged_pairs:
+                            tmp_p.replace(final_p)
+                    else:
+                        for tmp_p, _ in staged_pairs:
+                            tmp_p.unlink(missing_ok=True)
 
                 if not scene_ok:
                     skipped_count += 1
@@ -435,17 +461,20 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
         for unmatched_stem in unmatched_processed_stems:
             log.warning("    results_%s", unmatched_stem)
 
-    # Step 4: Build manifest DataFrame
+    # Step 4: Build manifest DataFrame (never leave a stale manifest after a failed empty run)
     manifest_df = None
+    manifest_path = output_dir / "export_manifest.csv"
     if manifest_records:
         manifest_df = pd.DataFrame(manifest_records)
         if not is_dry_run:
             output_dir.mkdir(parents=True, exist_ok=True)
-            manifest_path = output_dir / "export_manifest.csv"
             tmp_manifest = manifest_path.with_suffix(".csv.tmp")
             manifest_df.to_csv(tmp_manifest, index=False)
             tmp_manifest.replace(manifest_path)
             log.info("  Manifest saved to: %s", manifest_path)
+    elif not is_dry_run and manifest_path.exists():
+        manifest_path.unlink(missing_ok=True)
+        log.warning("  Removed stale manifest at %s because zero scenes exported.", manifest_path)
 
     log.info("-" * 60)
     log.info("  Kept: %d  |  Skipped: %d  |  Total: %d",
