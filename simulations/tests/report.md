@@ -1,15 +1,15 @@
 # MicroLive Simulation Validation Report
 
-**Generated:** 2026-03-01 15:41:22  
+**Generated:** 2026-12-24 16:59:12  
 **Status:** ✅ ALL PASS
 
 ---
 
 ## Summary
 
-| Passed | Failed | Total |
-| :---: | :---: | :---: |
-| 9 | 0 | 9 |
+| Passed | Failed | Skipped | Total |
+| :---: | :---: | :---: | :---: |
+| 9 | 0 | 0 | 9 |
 
 ---
 
@@ -74,7 +74,7 @@
 
 **Status:** ✅ PASS
 
-*Validates that the simulation correctly generates ground truth data. Checks that particles are assigned to cells (not background), all cells contain particles, and the measured SNR matches the configured value within tolerance.*
+*Validates that the simulation correctly generates ground truth data. Checks that fewer than 10% of particles are assigned to background, all cells contain particles, and the measured SNR matches the configured value within tolerance.*
 
 ---
 
@@ -82,10 +82,10 @@
 
 **Status:** ✅ PASS
 
-*Verifies that channel colocalization probabilities are correctly implemented. For each spot in Channel 0, checks that the fraction with co-localized signal in Channel 1 and Channel 2 matches the configured probabilities (±10% tolerance).*
+*Verifies that channel colocalization probabilities are correctly implemented. For each spot in Channel 0, checks that the fraction with co-localized signal in Channel 1 and Channel 2 matches the configured probabilities (≤25% absolute error).*
 
-- Ch1 coloc: 75.2% (config: 80.0%)
-- Ch2 coloc: 67.5% (config: 60.0%)
+- Ch1 coloc: 76.0% (config: 80.0%)
+- Ch2 coloc: 66.0% (config: 60.0%)
 
 ---
 
@@ -93,13 +93,13 @@
 
 **Status:** ✅ PASS
 
-*Tests recovery of photobleaching decay rates from simulated images. Fits an exponential decay to mean intensity over time for each channel and compares the recovered decay constant (k) to the configured value (≤30% error threshold).*
+*Tests recovery of photobleaching final retained intensity from simulated images. Fits an exponential decay to mean intensity over time for each channel and compares the recovered final retained intensity exp(-k*T) to the configured value (≤0.10 absolute retained-intensity error threshold).*
 
-| Channel | Config | Measured | Error |
-| :---: | :---: | :---: | :---: |
-| 0 | 0.000370 | 0.000300 | 18.9% |
-| 1 | 0.000600 | 0.000476 | 20.6% |
-| 2 | 0.000718 | 0.000514 | 28.4% |
+| Channel | Config k | Measured k | Config retained | Measured retained | Abs retained error |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 0 | 0.000370 | 0.000300 | 0.802 | 0.836 | 0.034 |
+| 1 | 0.000600 | 0.000476 | 0.700 | 0.753 | 0.053 |
+| 2 | 0.000718 | 0.000660 | 0.652 | 0.675 | 0.023 |
 
 ---
 
@@ -117,8 +117,8 @@
 
 *Assesses tracking position accuracy by matching tracked spots to ground truth. Reports mean and median position error in pixels for matched spots. Uses min_length_trajectory=15 and memory=0 for realistic tracking parameters.*
 
-- Mean position error: 0.47 px
-- Tracked spots: 19
+- Mean position error: 0.39 px
+- Tracked spots: 298
 
 ---
 
@@ -128,8 +128,8 @@
 
 *Validates that detected spots are correctly assigned to nucleus or cytosol. Compares tracked spot compartment labels against ground truth. Requires ≥50% detection recall and ≥75% compartment accuracy.*
 
-- Compartment accuracy: 100.0%
-- Correct: 8/8
+- Compartment accuracy: 93.7%
+- Correct: 1277/1363
 
 ---
 
@@ -141,9 +141,9 @@
 
 - Tracking channel: Ch 0
 - Config D: 0.000169 µm²/s
-- Measured D: 0.000201 µm²/s
-- Error: 18.7%
-- Particles tracked: 1
+- Measured D: 0.000141 µm²/s
+- Error: 16.7%
+- Particles tracked: 28
 
 ---
 
@@ -151,16 +151,16 @@
 
 **Status:** ✅ PASS
 
-*Tests ML-based colocalization detection between channels. For each trajectory-averaged Ch0 crop, uses the CNN classifier (threshold=0.51) to detect colocalized signal in Ch1 and Ch2. Compares measured colocalization percentages against target probabilities (ground truth when available, otherwise config; ≤25% absolute error threshold).*
+*Tests ML-based colocalization detection between channels. For each trajectory-averaged Ch0 crop, uses the CNN classifier (threshold=0.50) to detect colocalized signal in Ch1 and Ch2. Compares measured colocalization percentages against target probabilities (ground truth when available, otherwise config; ≤25% absolute error threshold).*
 
-- ML Threshold: 0.51
-- Spots analyzed: 50
-- Target source: ground_truth
+- ML Threshold: 0.5
+- Spots analyzed: 28
+- Target source: config
 
 | Channel | Target | ML Recovery | Error |
 | :---: | :---: | :---: | :---: |
-| Ch1 | 76.0% | 74.0% | 2.0% |
-| Ch2 | 66.0% | 66.0% | 0.0% |
+| Ch1 | 80.0% | 82.1% | 2.1% |
+| Ch2 | 60.0% | 67.9% | 7.9% |
 
 ---
 
@@ -171,8 +171,8 @@
 *Validates that the MicroLive GUI module compiles without syntax errors. Checks: (1) Python syntax validation using py_compile, (2) module spec validation using importlib, and (3) core package import verification. Reports file size and line count for the GUI module.*
 
 - File: app.py
-- Lines of code: 18,830
-- File size: 901,537 bytes
+- Lines of code: 23,493
+- File size: 1,148,034 bytes
 - Syntax OK: ✅
 - Package import OK: ✅
 

@@ -14,7 +14,7 @@ Architecture:
   and all folds, returning calibrated probabilities in [0.0, 1.0] via a single sigmoid.
 """
 
-import os
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -276,11 +276,11 @@ class ParticleDataset(Dataset):
         self._rng = np.random.default_rng(seed + int(fold))
 
         all_images = sorted(
-            os.path.join(self.images_dir, name)
-            for name in os.listdir(self.images_dir)
-            if name.lower().endswith(".png")
+            str(p)
+            for p in Path(self.images_dir).iterdir()
+            if p.is_file() and p.suffix.lower() == ".png"
         )
-        all_labels = [0 if "no_particle" in os.path.basename(p) else 1 for p in all_images]
+        all_labels = [0 if "no_particle" in Path(p).name else 1 for p in all_images]
 
         if subset == "all":
             self.images = all_images
@@ -348,17 +348,17 @@ def run_network(
     validation split selects the best epoch per fold, and strictly out-of-fold predictions
     are attached to `model.oof_evaluation`.
     """
-    image_dir = str(image_dir)
+    image_dir = Path(image_dir)
     files = sorted(
-        os.path.join(image_dir, name)
-        for name in os.listdir(image_dir)
-        if name.lower().endswith(".png")
+        str(p)
+        for p in image_dir.iterdir()
+        if p.is_file() and p.suffix.lower() == ".png"
     )
     if not files:
         raise FileNotFoundError(f"No PNG training crops found in '{image_dir}'.")
 
     labels = np.array(
-        [0 if "no_particle" in os.path.basename(p) else 1 for p in files], dtype=np.int64
+        [0 if "no_particle" in Path(p).name else 1 for p in files], dtype=np.int64
     )
     crops = []
     for p in files:
@@ -453,7 +453,7 @@ def run_network(
             )
 
     model.oof_evaluation = {
-        "filenames": [os.path.basename(p) for p in files],
+        "filenames": [Path(p).name for p in files],
         "labels": labels.copy(),
         "probabilities": oof_probs.copy(),
     }

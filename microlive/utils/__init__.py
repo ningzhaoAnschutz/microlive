@@ -1,6 +1,5 @@
 """Utility modules for MicroLive."""
 
-from .device import get_device, is_gpu_available, get_device_info, check_gpu_status
 from .resources import get_icon_path, get_model_path
 from .model_downloader import (
     get_frap_nuclei_model_path,
@@ -10,9 +9,30 @@ from .model_downloader import (
 )
 from .frame_range import FrameRange, is_full_selection
 
+_DEVICE_EXPORTS = {
+    "get_device",
+    "is_gpu_available",
+    "is_mps_available",
+    "get_device_info",
+    "check_gpu_status",
+}
+
+
+def __getattr__(name: str):
+    """Lazily import torch-backed device helpers so pure-stdlib utils stay lightweight."""
+    if name in _DEVICE_EXPORTS:
+        from . import device
+
+        value = getattr(device, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "get_device",
-    "is_gpu_available", 
+    "is_gpu_available",
+    "is_mps_available",
     "get_device_info",
     "check_gpu_status",
     "get_icon_path",

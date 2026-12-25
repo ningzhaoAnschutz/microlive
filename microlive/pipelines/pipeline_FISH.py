@@ -38,6 +38,8 @@ Authors:
 License:
     GPL v3
 """
+import hashlib
+
 from microlive.imports import *
 from scipy.ndimage import center_of_mass
 from skimage.segmentation import find_boundaries
@@ -163,7 +165,6 @@ def sanitize_name(name, max_len=80):
     if s.split('.')[0].upper() in _WIN_RESERVED_NAMES:
         s = f"_{s}"
     if max_len and len(s) > max_len:
-        import hashlib
         digest = hashlib.sha1(s.encode('utf-8')).hexdigest()[:6]
         s = f"{s[:max_len - 7].rstrip(' .')}_{digest}"
     return s
@@ -1149,7 +1150,7 @@ def render_spots_overlay(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
             if use_mip:
                 bg = np.max(image_TZYXC[0, :, :, :, ch], axis=0)
                 title = f'Ch {ch} - Max projection'
-                spots_to_plot = df_spots if not df_spots.empty else df_spots
+                spots_to_plot = df_spots
             else:
                 # Clamp so batches containing mixed Z depths don't IndexError
                 max_z = image_TZYXC.shape[1] - 1
@@ -1303,7 +1304,7 @@ def render_per_cell_crops(image_TZYXC, df_spots, mask_cytosol, mask_nucleus,
                                 marker='o', linewidth=1.5,
                                 label=f'Clusters: {n_clusters}')
                         if n_singles > 0 or n_clusters > 0:
-                            legend = axes[i].legend(
+                            axes[i].legend(
                                 loc='upper right', fontsize=7,
                                 facecolor='white', framealpha=0.8)
 
@@ -1532,7 +1533,6 @@ def render_fov_overview(
         pixel_size_um: pixel size in micrometers for scale bar.
         max_percentile: upper percentile for intensity normalization.
     """
-    n_channels = image_TZYXC.shape[-1]
     Y, X = image_TZYXC.shape[2], image_TZYXC.shape[3]
     rgb = np.zeros((Y, X, 3), dtype=np.float64)
 
@@ -2126,7 +2126,6 @@ def pipeline_multicell_spot_detection(
             ]
             for sc_v in list_voxels_per_image
         ]
-        list_voxels = [float(voxel_z_nm), float(pixel_xy_nm)]
 
         # --- Filter image list if requested ---
         if list_images_to_process is not None:
@@ -2166,7 +2165,7 @@ def pipeline_multicell_spot_detection(
         detector_thresholds_per_image = {}
 
         for idx, (image_TZYXC, name, scene_voxels) in enumerate(zip(list_images, list_names, list_voxels_per_image)):
-            scene_voxel_z_nm, scene_pixel_xy_nm = float(scene_voxels[0]), float(scene_voxels[1])
+            _, scene_pixel_xy_nm = float(scene_voxels[0]), float(scene_voxels[1])
             safe_dir_name = sanitize_name(name)
             image_dir = results_folder_path / 'images' / safe_dir_name
             image_dir.mkdir(parents=True, exist_ok=True)

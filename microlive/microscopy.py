@@ -22,7 +22,6 @@ from joblib import Parallel, delayed, cpu_count
 import os
 
 import logging
-import pathlib
 from pathlib import Path
 
 import re
@@ -39,7 +38,10 @@ import numpy as np
 import tifffile
 import seaborn as sns
 import cv2
-from IPython import get_ipython
+try:
+    from IPython import get_ipython
+except ImportError:
+    get_ipython = None
 import trackpy as tp
 tp.quiet(suppress=True)
 from PIL import Image
@@ -3872,7 +3874,7 @@ class ManualSegmentation():
     '''
 
     def __init__(self, image, cmap='Spectral', polygon_color=(255,0,0)):        
-        self.ipython = get_ipython()
+        self.ipython = get_ipython() if get_ipython is not None else None
         if self.ipython:
             self.ipython.run_line_magic('matplotlib', 'widget')
 
@@ -4388,7 +4390,7 @@ class TrackPyDetection:
                 raise ValueError(
                     f"LoG filter failed while a LoG-space reference_threshold={self.reference_threshold!r} was supplied: {exc}"
                 ) from exc
-            print('Error during the log filter calculation, try using larger parameters values for the psf')
+            logging.warning('Error during the log filter calculation, try using larger parameters values for the psf')
             rna_filtered = stack.remove_background_gaussian(spot_channel, sigma)
 
         # Determine threshold for spot detection
@@ -4577,7 +4579,7 @@ class BigFISH():
                     raise ValueError(
                         f"LoG filter failed while a LoG-space reference_threshold={self.reference_threshold!r} was supplied: {exc}"
                     ) from exc
-                print('Error during the log filter calculation, try using larger parameters values for the psf')
+                logging.warning('Error during the log filter calculation, try using larger parameters values for the psf')
                 rna_filtered = stack.remove_background_gaussian(rna, sigma)
         else:
             rna_filtered = stack.remove_background_gaussian(rna, sigma)
@@ -4696,7 +4698,7 @@ class BigFISH():
                     else:
                         plt.close()
             except Exception:
-                print('not showing elbow plot')
+                logging.debug('not showing elbow plot')
             
             central_slice = rna.shape[0]//2
             if self.save_all_images:
@@ -4706,7 +4708,7 @@ class BigFISH():
             
             for i in range_plot_images:
                 if (i==central_slice) and (self.show_plot ==True):
-                    print('Z-Slice: ', str(i))
+                    logging.debug('Z-Slice: %s', i)
                 image_2D = rna_filtered[i,:,:]
                 if i > 1 and i<rna.shape[0]-1:
                     if self.display_spots_on_multiple_z_planes == True:
@@ -5544,21 +5546,21 @@ class DataProcessing():
             elif mask.ndim == 3:
                 # Check for channel-like third dimension (small value like 1-10)
                 if mask.shape[2] <= 10 and mask.shape[0] > mask.shape[2] and mask.shape[1] > mask.shape[2]:
-                    print(f"[DataProcessing] {name} has shape {mask.shape} - squeezing channel dimension")
+                    logging.debug("[DataProcessing] %s has shape %s - squeezing channel dimension", name, mask.shape)
                     if mask.shape[2] == 1:
                         return mask[:, :, 0]
                     else:
                         return np.max(mask, axis=-1)
                 # Check for T=1 case: (1, Y, X)
                 elif mask.shape[0] == 1:
-                    print(f"[DataProcessing] {name} has shape {mask.shape} - squeezing first dimension")  
+                    logging.debug("[DataProcessing] %s has shape %s - squeezing first dimension", name, mask.shape)
                     return mask[0]
                 else:
                     # Take first frame if T > 1 (shouldn't happen in DataProcessing but handle gracefully)
-                    print(f"[WARNING] {name} has unexpected 3D shape {mask.shape}, using first slice")
+                    logging.warning("[DataProcessing] %s has unexpected 3D shape %s, using first slice", name, mask.shape)
                     return mask[0]
             else:
-                print(f"[WARNING] {name} has unexpected ndim={mask.ndim}, shape={mask.shape}")
+                logging.warning("[DataProcessing] %s has unexpected ndim=%s, shape=%s", name, mask.ndim, mask.shape)
                 return mask
         
         any_list = (
@@ -6434,7 +6436,7 @@ class ParticleTracking:
         # Random control parameters.
         self.generate_random_particles = generate_random_particles
         if self.generate_random_particles and (number_of_random_particles_trajectories is None):
-            print("Warning: Number of random particles not specified; defaulting to 50.")
+            logging.warning("Number of random particles not specified; defaulting to 50.")
             number_of_random_particles_trajectories = 50
         self.number_of_random_particles_trajectories = number_of_random_particles_trajectories
         if step_size_in_sec is None or not np.isfinite(float(step_size_in_sec)) or float(step_size_in_sec) <= 0:
@@ -6585,7 +6587,6 @@ class ParticleTracking:
                     f"Cellpose may have segmented fewer frames than the video contains.\n"
                     f"Please ensure segmentation covers all frames or start/end points match."
                 )
-                print(f"[ERROR] {error_msg}")
                 raise ValueError(error_msg)
         else:
             if self.verbose:
@@ -6704,7 +6705,7 @@ class ParticleTracking:
             # Filter out None results and check for empty list
             processed_frames = [df for df in processed_frames if df is not None and len(df) > 0]
             if not processed_frames:
-                print("Warning: No spots detected in any frame")
+                logging.warning("No spots detected in any frame")
                 return [pd.DataFrame()], self.image
             df_complete = pd.concat(processed_frames, ignore_index=True)
             if 'spot_id' in df_complete.columns:
@@ -6791,10 +6792,12 @@ class ParticleTracking:
             df_all['time'] = df_all['frame'] * self.step_size_in_sec
             
 
-            def particle_linking(df, search_range=np.linspace(0.5, 5, 5),
+            def particle_linking(df, search_range=None,
                     min_length_trajectory=10, memory=0, pos_columns=None):
                 if df is None or df.empty:
                     return pd.DataFrame()
+                if search_range is None:
+                    search_range = np.linspace(0.5, 5, 5)
                 if pos_columns is None:
                     pos_columns = ['x', 'y', 'z']
                 list_df = []
@@ -9122,12 +9125,12 @@ class Utilities():
             array_ch0 = shifted_ch0
             array_ch1 = shifted_ch1
             last_valid_col = max(
-                Utilities().find_last_valid_column(array_ch0),
-                Utilities().find_last_valid_column(array_ch1),
+                self.find_last_valid_column(array_ch0),
+                self.find_last_valid_column(array_ch1),
             )
         else:
-            array_ch0 = Utilities().shift_initial_nans(array_ch0)
-            last_valid_col = Utilities().find_last_valid_column(array_ch0)
+            array_ch0 = self.shift_initial_nans(array_ch0)
+            last_valid_col = self.find_last_valid_column(array_ch0)
         if last_valid_col < 0:
             raise ValueError("No valid data after shifting.")
 
@@ -9714,7 +9717,7 @@ class Utilities():
                 if mask_size <= minimal_mask_area_size:
                     #mask_image_tested = np.where(mask_image_tested == index_mask, mask_image_tested, 0)
                     mask_image_tested = np.where(mask_image_tested == index_mask,0,mask_image_tested )
-            reordered_mask = Utilities().reorder_mask_image(mask_image_tested)
+            reordered_mask = self.reorder_mask_image(mask_image_tested)
         else:
             reordered_mask=mask_image_tested
         return reordered_mask  
@@ -9791,16 +9794,15 @@ class Utilities():
         - directory (str): The path to the directory to check and clear.
         - substring (str): The substring that must be included in the filenames to keep.
         """
-        # Check if the directory exists
-        if os.path.exists(directory):
-            # List all files and directories in the folder
-            for filename in os.listdir(directory):
-                file_path = os.path.join(directory, filename)
-                # Check if it is a file or directory and does not contain the substring
-                if os.path.isfile(file_path) and substring not in filename:
-                    os.remove(file_path)
-                elif os.path.isdir(file_path) and substring not in filename:
-                    shutil.rmtree(file_path)  # Remove the directory and all its contents
+        dir_path = Path(directory)
+        if dir_path.exists():
+            for entry in dir_path.iterdir():
+                if substring in entry.name:
+                    continue
+                if entry.is_file() or entry.is_symlink():
+                    entry.unlink()
+                elif entry.is_dir():
+                    shutil.rmtree(entry)
         return None
 
     def combine_images_vertically(self,image_paths, save_path, delete_originals=False,show_image=False):
@@ -11011,7 +11013,8 @@ class Plots:
                     A_fitted, tau_c_fitted, C_fitted = params
                     G_fitted = single_exponential_decay(taus, *params)
                     G0_fitted = single_exponential_decay(0, A_fitted, tau_c_fitted, C_fitted)
-                    print("Fitted G(0):", G0_fitted)
+                    if verbose:
+                        logging.info("Fitted G(0): %s", G0_fitted)
                     threshold_value = de_correlation_threshold
                     below_threshold = np.where(G_fitted < threshold_value)[0]
 
@@ -11024,10 +11027,11 @@ class Plots:
                                 label=f'Fit: tau_c={tau_c_fitted:.1f}, Decorr={dwell_time:.1f}', linewidth=3)
                         ax.plot(dwell_time, G_fitted[dw_index], 'o', color=line_color_fit, markersize=10, linewidth=3)
                         ax.axhline(y=G_fitted[dw_index], color='dimgray', linestyle='--', linewidth=1)
-                    else:
-                        print("Could not find a time where G(τ) falls below threshold.")
+                    elif verbose:
+                        logging.warning("Could not find a time where G(τ) falls below threshold.")
                 except RuntimeError as e:
-                    print("Exponential fit failed:", e)
+                    if verbose:
+                        logging.warning("Exponential fit failed: %s", e)
         # plotting individual trajectories.
         if plot_individual_trajectories and correlations_array is not None:
             ind_scale = norm_val if (normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0) else 1.0
@@ -11169,7 +11173,7 @@ class Plots:
 
         # display in a text box the lag value of the maximum of the crosscorrelation function
         #text = r'$\tau_{max}$ = ' + str(max_lag) + ' au'
-        print("maximum lag: ", max_lag )
+        logging.debug("maximum lag: %s", max_lag)
         #props = dict(boxstyle='round', facecolor='white', alpha=0.9)
         #axes[2].text(x_axes_min_max_list_values[0], max_value, s=text, color='black', bbox=props, fontsize=10)
         # place the text box in the upper right corner of the plot

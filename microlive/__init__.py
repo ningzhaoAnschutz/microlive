@@ -42,6 +42,7 @@ __all__ = [
     "__author__",
     # Submodules (listed for pdoc documentation discovery)
     "microscopy",
+    "ml_spot_detection",
     "imports",
     "pipelines",
     "utils",

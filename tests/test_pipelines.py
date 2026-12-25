@@ -1,6 +1,7 @@
 """Fast synthetic smoke tests for MicroLive batch analysis pipelines."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -12,7 +13,12 @@ import tifffile
 from joblib import parallel_backend
 
 from microlive import microscopy as mi
-from microlive.pipelines import pipeline_FISH, pipeline_FRAP
+from microlive.pipelines import (
+    pipeline_FISH,
+    pipeline_FRAP,
+    pipeline_folding_efficiency,
+    pipeline_particle_tracking,
+)
 from microlive.pipelines.pipeline_folding_efficiency import metadata_folding_efficiency
 from microlive.pipelines.pipeline_particle_tracking import process_single_image
 
@@ -214,7 +220,7 @@ def test_pipeline_folding_efficiency_metadata_writer(tmp_path):
     assert "synthetic_cell_0    Accepted" in text
 
 
-def test_pipeline_frap_headless_plots_and_flat_scaling(tmp_path):
+def test_pipeline_frap_headless_plots_and_flat_scaling():
     """pipeline_FRAP plotting helpers close figures when show_plot=False and handle flat channels."""
     plt.close("all")
     before = set(plt.get_fignums())
@@ -243,8 +249,6 @@ def test_pipeline_frap_headless_plots_and_flat_scaling(tmp_path):
 
 def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, monkeypatch):
     """BUG-01, BUG-12, BUG-14, BUG-15 regressions across batch pipelines."""
-    from unittest.mock import patch
-    from microlive.pipelines import pipeline_FISH, pipeline_folding_efficiency, pipeline_particle_tracking
 
     # BUG-01: resolve_thresholds returns LoG score directly via reference_threshold in 3D mode,
     # and converts to raw intensity in 2D MIP mode.
@@ -298,7 +302,6 @@ def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, mo
         {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 7, "frame": 0, "x": 10, "y": 10, "z": 0, "spot_int_ch_0": 50.0, "snr_ch_0": 0.1},
         {"image_id": 0, "cell_id": 0, "spot_type": 0, "particle": 42, "frame": 0, "x": 20, "y": 20, "z": 0, "spot_int_ch_0": 0.2, "snr_ch_0": 3.0},
     ])
-    import tifffile
     mask_path = tmp_path / "m.tif"
     tifffile.imwrite(str(mask_path), np.ones((32, 32), dtype=np.uint16))
     with (
@@ -360,9 +363,6 @@ def test_audit_regressions_pipeline_thresholds_snr_frap_and_folding(tmp_path, mo
 
 def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
     """Regressions for Round-2 audit pipeline fixes (R2-BUG-01, 03, 05, 09, 10, 11, 20, 21, 22, 23, 24, 25)."""
-    from unittest.mock import patch
-    import sys
-    from microlive.pipelines import pipeline_FISH, pipeline_folding_efficiency, pipeline_particle_tracking
 
     # R2-BUG-01 & 05: compute_kneedle_threshold raises on flat and works on float [0, 1]
     flat = np.full((2, 5, 32, 32, 1), 42.0, dtype=np.float32)
@@ -504,7 +504,7 @@ def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
     assert res_fold.empty
 
     # R2-BUG-23: random uniform detections fail run_test.test_position_accuracy precision gate
-    sys.path.insert(0, str(Path("simulations/tests").resolve()))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "simulations" / "tests"))
     import run_test as rt
     gt_r = pd.DataFrame([
         {"frame": t, "spot_type": 0, "y": 50.0 + i * 20.0, "x": 50.0 + i * 20.0}

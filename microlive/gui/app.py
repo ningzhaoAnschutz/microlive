@@ -8,13 +8,13 @@ and the Aurora presentation layer used by the final :class:`GUI` window.
 # IMPORTS AND GLOBAL CONFIGURATION
 # =============================================================================
 
+import ctypes
 import sys
 import os
 import gc
 import hashlib
 import html
-from joblib import cpu_count
-NUMBER_OF_CORES = cpu_count()
+from pathlib import Path
 
 # Suppress macOS native warnings
 if sys.platform == 'darwin':
@@ -25,9 +25,9 @@ elif sys.platform == 'win32':
     # cannot interfere with Qt's platform plugin discovery on Windows.
     import PyQt5
     if not os.environ.get('QT_PLUGIN_PATH') and not os.environ.get('QT_QPA_PLATFORM_PLUGIN_PATH'):
-        _qt_plugins = os.path.join(os.path.dirname(PyQt5.__file__), 'Qt5', 'plugins')
-        if os.path.isdir(_qt_plugins):
-            os.environ['QT_PLUGIN_PATH'] = _qt_plugins
+        _qt_plugins = Path(PyQt5.__file__).parent / 'Qt5' / 'plugins'
+        if _qt_plugins.is_dir():
+            os.environ['QT_PLUGIN_PATH'] = str(_qt_plugins)
 
 # Package-aware imports (pip packaging compatible)
 from microlive.imports import *
@@ -228,9 +228,9 @@ def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
     finally:
         if out is not None:
             out.release()
-        if tmp_path is not None and os.path.exists(tmp_path):
+        if tmp_path is not None:
             try:
-                os.remove(tmp_path)
+                Path(tmp_path).unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -5223,7 +5223,7 @@ class MicroLiveGUI(QMainWindow):
                 try:
                     pct = int(message.split(":")[1].split("%")[0].strip())
                     progress.setValue(pct)
-                except Exception:
+                except (IndexError, ValueError):
                     pass
             progress.setLabelText(message)
             QApplication.processEvents()
@@ -5373,7 +5373,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
             try:
                 self.reg_roi_rect.remove()
-            except Exception:
+            except (NotImplementedError, ValueError):
                 pass
             self.reg_roi_rect = None
         # Reset status labels
@@ -5396,7 +5396,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
             try:
                 self.reg_roi_rect.remove()
-            except Exception:
+            except (NotImplementedError, ValueError):
                 pass
             self.reg_roi_rect = None
 
@@ -5415,7 +5415,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
             try:
                 self.reg_roi_rect.remove()
-            except Exception:
+            except (NotImplementedError, ValueError):
                 pass
             self.reg_roi_rect = None
         self.reg_roi_start = None
@@ -5502,7 +5502,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'cid_manual') and self.cid_manual is not None:
             try:
                 self.canvas_segmentation.mpl_disconnect(self.cid_manual)
-            except Exception:
+            except (AttributeError, KeyError, RuntimeError):
                 pass
         
         # Clear any existing mask from other segmentation methods (e.g., watershed)
@@ -5526,7 +5526,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'cid_manual') and self.cid_manual is not None:
             try:
                 self.canvas_segmentation.mpl_disconnect(self.cid_manual)
-            except Exception:
+            except (AttributeError, KeyError, RuntimeError):
                 pass
             self.cid_manual = None
 
@@ -5978,7 +5978,7 @@ class MicroLiveGUI(QMainWindow):
                         parts = msg.split("(")[1].split(")")[0].split("/")
                         progress.setValue(int(parts[0]))
                         progress.setLabelText(msg)
-                    except Exception:
+                    except (IndexError, ValueError):
                         progress.setLabelText(msg)
                     QApplication.processEvents()
 
@@ -7028,7 +7028,7 @@ class MicroLiveGUI(QMainWindow):
             self.reset_photobleaching_tab()
             self.reset_tracking_tab()
         else:
-            print("No image loaded")
+            logging.warning("No image loaded")
 
     def update_watershed_threshold_factor(self, value):
         """Update the threshold factor for watershed segmentation and re-segment."""
@@ -8947,7 +8947,7 @@ class MicroLiveGUI(QMainWindow):
         for line in getattr(self, 'knife_preview_lines', []):
             try:
                 line.remove()
-            except Exception:
+            except (NotImplementedError, ValueError):
                 pass
         self.knife_preview_lines = []
         
@@ -8955,7 +8955,7 @@ class MicroLiveGUI(QMainWindow):
         for marker in getattr(self, 'knife_point_markers', []):
             try:
                 marker.remove()
-            except Exception:
+            except (NotImplementedError, ValueError):
                 pass
         self.knife_point_markers = []
         
@@ -9291,7 +9291,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'cid_manual') and self.cid_manual is not None:
             try:
                 self.canvas_segmentation.mpl_disconnect(self.cid_manual)
-            except Exception:
+            except (AttributeError, KeyError, RuntimeError):
                 pass
             self.cid_manual = None
         # Clear polygon points
@@ -9945,7 +9945,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'image_source_combo') and self.image_source_combo is not None:
             try:
                 requested_source = self.image_source_combo.currentText()
-            except Exception:
+            except RuntimeError:
                 requested_source = getattr(self, 'image_source_combo_value', "Auto")
 
         if requested_source == "Original Image":
@@ -10574,11 +10574,11 @@ class MicroLiveGUI(QMainWindow):
 
     def generate_random_spots(self, state):
         self.random_mode_enabled = (state == Qt.Checked)
-        num_points = self.random_points_input.value()
         if self.random_mode_enabled:
-            print(f"Random spots generation enabled with {num_points} spots.")
+            num_points = self.random_points_input.value()
+            logging.debug("Random spots generation enabled with %d spots.", num_points)
         else:
-            print("Random spots generation disabled.")
+            logging.debug("Random spots generation disabled.")
 
     def update_use_fixed_threshold(self, checked):
         self.use_fixed_threshold = bool(checked)
@@ -12456,7 +12456,7 @@ class MicroLiveGUI(QMainWindow):
         self.auto_threshold_btn.setMaximumHeight(30)
         self.auto_threshold_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.auto_threshold_btn.setToolTip(
-            "Auto-detect optimal threshold\\n"
+            "Auto-detect optimal threshold\n"
             "(averages across beginning, middle, and end frames)"
         )
         self.auto_threshold_btn.setStyleSheet("""
@@ -13605,7 +13605,7 @@ class MicroLiveGUI(QMainWindow):
             
         except Exception as e:
             QMessageBox.critical(self, "Error", f"MSD calculation failed:\n{str(e)}")
-            traceback.print_exc()
+            logging.exception("MSD calculation failed")
 
     def _calculate_per_trajectory_msd(self, trackpy_df, microns_per_pixel, step_size_in_sec):
         """Calculate MSD for each individual trajectory for export, organized by cell."""
@@ -16651,8 +16651,11 @@ class MicroLiveGUI(QMainWindow):
         
         # Sanity check: manual flags must match particle count for the display mode
         if len(manual_flags_original) != len(combined_particle_ids):
-            print(f"Warning: manual flags ({len(manual_flags_original)}) != "
-                  f"particle_ids ({len(combined_particle_ids)}). Skipping manual override.")
+            logging.warning(
+                "Manual flags (%d) != particle_ids (%d). Skipping manual override.",
+                len(manual_flags_original),
+                len(combined_particle_ids),
+            )
             return
         
         # Build coloc_map from manually-verified flags
@@ -16957,7 +16960,7 @@ class MicroLiveGUI(QMainWindow):
             if file_path:
                 if not file_path.lower().endswith('.csv'):
                     file_path += '.csv'
-                if os.path.exists(file_path):
+                if Path(file_path).exists():
                     reply = QMessageBox.question(
                         self,
                         "Overwrite File?",
@@ -17220,7 +17223,7 @@ class MicroLiveGUI(QMainWindow):
         """
         source_kind, checkboxes = self._resolve_active_manual_colocalization_source()
         if source_kind is None:
-            print("No manual colocalization data!")
+            logging.warning("No manual colocalization data available.")
             QMessageBox.warning(self, "No Data", "No manual colocalization selections available.\nUse Verify Visual or Verify Distance tabs first.")
             return
 
@@ -17273,7 +17276,7 @@ class MicroLiveGUI(QMainWindow):
             if file_path:
                 if not file_path.lower().endswith('.csv'):
                     file_path += '.csv'
-                if os.path.exists(file_path):
+                if Path(file_path).exists():
                     reply = QMessageBox.question(self, "Overwrite File?",
                                      f"'{file_path}' exists. Overwrite?", 
                                      QMessageBox.Yes | QMessageBox.No, 
@@ -20646,7 +20649,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             with open(file_path, 'w', encoding='utf-8') as f:
                 f.write(comments)
-            print(f"User comments exported to: {file_path}")
+            logging.info("User comments exported to: %s", file_path)
         except Exception as e:
             QMessageBox.critical(self, "Export Error", f"Failed to export user comments:\n{str(e)}")
 
@@ -21398,8 +21401,7 @@ class MicroLiveGUI(QMainWindow):
         file_path = _ensure_dialog_extension(file_path, selected_filter, "avi")
         if not file_path:
             return
-        _, ext = os.path.splitext(file_path)
-        ext = ext.lower()
+        ext = Path(file_path).suffix.lower()
         if ext not in (".gif", ".mp4", ".avi"):
             QMessageBox.warning(self, "Export Error", "Unsupported file extension. Please choose .avi, .mp4, or .gif")
             return
@@ -21618,7 +21620,7 @@ class MicroLiveGUI(QMainWindow):
         if file_path:
             if not file_path.lower().endswith('.csv'):
                 file_path += '.csv'
-            if os.path.exists(file_path):
+            if Path(file_path).exists():
                 reply = QMessageBox.question(
                     self,
                     "Overwrite File?",
@@ -21755,7 +21757,7 @@ class MicroLiveGUI(QMainWindow):
         if file_path:
             if not file_path.lower().endswith('.png'):
                 file_path += '.png'
-            if os.path.exists(file_path):
+            if Path(file_path).exists():
                 reply = QMessageBox.question(
                     self,
                     "Overwrite File?",
@@ -21786,7 +21788,7 @@ class MicroLiveGUI(QMainWindow):
             return
         if not file_path.lower().endswith('.png'):
             file_path += '.png'
-        if os.path.exists(file_path):
+        if Path(file_path).exists():
             reply = QMessageBox.question(
                 self, "Overwrite File?",
                 f"The file '{file_path}' already exists. Do you want to overwrite it?",
@@ -21819,7 +21821,7 @@ class MicroLiveGUI(QMainWindow):
         file_path = _ensure_dialog_extension(file_path, selected_filter, "avi")
         if not file_path:
             return
-        ext = os.path.splitext(file_path)[1].lower()
+        ext = Path(file_path).suffix.lower()
         if ext not in (".gif", ".mp4", ".avi"):
             QMessageBox.warning(self, "Export Error", "Unsupported file extension. Please choose .avi, .mp4, or .gif")
             return
@@ -23448,7 +23450,6 @@ def main():
     _configure_windows_high_dpi_scaling()
     if sys.platform == "win32":
         try:
-            import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("zhaolab.microlive.aurora")
         except Exception:
             pass

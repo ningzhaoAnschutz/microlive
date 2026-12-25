@@ -516,7 +516,7 @@ def process_single_image(
     # Read or create masks
     mask_file_name = f'mask_{data_folder_path.stem}_image_{selected_image}.tif'
     mask_file_path = results_folder.joinpath(mask_file_name)
-    path_mask_exist = os.path.exists(str(mask_file_path))
+    path_mask_exist = mask_file_path.exists()
 
     if path_mask_exist and not recalculate_mask:
         masks = imread(str(mask_file_path)).astype(bool)

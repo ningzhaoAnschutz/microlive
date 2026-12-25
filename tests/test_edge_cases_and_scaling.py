@@ -7,7 +7,6 @@ import json
 import os
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication
 
 from microlive import microscopy as mi
 from microlive import ml_spot_detection as ML
-from microlive.gui.app import GUI, Metadata, get_aurora_app_icon_path
+from microlive.gui.app import GUI, get_aurora_app_icon_path
 from microlive.pipelines import pipeline_FISH
 
 
@@ -259,8 +259,6 @@ def test_gui_collect_masks_and_odd_video_export(gui_window, tmp_path):
         gui_window._active_mask_source = old_src
 
     # Odd-dimension canvas video export produces a valid non-empty MP4
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-
     fig, ax = plt.subplots(figsize=(3.01, 2.03), dpi=101)
     canvas = FigureCanvasAgg(fig)
     odd_stack = np.zeros((3, 1, 21, 31, 1), dtype=np.uint8)

@@ -1,22 +1,75 @@
 """Regression coverage for the modern GUI's widget ownership and Import flow."""
 
 import os
+import sys
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import imageio.v2 as imageio
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
 import tifffile
-import matplotlib.pyplot as plt
-from PyQt5.QtCore import QCoreApplication, QEvent
-from PyQt5.QtWidgets import QApplication, QGroupBox, QLabel, QMessageBox
+from joblib import parallel_backend
+from matplotlib_scalebar.scalebar import ScaleBar
+from PyQt5.QtCore import QCoreApplication, QEvent, Qt
+from PyQt5.QtGui import QFont, QFontMetrics, QPalette
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QGroupBox,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidgetItem,
+    QMessageBox,
+    QTextEdit,
+    QTreeWidgetItem,
+)
+from scipy.ndimage import gaussian_filter
+
+# Import cv2 after PyQt5 so OpenCV's DLL path setup cannot affect Qt plugins on Windows.
+import cv2
 
 from microlive import microscopy as mi
+from microlive.gui import app as gui_app
 from microlive.gui.app import GUI, get_aurora_app_icon_path
 from microlive.utils.frame_range import FrameRange
+
+
+@contextmanager
+def _standalone_gui_window(qapp, width=1350, height=920, show=False):
+    """Create a standalone GUI window and guarantee teardown and QApplication state restoration."""
+    prev_font = QFont(qapp.font())
+    prev_palette = QPalette(qapp.palette())
+    prev_stylesheet = qapp.styleSheet()
+    prev_style = qapp.style().objectName() if qapp.style() is not None else None
+    win = GUI(icon_path=get_aurora_app_icon_path())
+    try:
+        win.resize(width, height)
+        if show:
+            win.show()
+        qapp.processEvents()
+        yield win
+    finally:
+        if hasattr(win, "_correlation_recompute_timer") and win._correlation_recompute_timer is not None:
+            win._correlation_recompute_timer.stop()
+        win.close()
+        win.deleteLater()
+        plt.close("all")
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        qapp.processEvents()
+        if prev_style and qapp.style() is not None and qapp.style().objectName().lower() != prev_style.lower():
+            qapp.setStyle(prev_style)
+        qapp.setFont(prev_font)
+        qapp.setPalette(prev_palette)
+        qapp.setStyleSheet(prev_stylesheet)
 
 
 @pytest.fixture(scope="module")
@@ -33,6 +86,8 @@ def _shared_gui_window(qapp):
     qapp.processEvents()
     window.activateWindow()
     yield window
+    if hasattr(window, "_correlation_recompute_timer") and window._correlation_recompute_timer is not None:
+        window._correlation_recompute_timer.stop()
     window.close()
     window.deleteLater()
     plt.close("all")
@@ -43,8 +98,7 @@ def _shared_gui_window(qapp):
 @pytest.fixture
 def design_window(_shared_gui_window, qapp):
     window = _shared_gui_window
-    if not getattr(window, "_aurora_dark", True):
-        window.applyTheme(True)
+    window.applyTheme(True)
     window.edit_mode_active = False
     window.image_stack = None
     window.source_image_stack = None
@@ -69,6 +123,14 @@ def design_window(_shared_gui_window, qapp):
     window.voxel_z_nm = None
     window.time_interval_value = None
     window.random_mode_enabled = False
+    window._threshold_slider_scale = 1.0
+    window.channel_names = []
+    if hasattr(window, "loaded_lif_files") and isinstance(window.loaded_lif_files, dict):
+        window.loaded_lif_files.clear()
+    if hasattr(window, "image_tree") and window.image_tree is not None:
+        window.image_tree.clear()
+    if hasattr(window, "_correlation_recompute_timer") and window._correlation_recompute_timer is not None:
+        window._correlation_recompute_timer.stop()
     if hasattr(window, "tracking_mode_toggle"):
         was_blocked = window.tracking_mode_toggle.blockSignals(True)
         window.tracking_mode_toggle.setChecked(False)
@@ -87,9 +149,15 @@ def design_window(_shared_gui_window, qapp):
         window.segmentation_method_tabs.blockSignals(was_seg_blocked)
     qapp.processEvents()
     window.activateWindow()
-    yield window
-    plt.close("all")
-    qapp.processEvents()
+    try:
+        yield window
+    finally:
+        if hasattr(window, "_correlation_recompute_timer") and window._correlation_recompute_timer is not None:
+            window._correlation_recompute_timer.stop()
+        if hasattr(window, "stop_all_playback"):
+            window.stop_all_playback()
+        plt.close("all")
+        qapp.processEvents()
 
 
 def test_import_survives_deferred_deletes_and_updates_range(
@@ -624,8 +692,6 @@ def test_export_metadata_includes_distance_coloc_and_imported_masks_without_trun
 def test_analysis_subtab_labels_fit_bold_font_without_clipping(design_window, qapp):
     """Analysis sub-tab bars must use bold font metrics matching ::tab so labels
     like 'Verify Distance' are never clipped in either dark or light themes."""
-    from PyQt5.QtGui import QFont, QFontMetrics
-
     subtab_groups = (
         (2, design_window.segmentation_method_tabs),
         (9, design_window.coloc_subtabs),
@@ -656,8 +722,6 @@ def test_analysis_subtab_labels_fit_bold_font_without_clipping(design_window, qa
 
 def _make_parity_test_movie():
     """Build a deterministic 3-frame bleached 3D movie with nuclear-edge, high-Z, and border spots."""
-    from scipy.ndimage import gaussian_filter
-
     rng = np.random.default_rng(20261224)
     t_len, z_len, h, w = 3, 7, 96, 96
     mask_cyto = np.zeros((h, w), dtype=np.int32)
@@ -726,8 +790,6 @@ def test_preview_and_full_detection_match_across_2d_3d_fixed_and_dynamic_modes(
     thr = 2150.0 if is_2d else 2350.0
     design_window.user_selected_threshold = thr
     design_window.threshold_spot_detection = thr
-
-    from joblib import parallel_backend
 
     with (
         parallel_backend("threading"),
@@ -802,13 +864,22 @@ def test_time_slider_and_fixed_toggle_refresh_untracked_preview(
         design_window.time_slider_tracking.setValue(2)
         assert design_window.detected_spots_frame is not None
         assert int(design_window.detected_spots_frame["frame"].iloc[0]) == 2
-        count_fixed = len(design_window.detected_spots_frame)
 
-        design_window.fixed_threshold_btn.setChecked(False)
+        design_window.detected_spots_frame = None
+        orig_detect = design_window.detect_spots_in_current_frame
+        detect_calls = 0
+
+        def _spy_detect(*args, **kwargs):
+            nonlocal detect_calls
+            detect_calls += 1
+            return orig_detect(*args, **kwargs)
+
+        with patch.object(design_window, "detect_spots_in_current_frame", side_effect=_spy_detect):
+            design_window.fixed_threshold_btn.setChecked(False)
         assert design_window.use_fixed_threshold is False
+        assert detect_calls >= 1
         assert design_window.detected_spots_frame is not None
         assert int(design_window.detected_spots_frame["frame"].iloc[0]) == 2
-        assert len(design_window.detected_spots_frame) != count_fixed or count_fixed > 0
 
 
 def test_segmentation_tab_defaults_maxproj_on_and_auto_computes_watershed(design_window):
@@ -900,8 +971,6 @@ def _setup_knife_edit_session(design_window, mask):
 
 def test_knife_double_click_near_border_extends_and_separates_cell(design_window):
     """Real Qt double-click order (with 1 px inward tremor) must still seal both ends to border."""
-    from types import SimpleNamespace
-
     mask = np.zeros((512, 512), dtype=np.int32)
     mask[120:400, 0:512] = 1
     initial_area = int(mask.sum())
@@ -930,8 +999,6 @@ def test_knife_double_click_near_border_extends_and_separates_cell(design_window
 
 def test_knife_parallel_near_border_and_mask_aware_margin_cut_cleanly(design_window):
     """Shallow/parallel start snaps to top border and 38 px mask-bridged end seals to top border."""
-    from types import SimpleNamespace
-
     mask = np.zeros((512, 512), dtype=np.int32)
     mask[0:360, 100:420] = 1
     _setup_knife_edit_session(design_window, mask)
@@ -961,8 +1028,6 @@ def test_knife_parallel_near_border_and_mask_aware_margin_cut_cleanly(design_win
 
 def test_knife_accepts_click_slightly_outside_axes_spine(design_window):
     """Knife clicks just outside ax_segmentation.bbox clamp onto the exact image border."""
-    from types import SimpleNamespace
-
     mask = np.zeros((512, 512), dtype=np.int32)
     mask[120:400, 0:512] = 1
     initial_area = int(mask.sum())
@@ -989,8 +1054,6 @@ def test_knife_accepts_click_slightly_outside_axes_spine(design_window):
 
 
 def _read_avi_frames(path: Path):
-    import cv2
-
     cap = cv2.VideoCapture(str(path))
     assert cap.isOpened(), f"Failed to open exported AVI: {path}"
     frames = []
@@ -1003,13 +1066,19 @@ def _read_avi_frames(path: Path):
     return frames
 
 
+def _read_first_rgb_frame(path: Path, ext: str):
+    """Decode the first frame of a GIF, AVI, or MP4 file as RGB."""
+    if ext == ".gif":
+        return imageio.imread(str(path))[..., :3]
+    frames = _read_avi_frames(path)
+    assert frames, f"Failed to decode frame from {path}"
+    return frames[0][..., ::-1]  # BGR -> RGB
+
+
 def test_video_export_locks_contrast_restores_state_and_single_scalebar(
     design_window, tmp_path, monkeypatch
 ):
     """Display & Tracking AVI exports lock contrast across bursts, keep 1 ScaleBar, and restore state."""
-    from matplotlib_scalebar.scalebar import ScaleBar
-    from PyQt5.QtWidgets import QFileDialog, QMessageBox
-
     stack = np.full((4, 1, 128, 128, 1), 10, dtype=np.uint16)
     stack[:, 0, 20:108, 20:108, 0] = 500
     # Transient spot burst (10x10 = 100 px = 0.61% > 0.05% top tail) on middle frames only
@@ -1097,8 +1166,6 @@ def test_video_export_locks_contrast_restores_state_and_single_scalebar(
 
 def test_display_video_export_source_prompt(design_window, tmp_path, monkeypatch):
     """Tab 1 prompts Corrected vs Original only when processed image exists, defaulting to Corrected."""
-    from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
-
     raw_stack = np.full((2, 1, 64, 64, 1), 10, dtype=np.uint16)
     raw_stack[:, 0, 10:54, 10:54, 0] = 200
     corr_stack = raw_stack.copy()
@@ -1185,9 +1252,6 @@ def test_tracking_vis_video_export_monotonic_frames_without_jump(
     design_window, tmp_path, monkeypatch
 ):
     """Tab 11 video export must render frames 0..T-1 without jumping back to a particle's first frame."""
-    from PyQt5.QtWidgets import QFileDialog, QListWidgetItem, QMessageBox
-    from PyQt5.QtCore import Qt
-
     stack = np.full((5, 1, 64, 64, 1), 100, dtype=np.uint16)
     stack[:, 0, 10:54, 10:54, 0] = 500
     design_window.image_stack = stack
@@ -1240,11 +1304,6 @@ def test_video_export_preserves_true_colors_across_avi_mp4_and_gif(
     design_window, tmp_path, monkeypatch
 ):
     """Exported AVI, MP4, and GIF frames must preserve RGB order without Red<->Blue swap."""
-    import cv2
-    import imageio.v2 as imageio
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QFileDialog, QListWidgetItem, QMessageBox
-
     stack = np.zeros((2, 1, 128, 128, 3), dtype=np.uint16)
     stack[:, 0, 20:108, 20:108, 0] = 1000  # Ch0: Green
     stack[:, 0, 20:108, 20:108, 1] = 1000  # Ch1: Magenta
@@ -1285,28 +1344,27 @@ def test_video_export_preserves_true_colors_across_avi_mp4_and_gif(
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
 
     def _median_center_rgb(path: Path, ext: str):
-        if ext == ".gif":
-            arr = imageio.imread(str(path))[..., :3]
-        else:
-            cap = cv2.VideoCapture(str(path))
-            ok, bgr = cap.read()
-            cap.release()
-            assert ok, f"Failed to decode frame from {path}"
-            arr = bgr[..., ::-1]  # BGR -> viewer RGB
+        arr = _read_first_rgb_frame(path, ext)
         h, w = arr.shape[:2]
         patch = arr[int(h * 0.35):int(h * 0.65), int(w * 0.35):int(w * 0.65)]
         return tuple(float(v) for v in np.median(patch.reshape(-1, 3), axis=0))
 
     # 1) Tab 1 Display export: cover all 3 channel palettes and all 3 containers (5 encodes)
-    pred_g = lambda r, g, b: r < 25 and g > 200 and b < 25
-    pred_m = lambda r, g, b: r > 200 and g < 25 and b > 200
-    pred_y = lambda r, g, b: r > 200 and g > 200 and b < 25
+    def _is_green(r, g, b):
+        return r < 25 and g > 200 and b < 25
+
+    def _is_magenta(r, g, b):
+        return r > 200 and g < 25 and b > 200
+
+    def _is_yellow(r, g, b):
+        return r > 200 and g > 200 and b < 25
+
     for ch, ext, pred in (
-        (0, ".avi", pred_g),
-        (1, ".avi", pred_m),
-        (2, ".avi", pred_y),
-        (2, ".mp4", pred_y),
-        (2, ".gif", pred_y),
+        (0, ".avi", _is_green),
+        (1, ".avi", _is_magenta),
+        (2, ".avi", _is_yellow),
+        (2, ".mp4", _is_yellow),
+        (2, ".gif", _is_yellow),
     ):
         design_window.current_channel = ch
         out = tmp_path / f"disp_ch{ch}{ext}"
@@ -1326,10 +1384,7 @@ def test_video_export_preserves_true_colors_across_avi_mp4_and_gif(
         out = tmp_path / f"track_cyan{ext}"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, _o=out, **kw: (str(_o), ""))
         design_window.export_tracking_video()
-        if ext == ".gif":
-            arr = imageio.imread(str(out))[..., :3].astype(float)
-        else:
-            arr = _read_avi_frames(out)[0][..., ::-1].astype(float)
+        arr = _read_first_rgb_frame(out, ext).astype(float)
         # Cyan boundary pixels have low Red and high Green+Blue
         cyan_px = arr[(arr[..., 0] < 40) & (arr[..., 1] > 120) & (arr[..., 2] > 120)]
         yellow_px = arr[(arr[..., 0] > 120) & (arr[..., 1] > 120) & (arr[..., 2] < 40)]
@@ -1358,10 +1413,7 @@ def test_video_export_preserves_true_colors_across_avi_mp4_and_gif(
         out = tmp_path / f"vis_ch2{ext}"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, _o=out, **kw: (str(_o), ""))
         design_window.export_tracking_visualization_video()
-        if ext == ".gif":
-            arr = imageio.imread(str(out))[..., :3].astype(float)
-        else:
-            arr = _read_avi_frames(out)[0][..., ::-1].astype(float)
+        arr = _read_first_rgb_frame(out, ext).astype(float)
         yellow_px = arr[(arr[..., 0] > 180) & (arr[..., 1] > 180) & (arr[..., 2] < 40)]
         cyan_px = arr[(arr[..., 0] < 40) & (arr[..., 1] > 180) & (arr[..., 2] > 180)]
         assert len(yellow_px) > 1000, f"TrackingVis Ch2 {ext} missing yellow (cyan={len(cyan_px)})"
@@ -1595,8 +1647,6 @@ def test_tracking_overlay_bar_geometry_and_deferred_delete_safety(design_window,
 
 def test_tracking_spots_toggle_blinks_detections_non_destructively(design_window, qapp):
     """Spots toggle and S shortcut hide/show spots & per-spot labels without losing data."""
-    from PyQt5.QtWidgets import QLineEdit, QTextEdit
-
     rng = np.random.default_rng(20261223)
     stack = rng.integers(100, 140, size=(3, 1, 96, 96, 1), dtype=np.uint16)
     stack[:, 0, 40:44, 40:44, 0] = 2000
@@ -1759,35 +1809,28 @@ def test_ml_threshold_spinbox_calibrated_range_and_reset(design_window):
 
 def test_gui_close_event_closes_pyplot_figures(qapp):
     """Closing a GUI window must release its pyplot-registered figures."""
-    temp_win = GUI(icon_path=get_aurora_app_icon_path())
-    qapp.processEvents()
-    tracked_nums = [
-        getattr(temp_win, attr).number
-        for attr in (
-            'figure_display',
-            'figure_segmentation',
-            'figure_tracking',
-            'figure_threshold_hist',
-            'figure_msd',
-            'figure_distribution',
-            'figure_time_course',
-            'figure_tracking_vis',
-        )
-        if hasattr(temp_win, attr)
-    ]
-    assert len(tracked_nums) == 8
-    temp_win.close()
-    temp_win.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    qapp.processEvents()
+    with _standalone_gui_window(qapp) as temp_win:
+        tracked_nums = [
+            getattr(temp_win, attr).number
+            for attr in (
+                'figure_display',
+                'figure_segmentation',
+                'figure_tracking',
+                'figure_threshold_hist',
+                'figure_msd',
+                'figure_distribution',
+                'figure_time_course',
+                'figure_tracking_vis',
+            )
+            if hasattr(temp_win, attr)
+        ]
+        assert len(tracked_nums) == 8
     remaining = set(plt.get_fignums())
     assert all(num not in remaining for num in tracked_nums)
 
 
 def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch):
     """Windows must use consistent spot scale, 100ms playback, balanced legend icons, and in-place frame updates."""
-    import sys
-
     monkeypatch.setattr(sys, "platform", "win32")
     assert design_window.scale_spots() == 1
 
@@ -1843,15 +1886,7 @@ def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch)
 
 def test_cross_platform_gui_visual_quality_invariants(qapp):
     """Verify dark/light visual quality, Export checkboxes, toolbar icons, and clipped-text guards."""
-    from PyQt5.QtGui import QPalette
-    from PyQt5.QtWidgets import QCheckBox
-
-    win = GUI(icon_path=get_aurora_app_icon_path())
-    try:
-        win.resize(1440, 900)
-        win.show()
-        qapp.processEvents()
-
+    with _standalone_gui_window(qapp, width=1440, height=900, show=True) as win:
         # 1. No ghost checkboxes in #exportTable even BEFORE DeferredDelete runs
         win.tabs.setCurrentIndex(11)
         qapp.processEvents()
@@ -1899,7 +1934,6 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         assert win.manual_status_label.sizeHint().width() >= 120
 
         # 5. themeToggle fits its label and applyTheme updates QPalette + toolbar icon tint
-        import sys
         if sys.platform != "win32" or qapp.platformName() != "offscreen":
             assert win.themeToggle.width() >= win.themeToggle.sizeHint().width()
         toolbar = next(iter(win.compact_canvas_toolbars.values()))
@@ -1943,18 +1977,10 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         win.applyTheme(True)
         qapp.processEvents()
         assert ws_lbl.grab().toImage().pixelColor(4, 4).lightness() < 60
-    finally:
-        win.close()
-        win.deleteLater()
-        plt.close("all")
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        qapp.processEvents()
 
 
 def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
     """Verify Pass-1 multi-agent Mac + Windows UI audit fixes."""
-    from PyQt5.QtWidgets import QFileDialog, QMessageBox
-
     warnings = []
     saved_dialogs = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[1:3]))
@@ -1965,20 +1991,11 @@ def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
         lambda *a, **k: (saved_dialogs.append(a[1]) or (str(tmp_path / "out.png"), "PNG (*.png)")),
     )
 
-    import sys
-    prev_font = None
     if sys.platform == "win32" and qapp.platformName() != "offscreen":
-        from PyQt5.QtGui import QFont
-        prev_font = qapp.font()
         qapp.setStyle("Fusion")
         qapp.setFont(QFont("Segoe UI", 11))
 
-    win = GUI(icon_path=get_aurora_app_icon_path())
-    try:
-        win.resize(1280, 800)
-        win.show()
-        qapp.processEvents()
-
+    with _standalone_gui_window(qapp, width=1280, height=800, show=True) as win:
         # 1. Window fits cleanly inside 1280px width (when OS fonts are available)
         if sys.platform != "win32" or qapp.platformName() != "offscreen":
             assert win.minimumSizeHint().width() <= 1280, (
@@ -2098,14 +2115,6 @@ def test_pass1_audit_fixes_regressions(qapp, tmp_path, monkeypatch):
         win.compute_correlations()
         assert len(win.correlation_results) == 1
         assert win.correlation_results[0]["type"] == "crosscorrelation"
-    finally:
-        win.close()
-        win.deleteLater()
-        plt.close("all")
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        qapp.processEvents()
-        if prev_font is not None:
-            qapp.setFont(prev_font)
 
 
 def test_loading_new_image_clears_colocalization_export_dataframes(
@@ -2113,8 +2122,6 @@ def test_loading_new_image_clears_colocalization_export_dataframes(
 ):
     """Loading a new image must clear cached colocalization export tables so Tab 11
     cannot write stale 2-channel results under the new image's filename."""
-    import tifffile
-
     win = design_window
     win.load_tif_image(str(synthetic_ome_tiff_path))
     win.df_colocalization = pd.DataFrame(
@@ -2238,9 +2245,6 @@ def test_audit_regressions_crop_cancel_scene_fail_reg_and_verify(
     design_window, tmp_path, monkeypatch
 ):
     """BUG-02, BUG-03, BUG-05, BUG-08, BUG-09, BUG-11, BUG-18, BUG-20, BUG-22 GUI regressions."""
-    from PyQt5.QtWidgets import QCheckBox, QInputDialog, QMessageBox
-    import tifffile
-
     win = design_window
     warnings_seen = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.Ok)
@@ -2318,7 +2322,6 @@ def test_audit_regressions_crop_cancel_scene_fail_reg_and_verify(
     assert len(warnings_seen) == before_warn + 3
 
     # BUG-09: model_ML=None fails loudly in _compute_coloc_flags
-    import microlive.gui.app as gui_app
     monkeypatch.setattr(gui_app, "model_ML", None)
     with pytest.raises(FileNotFoundError, match="unavailable"):
         win._compute_coloc_flags(np.zeros((11, 11, 2), dtype=np.float32), 11, 1, "ML", 0.5)
@@ -2367,12 +2370,6 @@ def test_round2_audit_gui_registration_acf_slider_tree_and_masks(
     design_window, tmp_path, monkeypatch
 ):
     """Regressions for Round-2 GUI fixes (R2-BUG-02, 06, 07, 12, 13, 14, 15, 16, 17, 19, 28 + CCF sibling)."""
-    from unittest.mock import patch
-    import tifffile
-    from PyQt5.QtWidgets import QFileDialog, QMessageBox, QTreeWidgetItem
-    from PyQt5.QtCore import Qt
-    from microlive import microscopy as mi
-
     win = design_window
     warnings_seen = []
     questions_seen = []

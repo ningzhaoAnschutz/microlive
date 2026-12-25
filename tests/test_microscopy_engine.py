@@ -1,9 +1,16 @@
 """Non-Qt unit and regression tests for the core MicroLive analysis engine."""
 
+import gc
+import inspect
 import json
 import logging
 import os
+import tracemalloc
+import warnings
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -11,11 +18,22 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import psutil
 import pytest
 import tifffile
+import torch
 from scipy.ndimage import gaussian_filter
 
 from microlive import microscopy as mi
+from microlive import ml_spot_detection as ML
+from microlive.gui import app as app_module
+from microlive.utils.resources import get_model_path
+
+
+def _mask_iou(a, b):
+    """Compute intersection-over-union between two boolean masks."""
+    union = int(np.logical_or(a, b).sum())
+    return float(np.logical_and(a, b).sum()) / union if union else 0.0
 
 
 # =============================================================================
@@ -294,7 +312,6 @@ def test_plot_autocorrelation_linear_fit_handles_nans_and_non_decaying_traces_wi
 ):
     """Short/NaN-padded and non-decaying ACF curves must not raise or log
     'Error in linear fit' in either app.Plots or microscopy.Plots."""
-    from microlive.gui import app as app_module
 
     lags = np.arange(12, dtype=float) * 5.0
     error = np.zeros_like(lags)
@@ -350,7 +367,6 @@ def test_plot_autocorrelation_linear_fit_uses_lag_seconds_and_draws_fit_line(
 ):
     """Linear fit projection and start-lag marker must use lag time units (s),
     not frame indices, and microscopy.Plots must use the line_color_fit arg."""
-    from microlive.gui import app as app_module
 
     lags = np.arange(10, dtype=float) * 5.0  # 0..45 s, dt = 5.0 s
     true_dwell = 35.0
@@ -513,16 +529,12 @@ def test_watershed_puncta_despeckling_and_elongated_cell_preservation():
     spots[ys[spot_idx], xs[spot_idx]] = 25000.0
     img = np.clip(img + gaussian_filter(spots, sigma=1.4) * 12.0, 0, 65535).astype(np.uint16)
 
-    def _iou(a, b):
-        union = int(np.logical_or(a, b).sum())
-        return float(np.logical_and(a, b).sum()) / union if union else 0.0
-
     m_auto = mi.CellSegmentationWatershed(img, threshold_method="log_otsu", threshold_factor=1.0).apply_watershed()
     m_low = mi.CellSegmentationWatershed(img, threshold_method="log_otsu", threshold_factor=0.7).apply_watershed()
     m_high = mi.CellSegmentationWatershed(img, threshold_method="log_otsu", threshold_factor=1.3).apply_watershed()
 
     assert set(np.unique(m_auto)).issubset({0, 1})
-    assert _iou(gt, m_auto > 0) > 0.90, f"Expected elongated cell IoU > 0.90, got {_iou(gt, m_auto > 0):.4f}"
+    assert _mask_iou(gt, m_auto > 0) > 0.90, f"Expected elongated cell IoU > 0.90, got {_mask_iou(gt, m_auto > 0):.4f}"
     assert int(m_high.sum()) >= int(m_auto.sum()) >= int(m_low.sum())
 
 
@@ -549,12 +561,8 @@ def test_watershed_touching_cells_and_center_puncta_selection():
         spots[sy, sx] = 20000.0
     img = np.clip(img + gaussian_filter(spots, sigma=1.4) * 12.0, 0, 65535).astype(np.uint16)
 
-    def _iou(a, b):
-        union = int(np.logical_or(a, b).sum())
-        return float(np.logical_and(a, b).sum()) / union if union else 0.0
-
     mask_2d = mi.CellSegmentationWatershed(img).apply_watershed()
-    iou_val = _iou(cell_center, mask_2d > 0)
+    iou_val = _mask_iou(cell_center, mask_2d > 0)
     assert iou_val > 0.88, f"Expected split centered cell IoU > 0.88, got {iou_val:.4f}"
 
     # Verify [Z, Y, X] and [Z, Y, X, C] inputs work cleanly on a fast 96x96 center crop
@@ -601,8 +609,6 @@ def test_calculate_threshold_for_spot_detection_is_deterministic():
 
 def test_cellpose_timeseries_expand_to_full_time_memmap():
     """_expand_to_full_time(use_memmap=True) works and cleans up its temp .dat file on GC."""
-    import gc
-
     dummy = np.zeros((5, 1, 16, 16, 1), dtype=np.uint16)
     cts = mi.CellposeTimeSeries(dummy, use_memmap=True)
     m0 = np.zeros((16, 16), dtype=np.uint16)
@@ -615,10 +621,10 @@ def test_cellpose_timeseries_expand_to_full_time_memmap():
     assert full.shape == (5, 16, 16)
     assert np.array_equal(full[0], m0)
     assert np.array_equal(full[4], m4)
-    assert os.path.exists(memmap_path)
+    assert Path(memmap_path).exists()
     del full
     gc.collect()
-    assert not os.path.exists(memmap_path)
+    assert not Path(memmap_path).exists()
 
 
 def test_colocalization_distance_handles_non_contiguous_and_empty_cells():
@@ -705,8 +711,6 @@ def test_intensity_calculate_corner_and_float_image():
 
 def test_croparray_border_empty_and_no_future_warning():
     """CropArray handles empty df, near-border spots, and duplicate (particle, frame) without FutureWarning."""
-    import warnings
-
     movie = np.ones((3, 2, 20, 20, 1), dtype=np.float32) * 10.0
     movie[:, :, 0, 0, 0] = 200.0
     empty_df = pd.DataFrame(columns=['particle', 'frame', 'z', 'y', 'x'])
@@ -732,8 +736,6 @@ def test_croparray_border_empty_and_no_future_warning():
 
 def test_ml_predict_crops_batched_equivalence_and_empty():
     """ML.predict_crops mini-batching matches across batch sizes and handles empty lists."""
-    from microlive import ml_spot_detection as ML
-
     model = ML.ParticleDetectionCNN()
     empty_flags, empty_probs = ML.predict_crops(model, [])
     assert len(empty_flags) == 0 and len(empty_probs) == 0
@@ -748,9 +750,6 @@ def test_ml_predict_crops_batched_equivalence_and_empty():
 
 def test_ml_deployed_model_calibration_d4_and_size_invariance():
     """Bundled spot_detection_cnn.pth is calibrated [0, 1], D4-invariant, and size/scale-invariant."""
-    from microlive import ml_spot_detection as ML
-    from microlive.utils.resources import get_model_path
-
     model_path = get_model_path()
     assert model_path is not None and model_path.exists()
     assert model_path.stat().st_size < 600_000
@@ -879,8 +878,6 @@ def test_cross_correlation_handles_unequal_trajectory_counts():
 
 def test_aligned_engine_defaults_match_gui():
     """Engine defaults across SpotDetection, Intensity, DataProcessing, and ParticleTracking match GUI."""
-    import inspect
-
     sd_params = inspect.signature(mi.SpotDetection.__init__).parameters
     int_params = inspect.signature(mi.Intensity.__init__).parameters
     dp_params = inspect.signature(mi.DataProcessing.__init__).parameters
@@ -934,9 +931,6 @@ def test_intensity_decouples_fit_padding_from_photometry_aperture():
 
 def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
     """random_seed makes random controls reproducible, and number_cores>1 uses threads (no loky workers)."""
-    import os
-    import psutil
-
     rng = np.random.default_rng(123)
     img = rng.normal(500.0, 10.0, size=(3, 1, 32, 32, 1)).astype(np.float32)
     mask = np.zeros((32, 32), dtype=np.int32)
@@ -981,8 +975,6 @@ def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
                 continue
         return out
 
-    from unittest.mock import patch
-
     before_children = _non_tracker_children()
     with patch.object(mi.DataProcessing, "__init__", _spy_dp_init):
         df1 = _run_rand(seed=42, cores=2)
@@ -997,9 +989,6 @@ def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
 
 def test_read_lif_get_laser_info_accepts_preparsed_xml_root():
     """ReadLif.get_laser_info reuses pre-parsed XML root without re-opening the LIF file."""
-    import xml.etree.ElementTree as ET
-    from types import SimpleNamespace
-
     xml_str = (
         '<LMSDataContainerHeader>'
         '<Element Name="Project"><Children>'
@@ -1076,8 +1065,6 @@ def test_audit_regressions_dataprocessing_labels_sparse_and_zero_mean():
 
 def test_audit_regressions_particle_tracking_fixed_auto_random_cluster_edt_and_link():
     """BUG-07, BUG-13, BUG-16, BUG-21, BUG-23 regressions on synthetic movies."""
-    from unittest.mock import patch
-
     mask_cyto = np.zeros((48, 64), dtype=np.uint16)
     mask_cyto[3:45, 3:30] = 1
     mask_cyto[3:45, 34:61] = 2
@@ -1157,30 +1144,35 @@ def test_audit_regressions_particle_tracking_fixed_auto_random_cluster_edt_and_l
     assert not dfs_cl[0].empty
     assert (dfs_cl[0]["x"] <= 32).all()
 
-    # BUG-16: no retained EDT cache across frames on dynamic TYX masks
-    import weakref
-    refs = []
+    # BUG-16: no retained EDT cache across frames on genuinely time-varying TYX masks
+    dyn_masks = np.zeros((4, 48, 64), dtype=np.uint16)
+    for t_idx in range(4):
+        shift = t_idx * 2
+        dyn_masks[t_idx, 3:45, 3 + shift:30 + shift] = 1
     orig_edt = mi.distance_transform_edt
+    edt_calls = 0
 
     def _tracked_edt(*args, **kwargs):
-        out = orig_edt(*args, **kwargs)
-        return out
+        nonlocal edt_calls
+        edt_calls += 1
+        return orig_edt(*args, **kwargs)
 
+    pt_dyn = mi.ParticleTracking(
+        image=mov4, masks=dyn_masks,
+        channels_spots=[0], list_voxels=[300.0, 130.0],
+        channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=True,
+        link_particles=True, min_length_trajectory=1, threshold_for_spot_detection=120.0,
+        number_cores=1,
+    )
     with patch.object(mi, "distance_transform_edt", side_effect=_tracked_edt):
-        dfs_dyn, _ = mi.ParticleTracking(
-            image=mov4, masks=np.repeat(mask_cyto[None, :, :], 4, axis=0),
-            channels_spots=[0], list_voxels=[300.0, 130.0],
-            channels_cytosol=[0], channels_nucleus=None, use_maximum_projection=True,
-            link_particles=False, min_length_trajectory=1, threshold_for_spot_detection=120.0,
-            number_cores=1,
-        ).run()
+        dfs_dyn, _ = pt_dyn.run()
     assert not dfs_dyn[0].empty
+    assert edt_calls >= 2
+    assert not hasattr(pt_dyn, "_edt_cache")
 
 
 def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
     """BUG-04, BUG-09, BUG-10, BUG-19, BUG-24, BUG-25, BUG-27, BUG-29, BUG-30 regressions."""
-    import microlive.ml_spot_detection as mlsd
-
     # BUG-04: multi-Z 2D vs 3D ColocalizationDistance
     df_cd = pd.DataFrame([
         {"image_id": 0, "frame": 0, "cell_id": 1, "particle": 0, "spot_type": 0, "z": 0.0, "y": 15.0, "x": 15.0},
@@ -1196,7 +1188,7 @@ def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
 
     # BUG-09: predict_crops fails loudly when model is None
     with pytest.raises(FileNotFoundError, match="unavailable"):
-        mlsd.predict_crops(None, [np.zeros((11, 11), dtype=np.float32)])
+        ML.predict_crops(None, [np.zeros((11, 11), dtype=np.float32)])
 
     # BUG-10 & BUG-24: joint NaN edge trimming preserves +2/-2 lag and shift_trajectories stays aligned
     s = np.ones(20, dtype=float)
@@ -1250,7 +1242,6 @@ def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
     assert float(reg_neg.min()) < -5.0
 
     # BUG-29: mi.Plots short CCF length < 5 & scaled error bands
-    import matplotlib.pyplot as plt
     arr_dummy = np.ones((2, 3), dtype=float)
     mi.Plots().plot_crosscorrelation(
         arr_dummy, arr_dummy, np.array([1.0, 2.0, 1.0]), np.array([0.2, 0.2, 0.2]),
@@ -1266,20 +1257,23 @@ def test_audit_regressions_coloc_corr_crop_intensity_reg_plots_and_ml():
         assert out_cs == cs and ca.shape == (cs, cs, 1)
 
     # BUG-27: run_network determinism across ambient PyTorch RNG perturbation
-    ml_dir = Path("modeling/machine_learning/training/training_crops_human_selection")
+    ml_dir = (
+        Path(__file__).resolve().parent.parent
+        / "modeling"
+        / "machine_learning"
+        / "training"
+        / "training_crops_human_selection"
+    )
     if ml_dir.exists():
-        import torch
         torch.manual_seed(1)
-        m1, _, _ = mlsd.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
+        m1, _, _ = ML.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
         torch.manual_seed(999)
-        m2, _, _ = mlsd.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
+        m2, _, _ = ML.run_network(ml_dir, num_epochs=1, perform_validation=False, n_splits=2, seed=42)
         np.testing.assert_allclose(m1.oof_evaluation["probabilities"], m2.oof_evaluation["probabilities"], atol=1e-6)
 
 
 def test_round2_audit_engine_regressions():
     """Regressions for Round-2 audit engine fixes (R2-BUG-01, 04, 05, 08, 19, 25, 27)."""
-    import tracemalloc
-
     rng = np.random.default_rng(0)
 
     # R2-BUG-01: Blank sampled frame is skipped (not collapsed to 1.0); all-blank raises ValueError
@@ -1319,7 +1313,6 @@ def test_round2_audit_engine_regressions():
     # R2-BUG-08: Registration unsigned has_negative check allocates no full bool temporary
     reg_mov = np.full((4, 16, 128, 128, 1), 100, dtype=np.uint16)
     reg_mov[:, 8, 60:68, 60:68, 0] = 500
-    import inspect
     reg_src = inspect.getsource(mi.Registration.register)
     assert "np.any(cropped_image < 0)" not in reg_src
     assert "unsignedinteger" in reg_src

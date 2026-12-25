@@ -20,6 +20,16 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 logger = logging.getLogger(__name__)
 
 # =============================================================================
@@ -84,20 +94,15 @@ def download_url_to_file(
     if parsed.scheme != "https":
         raise ValueError(f"Refusing insecure model download URL (HTTPS required): {url}")
 
-    try:
-        from tqdm import tqdm
-        HAS_TQDM = True
-    except ImportError:
-        HAS_TQDM = False
+    if tqdm is None:
         progress = False
 
     file_size = None
 
     # Always verify HTTPS certificates; never fall back to unverified TLS.
-    try:
-        import certifi
+    if certifi is not None:
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
+    else:
         ssl_context = ssl.create_default_context()
 
     u = None
@@ -107,6 +112,7 @@ def download_url_to_file(
         raise URLError(f"Failed to connect securely to {url}: {e}")
 
     f = None
+    tmp_path = None
     hasher = hashlib.sha256()
     try:
         meta = u.info()
@@ -119,15 +125,15 @@ def download_url_to_file(
             file_size = int(content_length[0])
 
         # Save to temp file first, verify checksum, then atomically replace dst
-        dst = os.path.expanduser(dst)
-        dst_dir = os.path.dirname(dst)
-        os.makedirs(dst_dir, exist_ok=True)
+        dst_path = Path(dst).expanduser()
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
 
-        f = tempfile.NamedTemporaryFile(delete=False, dir=dst_dir)
-        if HAS_TQDM and progress:
+        f = tempfile.NamedTemporaryFile(delete=False, dir=dst_path.parent)
+        tmp_path = Path(f.name)
+        if tqdm is not None and progress:
             with tqdm(total=file_size, disable=not progress, unit="B",
                       unit_scale=True, unit_divisor=1024,
-                      desc=f"Downloading {Path(dst).name}") as pbar:
+                      desc=f"Downloading {dst_path.name}") as pbar:
                 while True:
                     buffer = u.read(8192)
                     if len(buffer) == 0:
@@ -147,26 +153,29 @@ def download_url_to_file(
         if expected_sha256 is not None:
             actual_sha256 = hasher.hexdigest()
             if actual_sha256.lower() != expected_sha256.lower():
-                if os.path.exists(f.name):
-                    os.remove(f.name)
+                tmp_path.unlink(missing_ok=True)
+                tmp_path = None
                 raise ValueError(
                     f"SHA-256 checksum mismatch for {url}: "
                     f"expected {expected_sha256}, got {actual_sha256}"
                 )
-        os.replace(f.name, dst)
-        logger.info(f"Successfully downloaded model to {dst}")
+        tmp_path.replace(dst_path)
+        tmp_path = None
+        logger.info(f"Successfully downloaded model to {dst_path}")
 
     except (ValueError, URLError, HTTPError):
         if f is not None and not f.closed:
             f.close()
-        if f is not None and os.path.exists(f.name):
-            os.remove(f.name)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+            tmp_path = None
         raise
     except Exception as e:
         if f is not None and not f.closed:
             f.close()
-        if f is not None and os.path.exists(f.name):
-            os.remove(f.name)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+            tmp_path = None
         raise RuntimeError(f"Download failed: {e}")
     finally:
         if u is not None:
@@ -174,9 +183,9 @@ def download_url_to_file(
                 u.close()
             except Exception:
                 pass
-        if f is not None and os.path.exists(f.name):
+        if tmp_path is not None:
             try:
-                os.remove(f.name)
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
 

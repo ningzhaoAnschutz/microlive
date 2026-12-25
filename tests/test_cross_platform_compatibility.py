@@ -5,7 +5,12 @@ All image/mask/metadata fixtures used in this module are strictly synthetic.
 
 import ast
 import gc
+import hashlib
+import importlib.util
+import io
+import logging
 import os
+import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
@@ -16,6 +21,7 @@ import pytest
 from microlive.gui import app as gui_app
 from microlive.microscopy import Cellpose, CellposeTimeSeries, Utilities
 from microlive.pipelines import pipeline_FISH, pipeline_FRAP, pipeline_folding_efficiency
+from microlive.utils import model_downloader
 from microlive.utils.frame_range import FrameRange
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -151,7 +157,7 @@ def test_cellpose_timeseries_memmap_closes_mmap_before_remove(monkeypatch):
     full = cts._expand_to_full_time([m0], [0])
     memmap_path = full.filename
     mmap_ref = full._mmap
-    assert os.path.exists(memmap_path)
+    assert Path(memmap_path).exists()
 
     closed_at_remove = []
     real_remove = os.remove
@@ -165,7 +171,7 @@ def test_cellpose_timeseries_memmap_closes_mmap_before_remove(monkeypatch):
     del full
     gc.collect()
     assert closed_at_remove == [True]
-    assert not os.path.exists(memmap_path)
+    assert not Path(memmap_path).exists()
 
 
 def test_utf8_metadata_writers_handle_unicode_under_cp1252(tmp_path):
@@ -235,23 +241,33 @@ def test_launchers_and_packaging_invariants():
     assert 'requires-python = ">=3.10,<3.13"' in pyproject
     assert '"PyQt5>=5.15,<5.15.12"' in pyproject
     assert '"PyQt5-sip>=12.15,<12.20"' in pyproject
-    for asset in (
+    expected_assets = (
         "spot_detection_cnn.pth",
         "icon_gui.png",
         "icon_aurora_app.png",
         "icon_aurora_app.icns",
         "icon_aurora_app.ico",
         "icon_micro.png",
-    ):
+    )
+    for asset in expected_assets:
         assert asset in pyproject
+
+    if importlib.util.find_spec("hatchling") is not None:
+        from collections import Counter
+        from hatchling.builders.sdist import SdistBuilder
+        from hatchling.builders.wheel import WheelBuilder
+
+        for builder_cls in (WheelBuilder, SdistBuilder):
+            files = [f.distribution_path for f in builder_cls(str(REPO_ROOT)).recurse_included_files()]
+            dups = {k: v for k, v in Counter(files).items() if v > 1}
+            assert dups == {}, f"Duplicate files in {builder_cls.__name__}: {dups}"
+            for asset in expected_assets:
+                matches = [f for f in files if f.endswith(f"/{asset}") or f == asset]
+                assert len(matches) == 1, f"Expected exactly 1 {asset} in {builder_cls.__name__}, got {matches}"
 
 
 def test_model_downloader_enforces_https_and_sha256(tmp_path, monkeypatch):
     """Model downloader must require HTTPS, never disable TLS, and verify SHA-256."""
-    import hashlib
-    import io
-    from microlive.utils import model_downloader
-
     src = (REPO_ROOT / "microlive" / "utils" / "model_downloader.py").read_text(encoding="utf-8")
     assert "CERT_NONE" not in src
     assert "check_hostname = False" not in src
@@ -289,12 +305,17 @@ def test_model_downloader_enforces_https_and_sha256(tmp_path, monkeypatch):
     )
     assert dst.read_bytes() == payload
 
+    # Bare filename without directory component must succeed without FileNotFoundError
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(model_downloader, "urlopen", lambda *a, **kw: _FakeResponse(payload))
+    model_downloader.download_url_to_file(
+        "https://example.com/model", "bare_model.bin", progress=False, expected_sha256=good_sha
+    )
+    assert (tmp_path / "bare_model.bin").read_bytes() == payload
+
 
 def test_gui_logging_survives_readonly_home(monkeypatch, capsys):
     """BUG-31: read-only ~/.microlive/micro_gui.log warns to stderr without crashing startup."""
-    import logging
-    from microlive.gui import app as gui_app
-
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
     try:
@@ -306,4 +327,44 @@ def test_gui_logging_survives_readonly_home(monkeypatch, capsys):
         assert any(isinstance(h, logging.StreamHandler) for h in root.handlers)
     finally:
         root.handlers[:] = saved_handlers
+
+
+def test_utils_lazy_torch_and_imports_getuser_fallback():
+    """Importing pure-stdlib utils skips torch, lazy device exports work, and imports survives getuser() failure."""
+    res_lazy = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys; "
+                "import microlive.utils.frame_range; "
+                "assert 'torch' not in sys.modules, 'torch eagerly imported'; "
+                "from microlive.utils import is_gpu_available, is_mps_available; "
+                "assert callable(is_gpu_available) and callable(is_mps_available)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_lazy.returncode == 0, res_lazy.stderr
+
+    res_user = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import getpass; "
+                "getpass.getuser = lambda: (_ for _ in ()).throw(KeyError('no passwd')); "
+                "import microlive.imports as mi_imp; "
+                "assert mi_imp.computer_user_name == 'unknown'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_user.returncode == 0, res_user.stderr
 

@@ -319,8 +319,10 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     # Temporarily save resized image for quality adjustment
                     temp_path = Path(image_path).with_name(Path(image_path).stem + '_temp').with_suffix('.jpg')
                     img.save(temp_path, 'JPEG', quality=85)  # You can adjust quality to manage file size
-                pdf.image(str(temp_path), x=25, y=25, w=base_width, h=h_size)  # Now specifying both width and height
-                temp_path.unlink()  # Delete the temporary file
+                try:
+                    pdf.image(str(temp_path), x=25, y=25, w=base_width, h=h_size)  # Now specifying both width and height
+                finally:
+                    temp_path.unlink(missing_ok=True)  # Delete the temporary file
             else:
                 # Directly embed the image at specified dimensions without resizing beforehand
                 with Image.open(image_path) as img:

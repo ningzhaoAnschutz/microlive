@@ -11,9 +11,9 @@ if sys.platform == "win32":
     import PyQt5
 
     if not os.environ.get("QT_PLUGIN_PATH") and not os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
-        _qt_plugins = os.path.join(os.path.dirname(PyQt5.__file__), "Qt5", "plugins")
-        if os.path.isdir(_qt_plugins):
-            os.environ["QT_PLUGIN_PATH"] = _qt_plugins
+        _qt_plugins = Path(PyQt5.__file__).parent / "Qt5" / "plugins"
+        if _qt_plugins.is_dir():
+            os.environ["QT_PLUGIN_PATH"] = str(_qt_plugins)
 
 import numpy as np
 import pytest

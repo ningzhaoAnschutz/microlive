@@ -6,11 +6,10 @@ Fluorescence Recovery After Photobleaching (FRAP) analysis.
 The pipeline uses a pretrained Cellpose model for nuclei segmentation that
 is automatically downloaded from GitHub on first use.
 """
-from microlive.imports import *
-from microlive.microscopy import PatchMPSFloat64
-from microlive.utils.device import is_gpu_available, is_mps_available
-
 from skimage.feature import canny
+
+from microlive.imports import *
+from microlive.utils.device import is_gpu_available, is_mps_available
 
 # Import model downloader with graceful fallback
 try:
@@ -446,8 +445,8 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
 
 def create_image_arrays(list_concatenated_images, selected_image=0, FRAP_channel_to_quantify=0,pretrained_model_segmentation='auto',frap_time=None, starting_changing_frame=40, step_size_increase=5,min_diameter=10, segmentation_step_size=5):
     image_TZXYC = list_concatenated_images[selected_image] # shape (T Z Y X C)
-    print('Image with shape (T Z Y X C):\n ' ,list_concatenated_images[selected_image].shape) # TZYXC
-    print('Original Image pixel ', 'min: {:.2f}, max: {:.2f}, mean: {:.2f}, std: {:.2f}'.format(np.min(image_TZXYC), np.max(image_TZXYC), np.mean(image_TZXYC), np.std(image_TZXYC)) )
+    logger.info('Image with shape (T Z Y X C): %s', list_concatenated_images[selected_image].shape) # TZYXC
+    logger.info('Original Image pixel min: %.2f, max: %.2f, mean: %.2f, std: %.2f', np.min(image_TZXYC), np.max(image_TZXYC), np.mean(image_TZXYC), np.std(image_TZXYC))
     
     
     image_TXY = image_TZXYC[:,0,:,:,FRAP_channel_to_quantify] # shape (T X Y)
@@ -957,13 +956,13 @@ def remove_cell_without_roi_detection(df_tracking_all, threhsold=0.08):
         peaks_positive, _ = find_peaks(dif_norm_int_smoothed, height=threhsold, distance=7)
         # if the only one peak is detected, save the dataframe to list_selected_df and the peaks is located in position less than 14 frames
         if len(peaks) == 1 and peaks[0] < 14 and len(peaks_positive) == 0:
-            print('Image:', name, 'Peak detected at frame:', peaks[0])
+            logger.info('Image: %s Peak detected at frame: %s', name, peaks[0])
             list_selected_df.append(df_selected)
         else:
-            print('Image:', name, 'No peak detected')
+            logger.info('Image: %s No peak detected', name)
     # remove the elements where the code is unable to detect the roi
     if len(list_selected_df) == 0:
-        print('Warning: No trajectories passed the quality filter threshold.')
+        logger.warning('No trajectories passed the quality filter threshold.')
         return pd.DataFrame(columns=df_tracking_all.columns)
         
     df_tracking_removed_roi_no_detected = pd.concat(list_selected_df, ignore_index=True)

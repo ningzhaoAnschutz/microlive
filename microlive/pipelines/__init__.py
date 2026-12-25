@@ -15,5 +15,6 @@ Available pipelines:
 # and speed up package loading. Import pipelines directly when needed:
 #
 #   from microlive.pipelines.pipeline_particle_tracking import pipeline_particle_tracking
-#   from microlive.pipelines.pipeline_FRAP import run_frap_pipeline
+#   from microlive.pipelines.pipeline_FRAP import segment_image, fit_model_to_frap
+#   from microlive.pipelines.pipeline_folding_efficiency import pipeline_folding_efficiency
 #   from microlive.pipelines.pipeline_FISH import pipeline_multicell_spot_detection

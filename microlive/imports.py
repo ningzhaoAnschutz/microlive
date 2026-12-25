@@ -46,7 +46,10 @@ except ImportError:
 import bigfish.stack as stack
 import cv2
 import imageio
-import ipywidgets as widgets
+try:
+    import ipywidgets as widgets
+except ImportError:
+    widgets = None
 import matplotlib.colors as mcolors
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
@@ -55,7 +58,11 @@ import pandas as pd
 import seaborn as sns
 import tifffile
 import trackpy as tp
-from IPython.display import Image as IPImage, display
+try:
+    from IPython.display import Image as IPImage, display
+except ImportError:
+    IPImage = None
+    display = None
 from joblib import Parallel, delayed
 from matplotlib import gridspec
 from matplotlib.animation import FuncAnimation
@@ -101,7 +108,10 @@ import microlive.microscopy as mi
 import microlive.ml_spot_detection as ML
 from microlive.utils.resources import get_icon_path, get_model_path
 
-computer_user_name = getpass.getuser()
+try:
+    computer_user_name = getpass.getuser()
+except (KeyError, OSError):
+    computer_user_name = "unknown"
 
 
 # =============================================================================
