@@ -6,8 +6,10 @@ All image/mask/metadata fixtures used in this module are strictly synthetic.
 import ast
 import gc
 import hashlib
+import importlib
 import importlib.util
 import io
+import json
 import logging
 import os
 import subprocess
@@ -16,7 +18,9 @@ from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pandas as pd
 import pytest
+import tifffile
 
 from microlive.gui import app as gui_app
 from microlive.microscopy import Cellpose, CellposeTimeSeries, Utilities
@@ -367,4 +371,156 @@ def test_utils_lazy_torch_and_imports_getuser_fallback():
         check=False,
     )
     assert res_user.returncode == 0, res_user.stderr
+
+
+def test_wave_d_scripts_and_helpers_regressions(tmp_path):
+    """Wave D regressions across simulations/, modeling/TASEP/, and notebooks/ scripts."""
+    def _load_module_from_path(name, path):
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    repo_str = str(REPO_ROOT)
+    added_root = repo_str not in sys.path
+    if added_root:
+        sys.path.insert(0, repo_str)
+    try:
+        # 1. simulations.run_simulation package-aware import
+        run_sim = importlib.import_module("simulations.run_simulation")
+        assert callable(run_sim.main)
+
+        # 2. simulations.visualize_results zero-range uint8 + modern colormap save_mask_png
+        viz = importlib.import_module("simulations.visualize_results")
+        normed = viz.normalize_to_uint8(np.full((4, 4), 5.0, dtype=np.float32))
+        assert normed.dtype == np.uint8 and np.all(normed == 0)
+        mask_png = tmp_path / "synthetic_mask.png"
+        viz.save_mask_png(np.array([[0, 1], [2, 0]], dtype=np.int32), mask_png, title="Synthetic")
+        assert mask_png.exists() and mask_png.stat().st_size > 0
+
+        # 3. SpotSimulator fails loudly on unsupported cell layout
+        sim_mod = importlib.import_module("simulations.spot_simulator")
+        bad_cfg = tmp_path / "synthetic_bad_layout.yaml"
+        bad_cfg.write_text(
+            "cell_geometry:\n  num_cells: 2\n  layout: invalid_layout\n",
+            encoding="utf-8",
+        )
+        sim = sim_mod.SpotSimulator(str(bad_cfg))
+        with pytest.raises(ValueError, match="Unsupported cell layout"):
+            sim._calculate_cell_positions()
+
+        # 4. human_codon_weights.py loads JSON directly & sliding_window_cai handles interior ATG
+        weights_mod = _load_module_from_path(
+            "_wave_d_codon_weights", REPO_ROOT / "modeling" / "TASEP" / "human_codon_weights.py"
+        )
+        json_weights = json.loads(
+            (REPO_ROOT / "modeling" / "TASEP" / "human_codon_weights.json").read_text(encoding="utf-8")
+        )
+        assert len(weights_mod.HUMAN_CODON_WEIGHTS) == 64
+        assert weights_mod.HUMAN_CODON_WEIGHTS == json_weights
+
+        tasep_mod = _load_module_from_path(
+            "_wave_d_tasep_models", REPO_ROOT / "modeling" / "TASEP" / "TASEP_models.py"
+        )
+        seq = "ATGGCTATGAAA"  # codons: ATG, GCT, ATG, AAA
+        positions, cai_vals = tasep_mod.sliding_window_cai(seq, window_size=2, step=1)
+        assert len(positions) == 3
+        assert np.isclose(cai_vals[0], tasep_mod.compute_CAI(seq[0:6], skip_start=True))
+        assert np.isclose(cai_vals[2], tasep_mod.compute_CAI(seq[6:12], skip_start=False))
+
+        # 5. frap_utilities: TIFF calibration/axis order, colormap helper, deterministic CSV load
+        frap_utils = _load_module_from_path(
+            "_wave_d_frap_utilities", REPO_ROOT / "notebooks" / "FRAP_examples" / "frap_utilities.py"
+        )
+        arr_tzyxc = np.arange(60, dtype=np.uint16).reshape(1, 1, 6, 10, 1)
+        out_tif = frap_utils.save_image_as_tiff(arr_tzyxc, tmp_path / "synthetic_frap.tif", pixel_xy_um=0.2)
+        with tifffile.TiffFile(out_tif) as tif:
+            read_arr = tif.asarray()
+            assert read_arr.shape == (6, 10)
+            tags = tif.pages[0].tags
+            xres = tags["XResolution"].value
+            yres = tags["YResolution"].value
+            assert (xres[0] / xres[1]) == pytest.approx(5.0)
+            assert (yres[0] / yres[1]) == pytest.approx(5.0)
+
+        cmap = frap_utils._get_colormap("Greens")
+        assert len(cmap(0.5)) == 4
+
+        frap_root = tmp_path / "frap_results"
+        sub = frap_root / "exp_condA"
+        sub.mkdir(parents=True)
+        pd.DataFrame({"frame": [0, 1], "mean_roi_frap": [1.0, 0.2], "image_name": ["wrong", "wrong"]}).to_csv(
+            sub / "results_quantification_frap_cell1.csv", index=False
+        )
+        pd.DataFrame({"frame": [0, 1], "mean_roi_frap": [1.0, 0.2], "image_name": ["good", "good"]}).to_csv(
+            sub / "df_data.csv", index=False
+        )
+        combined_df, n_cells = frap_utils.load_frap_datasets(
+            frap_root,
+            subfolder_strings={"condA": ["condA"]},
+            list_datasets=["condA"],
+            apply_quality_check=False,
+        )
+        assert n_cells == 1
+        assert set(combined_df["image_name"].unique()) == {"good"}
+
+        # 6. export_lif_data & montage: no import-time backend mutation, -O ValueError, corrupt TIFF fails loudly
+        env = os.environ.copy()
+        env["MPLBACKEND"] = "svg"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        export_dir = str(REPO_ROOT / "notebooks" / "export_data")
+        res_backend = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    f"import sys; sys.path.insert(0, {export_dir!r}); "
+                    "import matplotlib, export_lif_data, montage; "
+                    "assert matplotlib.get_backend().lower() == 'svg', matplotlib.get_backend()"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_backend.returncode == 0, res_backend.stderr
+
+        res_opt = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-O",
+                "-c",
+                (
+                    f"import sys\nsys.path.insert(0, {export_dir!r})\n"
+                    "import montage\n"
+                    "data = {'C': 2, 'channel_names': ['Ch0', 'Ch1']}\n"
+                    "try:\n"
+                    "    montage.resolve_config(data, channel_order=[0, 0])\n"
+                    "    raise AssertionError('Expected ValueError')\n"
+                    "except ValueError:\n"
+                    "    pass"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_opt.returncode == 0, res_opt.stderr
+
+        export_lif = _load_module_from_path(
+            "_wave_d_export_lif", REPO_ROOT / "notebooks" / "export_data" / "export_lif_data.py"
+        )
+        corrupt_src = tmp_path / "corrupt.ome.tif"
+        corrupt_dst = tmp_path / "corrupt_out.ome.tif"
+        corrupt_src.write_bytes(b"not a valid tiff file")
+        with pytest.raises(Exception):
+            export_lif._copy_with_max_projection(corrupt_src, corrupt_dst)
+        assert not corrupt_dst.exists()
+    finally:
+        if added_root and repo_str in sys.path:
+            sys.path.remove(repo_str)
 

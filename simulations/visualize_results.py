@@ -8,7 +8,6 @@ Usage:
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -30,7 +29,8 @@ def normalize_to_uint8(img: np.ndarray) -> np.ndarray:
     img_min, img_max = img.min(), img.max()
     if img_max > img_min:
         img = (img - img_min) / (img_max - img_min) * 255
-    return img.astype(np.uint8)
+        return img.astype(np.uint8)
+    return np.zeros(img.shape, dtype=np.uint8)
 
 def save_frame_png(frame_3d: np.ndarray, output_path: Path, title: str = ""):
     """Save a 3D frame as max projection PNG."""
@@ -87,9 +87,10 @@ def save_mask_png(mask: np.ndarray, output_path: Path, title: str = ""):
     
     plt.figure(figsize=(8, 8))
     if n_labels > 0:
-        cmap = plt.cm.get_cmap('tab10', n_labels + 1)
+        n_labels_int = int(n_labels)
+        cmap = plt.colormaps['tab10'].resampled(n_labels_int + 1)
         plt.imshow(mask_2d, cmap=cmap, interpolation='nearest')
-        plt.colorbar(label='Cell ID', ticks=range(n_labels + 1))
+        plt.colorbar(label='Cell ID', ticks=range(n_labels_int + 1))
     else:
         plt.imshow(mask_2d, cmap='gray')
     plt.title(title)
@@ -133,14 +134,15 @@ def save_trajectory_plot(df: pd.DataFrame, output_path: Path, title: str = "",
                    color=color, marker='o', edgecolors='white', linewidths=0.5)
     
     plt.gca().set_aspect('equal')
-    plt.gca().invert_yaxis()
+    if mask is None:
+        plt.gca().invert_yaxis()
     plt.xlabel('X (pixels)')
     plt.ylabel('Y (pixels)')
     
     if n_cells > 1:
         plt.title(f'{title}\nColors=cells, Solid=cytosol, Dashed=nucleus')
     else:
-        plt.title(f'{title}\nBlue=cytosol, Red=nucleus, Dots=start positions')
+        plt.title(f'{title}\nSolid=cytosol, Dashed=nucleus, Dots=start positions')
     
     plt.tight_layout()
     plt.savefig(output_path, dpi=150)

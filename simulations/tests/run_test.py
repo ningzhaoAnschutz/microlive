@@ -18,16 +18,28 @@ import matplotlib.pyplot as plt
 plt.ioff()  # Turn off interactive mode
 
 import argparse
+import importlib.util
+import py_compile
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import tifffile
-import yaml
 from joblib import parallel_backend
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+
+from helpers import (
+    load_config,
+    extract_tracking_dataframe,
+    count_unique_particles,
+    ensure_unique_particle_column,
+    print_summary,
+)
 
 # Add parent directories to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -36,33 +48,28 @@ from microlive import microscopy as mi
 import microlive.ml_spot_detection as ML
 from microlive.utils.resources import get_model_path
 
-# Load ML model for colocalization
-try:
-    model_path = get_model_path()
-    if model_path is not None and model_path.exists():
-        model_ML = ML.ParticleDetectionCNN()
-        ML.load_model(model_ML, model_path)
-    else:
-        model_ML = None
-except Exception:
-    model_ML = None
+_MODEL_ML_CACHE = None
 
-from helpers import (
-    extract_tracking_dataframe,
-    count_unique_particles,
-    ensure_unique_particle_column,
-    print_summary,
-)
+
+def _get_ml_model():
+    """Lazy-load the bundled ML model; fail loudly if present weights fail to load."""
+    global _MODEL_ML_CACHE
+    if _MODEL_ML_CACHE is not None:
+        return _MODEL_ML_CACHE
+    model_path = get_model_path()
+    if model_path is None or not model_path.exists():
+        return None
+    model = ML.ParticleDetectionCNN()
+    ML.load_model(model, model_path)
+    _MODEL_ML_CACHE = model
+    return model
 
 # =============================================================================
 # THRESHOLDS (relative error unless noted)
 # =============================================================================
 
 THRESHOLD_PHOTOBLEACHING = 0.10    # ≤0.10 absolute error in final retained intensity
-THRESHOLD_SPOT_COUNT = 0.50        # ≤50% error on avg spots/frame
 THRESHOLD_DIFFUSION = 0.50         # ≤50% error on D coefficient
-THRESHOLD_SNR = 0.40               # ≤40% error on SNR recovery
-THRESHOLD_PSF_SIGMA = 0.40         # ≤40% error on spot size
 THRESHOLD_COLOCALIZATION = 0.25    # ≤25% absolute error on coloc % (accounts for ML detection on low-SNR channels)
 THRESHOLD_POSITION = 5.0           # ≤5 pixels mean position error
 
@@ -152,18 +159,14 @@ def calculate_detection_threshold(df_gt: pd.DataFrame, config: dict) -> float:
     """
     # Get minimum SNR from config
     snr_min = config.get('spot_properties', {}).get('snr_min', 1.5)
-    snr_mean = config.get('spot_properties', {}).get('snr_mean', 3.0)
     
-    # Get baseline intensities
+    # Get baseline intensity
     baseline_cytosol = config.get('baseline', {}).get('cytosol', 1200)
-    baseline_nucleus = config.get('baseline', {}).get('nucleus', 1500)
-    baseline_outside = config.get('baseline', {}).get('outside_cell', 800)
     
     # Use the lower cytosol baseline for conservative threshold
     # Spot intensity = baseline × (1 + snr)
     # Threshold should be above noise but below spot
     min_spot_intensity = baseline_cytosol * (1 + snr_min)
-    mean_spot_intensity = baseline_cytosol * (1 + snr_mean)
     
     # Threshold = midpoint between baseline and min spot
     threshold = (baseline_cytosol + min_spot_intensity) / 2
@@ -241,8 +244,6 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         n_matched = 0
         mean_match_error = float('inf')
         if len(spots) > 0 and n_gt > 0:
-            from scipy.optimize import linear_sum_assignment
-            from scipy.spatial.distance import cdist
             gt_xy = gt_frame[['y', 'x']].to_numpy(dtype=float)
             det_xy = spots[:, 1:3].astype(float)
             dist_matrix = cdist(gt_xy, det_xy, metric='euclidean')
@@ -291,7 +292,6 @@ def test_spot_detection(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'n_ground_truth': n_gt, 'n_detected': 0, 'passed': False, 'error': str(e)}
 
@@ -325,13 +325,8 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D masks to 2D if needed
-    if cytosol_mask.ndim == 3:
-        cytosol_2d = cytosol_mask.max(axis=0)
-        nucleus_2d = nucleus_mask.max(axis=0)
-    else:
-        cytosol_2d = cytosol_mask
-        nucleus_2d = nucleus_mask
+    # Convert 3D mask to 2D if needed
+    nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     print(f"  Testing on {n_frames} frames")
     
@@ -368,16 +363,7 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
                 result = tracker.run()
             
             # Handle different return types
-            if isinstance(result, tuple):
-                df_tracked = result[0]
-            else:
-                df_tracked = result
-            
-            if isinstance(df_tracked, list):
-                if len(df_tracked) > 0 and hasattr(df_tracked[0], 'columns'):
-                    df_tracked = df_tracked[0]
-                else:
-                    df_tracked = pd.DataFrame()
+            df_tracked = extract_tracking_dataframe(result)
         
         n_tracked = len(df_tracked) if isinstance(df_tracked, pd.DataFrame) else 0
         print(f"  Tracked spots: {n_tracked}")
@@ -391,8 +377,6 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         match_radius = 10.0  # Pixels - consider a match if within this distance
         
         if n_tracked > 0 and isinstance(df_tracked, pd.DataFrame) and 'x' in df_tracked.columns:
-            from scipy.optimize import linear_sum_assignment
-            from scipy.spatial.distance import cdist
             errors = []
             n_matched = 0
 
@@ -455,7 +439,6 @@ def test_position_accuracy(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'n_tracked': 0, 'passed': False, 'error': str(e)}
 
@@ -482,13 +465,8 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D masks to 2D if needed
-    if cytosol_mask.ndim == 3:
-        cytosol_2d = cytosol_mask.max(axis=0)
-        nucleus_2d = nucleus_mask.max(axis=0)
-    else:
-        cytosol_2d = cytosol_mask
-        nucleus_2d = nucleus_mask
+    # Convert 3D mask to 2D if needed
+    nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     match_radius = 5.0
     required_cols = {'is_nuc', 'frame', 'y', 'x'}
@@ -601,7 +579,7 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         
         # Pass if BOTH:
         # 1. ≥50% of GT spots were detected (recall)
-        # 2. ≥85% of matched spots have correct compartment (accuracy)
+        # 2. ≥75% of matched spots have correct compartment (accuracy)
         recall_passed = recall >= 0.50
         accuracy_passed = accuracy >= 0.75
         passed = recall_passed and accuracy_passed
@@ -624,7 +602,6 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'passed': False, 'error': str(e)}
 
@@ -668,13 +645,8 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
     
     cytosol_mask, nucleus_mask = masks
     
-    # Convert 3D masks to 2D if needed
-    if cytosol_mask.ndim == 3:
-        cytosol_2d = cytosol_mask.max(axis=0)
-        nucleus_2d = nucleus_mask.max(axis=0)
-    else:
-        cytosol_2d = cytosol_mask
-        nucleus_2d = nucleus_mask
+    # Convert 3D mask to 2D if needed
+    nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     try:
         # Step 1: Run ParticleTracking on the image (skip if already provided)
@@ -702,16 +674,7 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
                 result = tracker.run()
             
             # Handle different return types
-            if isinstance(result, tuple):
-                df_tracked = result[0]
-            else:
-                df_tracked = result
-            
-            if isinstance(df_tracked, list):
-                if len(df_tracked) > 0 and hasattr(df_tracked[0], 'columns'):
-                    df_tracked = df_tracked[0]
-                else:
-                    df_tracked = pd.DataFrame()
+            df_tracked = extract_tracking_dataframe(result)
         else:
             print(f"  Using pre-computed tracking results...")
         
@@ -727,10 +690,7 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
         microns_per_pixel = voxel_yx_nm / 1000  # nm to µm
         
         # Create globally unique particle ID (cell_id + particle) for multi-cell scenarios
-        if 'cell_id' in df_tracked.columns:
-            df_tracked['unique_particle'] = df_tracked['cell_id'].astype(str) + '_' + df_tracked['particle'].astype(str)
-        else:
-            df_tracked['unique_particle'] = df_tracked['particle'].astype(str)
+        df_tracked = ensure_unique_particle_column(df_tracked)
         
         n_unique = df_tracked['unique_particle'].nunique()
         print(f"  Unique particles (cell_id + particle): {n_unique}")
@@ -809,7 +769,6 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'passed': False, 'error': str(e)}
 
@@ -838,7 +797,8 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
     print("=" * 60)
     
     try:
-        # Check if ML model is available
+        # Lazy-load ML model (fail loudly if present weights cannot be loaded)
+        model_ML = _get_ml_model()
         if model_ML is None:
             print("  ⚠️ ML model not available, skipping test")
             return {'passed': True, 'skipped': True, 'reason': 'ML model not available'}
@@ -980,7 +940,7 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
             selected_color_channel=1,
             normalize_to_255=True
         )
-        flags_ch1, probs_ch1 = ML.predict_crops(model_ML, crops_ch1, threshold=ml_threshold)
+        flags_ch1, _ = ML.predict_crops(model_ML, crops_ch1, threshold=ml_threshold)
         ch1_measured = np.mean(flags_ch1) if len(flags_ch1) > 0 else 0.0
         
         # Test Ch0 vs Ch2 colocalization
@@ -990,7 +950,7 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
             selected_color_channel=2,
             normalize_to_255=True
         )
-        flags_ch2, probs_ch2 = ML.predict_crops(model_ML, crops_ch2, threshold=ml_threshold)
+        flags_ch2, _ = ML.predict_crops(model_ML, crops_ch2, threshold=ml_threshold)
         ch2_measured = np.mean(flags_ch2) if len(flags_ch2) > 0 else 0.0
         
         # Calculate errors
@@ -1029,7 +989,6 @@ def test_colocalization_recovery(image_tzyxc: np.ndarray,
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'passed': False, 'error': str(e)}
 
@@ -1191,9 +1150,9 @@ def test_gui_syntax() -> Dict:
     """Test that the MicroLive GUI module compiles without syntax errors.
     
     This test validates that:
-    1. The GUI module (microlive/gui/app.py) can be imported without errors
-    2. All syntax is valid Python
-    3. All dependencies are available
+    1. The GUI module (microlive/gui/app.py) compiles without syntax errors
+    2. Its importlib module spec is valid
+    3. Core microlive.microscopy imports cleanly
     
     Returns:
         Dictionary with syntax check results
@@ -1203,10 +1162,6 @@ def test_gui_syntax() -> Dict:
     print("=" * 60)
     
     try:
-        # Try to compile the GUI module
-        import py_compile
-        import importlib.util
-        
         # Path to the GUI module
         gui_path = Path(__file__).parent.parent.parent / "microlive" / "gui" / "app.py"
         
@@ -1243,13 +1198,13 @@ def test_gui_syntax() -> Dict:
             print(f"    ⚠️ Import check failed: {e}")
             import_ok = False
         
-        # Step 3: Try importing the microlive package (lightweight check)
+        # Step 3: Verify core microlive.microscopy import succeeded
         print(f"  Step 3: MicroLive package import...")
         try:
-            import microlive.microscopy as mi
+            assert hasattr(mi, 'ParticleTracking')
             print(f"    ✅ microlive.microscopy imported successfully")
             package_ok = True
-        except ImportError as e:
+        except Exception as e:
             print(f"    ❌ Import error: {e}")
             return {'passed': False, 'error': f'Package import error: {e}'}
         
@@ -1261,7 +1216,7 @@ def test_gui_syntax() -> Dict:
         print(f"  File size: {file_size:,} bytes")
         print(f"  Lines of code: {line_count:,}")
         
-        passed = syntax_ok and package_ok
+        passed = syntax_ok and import_ok and package_ok
         overall = "✅ PASS" if passed else "❌ FAIL"
         print(f"  Overall: {overall}")
         
@@ -1277,7 +1232,6 @@ def test_gui_syntax() -> Dict:
         
     except Exception as e:
         print(f"  ⚠️ ERROR: {e}")
-        import traceback
         traceback.print_exc()
         return {'passed': False, 'error': str(e)}
 
@@ -1445,9 +1399,9 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
                 f"(≤{THRESHOLD_PHOTOBLEACHING:.2f} absolute retained-intensity error threshold)."
             ),
             'Spot Detection': (
-                "Evaluates spot detection accuracy using BigFISH's automatic thresholding. "
-                "Measures what fraction of ground truth spots are detected (recall ≥70%) and "
-                "reports false positive rate. Uses a 5-pixel matching radius."
+                "Evaluates spot detection accuracy using MicroLive automatic thresholding. "
+                "Measures ground truth recall (≥80%), mean matched position error (≤2.5 px), "
+                "and precision (≥2%) using a 5-pixel matching radius."
             ),
             'Position Accuracy': (
                 "Assesses tracking position accuracy by matching tracked spots to ground truth. "
@@ -1501,8 +1455,12 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             lines.append(f"- Tracked spots: {result.get('n_tracked', 'N/A')}")
             lines.append("")
         
-        if 'detection_rate' in result:
-            lines.append(f"- Detection rate: {result['detection_rate']:.1%}")
+        if 'true_positive_rate' in result:
+            lines.append(f"- Recall (true positive rate): {result['true_positive_rate']:.1%}")
+            if 'precision' in result:
+                lines.append(f"- Precision: {result['precision']:.1%}")
+            if 'mean_match_error' in result:
+                lines.append(f"- Mean matched error: {result['mean_match_error']:.2f} px")
             lines.append(f"- Ground truth: {result['n_ground_truth']}")
             lines.append(f"- Detected: {result['n_detected']}")
             lines.append("")
@@ -1541,18 +1499,6 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
             lines.append("| :---: | :---: | :---: | :---: |")
             lines.append(f"| Ch1 | {result['ch1_config']:.1%} | {result['ch1_measured']:.1%} | {result['ch1_error']:.1%} |")
             lines.append(f"| Ch2 | {result['ch2_config']:.1%} | {result['ch2_measured']:.1%} | {result['ch2_error']:.1%} |")
-            lines.append("")
-        
-        # GUI Pipeline results
-        if 'tracking' in result and isinstance(result['tracking'], dict):
-            tr = result['tracking']
-            if 'recall' in tr:
-                lines.append(f"- Tracking recall: {tr['recall']:.1%}")
-            if 'compartment_accuracy' in tr:
-                lines.append(f"- Compartment accuracy: {tr['compartment_accuracy']:.1%}")
-            m = result.get('msd', {})
-            if 'D_measured' in m:
-                lines.append(f"- MSD D: {m['D_measured']:.6f} µm²/s (error: {m.get('error', 0):.1%})")
             lines.append("")
         
         # GUI Syntax results
@@ -1626,8 +1572,7 @@ Examples:
     print(f"Configuration: {config_path}")
     
     # Load configuration
-    with open(config_path, 'r', encoding='utf-8') as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
     
     # Load data
     print("\nLoading data...")
@@ -1706,8 +1651,8 @@ Examples:
             image_corrected = correction_result
         print(f"  Photobleaching correction applied")
     except Exception as e:
-        print(f"  ⚠️ Photobleaching correction failed: {e}")
-        print(f"  Using raw image for MSD...")
+        print(f"  ❌ Photobleaching correction failed: {e}")
+        results['Photobleaching Correction'] = {'passed': False, 'error': str(e)}
         image_corrected = image_tzyxc
     
     print("\n" + "=" * 60)

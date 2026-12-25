@@ -17,8 +17,9 @@ conda activate microlive
 | Notebook | Description |
 |----------|-------------|
 | `FRAP_processing.ipynb` | Main FRAP data processing pipeline |
+| `FRAP_processing_interactive.ipynb` | Interactive FRAP processing notebook |
 | `FRAP_representative_images.ipynb` | Generate representative images and videos |
-| `FRAP_interpreatation_final.ipynb` | Statistical analysis and trajectory plotting |
+| `FRAP_interpreatation.ipynb` | Statistical analysis and trajectory plotting |
 
 ### Modules
 
@@ -35,13 +36,20 @@ Import the plotting functions in your notebook:
 
 ```python
 from frap_utilities import (
+    save_image_as_tiff,
     plot_images_frap_all_channels_representative,
     plot_kymograph,
     plot_merged_image,
+    plot_cell_images_individual,
     plot_combined_cell_and_kymograph,
     save_video_as_avi,
     compose_pngs,
     plot_FRAP_trajectories,
+    plot_mean_trajectories_all,
+    plot_box_swarm_final_values,
+    plot_box_swarm_fit_results,
+    load_frap_datasets,
+    fit_all_cells,
 )
 ```
 
@@ -154,6 +162,16 @@ plot_FRAP_trajectories(
 )
 ```
 
+#### Additional Helpers in `frap_utilities.py`
+
+- `save_image_as_tiff(image_TZXYC, output_path, pixel_xy_um=0.2, voxel_z_um=1.0)` — Export a 5D `(T, Z, Y, X, C)` array as an ImageJ-compatible `TZCYX` TIFF with `1.0 / pixel_xy_um` px/µm calibration.
+- `plot_cell_images_individual(...)` — Save individual per-channel PNG/SVG images plus a merged image with optional FRAP line overlay.
+- `plot_mean_trajectories_all(...)` — Plot mean normalized FRAP recovery trajectories across datasets with SEM or STD shading.
+- `plot_box_swarm_final_values(...)` — Box + swarm plot comparing final recovery values across categories (with optional Mann–Whitney U annotations).
+- `plot_box_swarm_fit_results(...)` — Box + swarm plot comparing fitted parameters (e.g., `t_half_single`) across categories.
+- `load_frap_datasets(...)` — Scan result subfolders, filter CSVs deterministically, and return a combined DataFrame and cell count.
+- `fit_all_cells(...)` — Batch-fit FRAP recovery curves for every cell in the combined DataFrame using a supplied fit function.
+
 ## Workflow
 
 ### 1. Process FRAP Data
@@ -176,7 +194,7 @@ Run `FRAP_representative_images.ipynb` to:
 
 ### 3. Analyze Results
 
-Run `FRAP_interpreatation_final.ipynb` to:
+Run `FRAP_interpreatation.ipynb` to:
 
 - Plot FRAP trajectories
 - Calculate statistics

@@ -11,7 +11,10 @@ Usage:
     python run_simulation.py --config my_config.yaml --output ./results
 """
 
-from spot_simulator import main
+if __package__:
+    from .spot_simulator import main
+else:
+    from spot_simulator import main
 
 if __name__ == '__main__':
     main()

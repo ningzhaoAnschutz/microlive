@@ -35,7 +35,9 @@ Entry point for the GUI application.
 
 Main PyQt5 GUI module. Houses the `GUI` application window and supporting classes.
 
-**Functions:** `configure_logging_and_styles()`
+**Functions:** `main()`, `configure_logging_and_styles()`, `get_aurora_app_icon_path()`
+
+**Classes:** `CompactCanvasToolbar`, `MicroLiveGUI` (`MicroLiveGUI -> AuroraGUI -> AuroraV4GUI -> GUI`)
 
 ---
 
@@ -74,7 +76,7 @@ __init__(**kwargs)
 Top-level application window. Manages all tabs and inter-tab state.
 
 ```python
-__init__(icon_path)
+__init__(icon_path=None)
 ```
 
 **Properties:** `active_mask()`
@@ -107,10 +109,11 @@ __init__(icon_path)
 | `on_tree_item_clicked(item, column)` | Handle file-tree click |
 | `on_tree_current_item_changed(current, previous)` | Handle file-tree selection change |
 | `onChannelParamsChanged(channel, params)` | Handle LUT parameter change |
-| `play_pause()` | Toggle global playback |
+| `apply_frame_range(start, end, confirm=True)` | Crop active movie to frame range |
+| `clear_frame_range_results_without_reset()` | Clear derived results for frame-range update |
+| `on_apply_frame_range_clicked()` | Handle frame-range Apply button |
 | `play_pause_display()` | Toggle display-tab playback |
 | `stop_all_playback()` | Stop all running playback timers |
-| `next_frame()` | Advance one frame (global) |
 | `next_frame_display()` | Advance one frame (display tab) |
 | `close_selected_file()` | Remove selected file from session |
 | `close_all_files()` | Clear all loaded files |
@@ -154,7 +157,9 @@ __init__(icon_path)
 | `create_segmentation_channel_buttons()` | Segmentation channel selector |
 | `update_segmentation_channel(channel_index)` | Switch segmentation channel |
 | `update_segmentation_frame(value)` | Seek to frame (segmentation) |
-| `manual_segmentation()` | Enter polygon draw mode |
+| `get_segmentation_image_source()` | Return image array used for segmentation |
+| `play_pause_segmentation()` | Toggle segmentation-tab playback |
+| `next_frame_segmentation()` | Advance one frame (segmentation tab) |
 | `on_polygon_click(event)` / `finish_manual_polygon()` / `clear_manual_mask()` | Polygon tool interactions |
 | `enter_edit_mode()` / `exit_edit_mode()` | Enter/leave mask edit mode |
 | `on_edit_mask_selector_changed(index)` | Switch mask layer to edit |
@@ -204,7 +209,7 @@ __init__(icon_path)
 | `update_min_length_trajectory(value)` | Set minimum trajectory length |
 | `update_yx_spot_size(value)` / `update_z_spot_size(value)` | Set spot detection radius |
 | `update_cluster_radius(value)` / `update_max_spots_cluster(value)` | Cluster detection parameters |
-| `update_use_maximum_projection(state)` | Toggle max-projection mode |
+| `update_snr_method()` | Switch SNR calculation method (`disk_doughnut` / `peak`) |
 | `update_max_range_search_pixels(value)` | Set particle linking search radius |
 | `update_memory(value)` | Set linking memory frames |
 | `update_use_fixed_size_intensity(state)` | Toggle fixed-aperture intensity |
@@ -285,7 +290,8 @@ __init__(icon_path)
 | `toggle_distance_playback()` / `advance_distance_frame()` / `on_distance_frame_changed(value)` | Playback controls |
 | `populate_verify_visual/distance()` | Load verification data |
 | `cleanup_verify_visual/distance()` | Clear verification state |
-| `export_verify_visual/distance_data()` | Export verification results |
+| `export_verify_visual_data()` | Export manual visual verification results |
+| `export_verify_distance_data()` | Export manual distance verification results |
 | `update_z_dist_coloc(value)` / `reset_dist_coloc_z_slider()` | Z-slider controls |
 | `update_distance_nm_label()` | Refresh distance label |
 
@@ -320,6 +326,8 @@ __init__(icon_path)
 | `reset_export_comment()` | Clear export comment |
 | `export_displayed_image_as_png()` | Save current canvas frame |
 | `export_displayed_video()` / `export_tracking_video()` | Save video MP4 |
+| `export_ome_tif_dialog()` | Save full image stack as OME-TIFF |
+| `export_photobleaching_image()` | Save photobleaching correction plot |
 | `export_time_course_image()` | Save time-course plot |
 | `export_tracking_image()` / `export_tracking_data()` | Save tracking overlay / CSV |
 | `export_segmentation_image()` / `export_mask_as_tiff()` | Save segmentation outputs |
@@ -385,10 +393,11 @@ Foreground-masked clipped Peak-MAD automatic threshold selection for spot detect
 
 ```python
 __init__(image, voxel_size_yx=130, voxel_size_z=300,
-         yx_spot_size_in_px=5, z_spot_size_in_px=2, use_3d=None)
+         yx_spot_size_in_px=5, z_spot_size_in_px=2, use_3d=None,
+         mask=None)
 ```
 
-**Methods:** `calculate()`
+**Methods:** `calculate()`, `clipped_upper_mad_threshold(...)`, `compute_psf_gain(...)`, `estimate_background_raw(...)`, `resolve_foreground_mask_2d(...)`
 
 ---
 
@@ -460,7 +469,9 @@ Calculate spot intensities via disk-doughnut background subtraction or Gaussian 
 __init__(original_image, spot_size=5, array_spot_location_z_y_x=None,
          use_max_projection=False, optimize_spot_size=False,
          allow_subpixel_repositioning=False, fast_gaussian_fit=False,
-         snr_method='disk_doughnut')
+         reference_threshold=None, snr_method='disk_doughnut',
+         decompose_dense_regions=False, decompose_alpha=0.3,
+         decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2)
 ```
 
 **Methods:** `calculate_intensity()`, `fit_2D_gaussian(data)`,
@@ -516,7 +527,7 @@ __init__(image, channels_cytosol=None, channels_nucleus=None,
 Gradient-based watershed segmentation (production variant).
 
 ```python
-__init__(image, footprint_size=3, expected_radius=200, threshold_method='li',
+__init__(image, footprint_size=3, expected_radius=200, threshold_method='log_otsu',
          threshold_factor=1.0, markers_method='local', canny_sigma=2.0,
          min_object_size=500, separation_size=1)
 ```
@@ -568,7 +579,7 @@ __init__(image, channels_spots, voxel_size_yx=150, yx_spot_size_in_px=5,
          show_plot=False, image_name=None, save_all_images=False,
          spot_diameter=5, display_spots_on_multiple_z_planes=False,
          use_max_projection=True, threshold_for_spot_detection=None,
-         save_files=False, reference_threshold=None)
+         save_files=False, reference_threshold=None, mask=None)
 ```
 
 **Methods:** `detect()`
@@ -587,7 +598,8 @@ __init__(image, channels_spots, voxel_size_z=300, voxel_size_yx=103,
          use_log_filter_for_spot_detection=True,
          threshold_for_spot_detection=None, save_files=False,
          decompose_alpha=0.3, decompose_beta=2, decompose_gamma=5,
-         decompose_dense_regions=False, reference_threshold=None)
+         decompose_dense_regions=False, min_spots_per_cluster=2,
+         reference_threshold=None, mask=None)
 ```
 
 **Methods:** `detect()`
@@ -610,7 +622,9 @@ __init__(image, channels_spots, channels_cytosol, channels_nucleus,
          use_trackpy=False, use_maximum_projection=False,
          calculate_intensity=True, use_fixed_size_for_intensity_calculation=True,
          fast_gaussian_fit=False, reference_threshold=None,
-         snr_method='disk_doughnut')
+         reference_threshold=None, snr_method='disk_doughnut',
+         decompose_dense_regions=False, decompose_alpha=0.3,
+         decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2)
 ```
 
 **Methods:** `get_dataframe()`
@@ -666,7 +680,9 @@ __init__(clusters_and_spots, image, masks_complete_cells, masks_nuclei,
          reset_cell_counter=False, image_counter=0,
          number_color_channels=None, use_maximum_projection=False,
          use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=False,
-         snr_method='disk_doughnut')
+         reference_threshold=None, snr_method='disk_doughnut',
+         decompose_dense_regions=False, decompose_alpha=0.3,
+         decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2)
 ```
 
 **Methods:** `get_dataframe()`
@@ -679,11 +695,19 @@ Dataclass container for normal and anomalous MSD fit results.
 
 ```python
 MSDFitResult(model, success, dimensions, dimension_factor, n_fit_points,
-             fit_lag_start_s=nan, fit_lag_end_s=nan, parameter_values={},
-             parameter_standard_errors={}, parameter_ci95={}, offset_um2=nan,
-             r_squared=nan, aicc=nan, at_parameter_bound=False,
-             weakly_identified=False, classification='Indeterminate',
-             status_message='', warnings=[])
+             fit_lag_start_s=nan, fit_lag_end_s=nan,
+             parameter_values=field(default_factory=dict),
+             parameter_standard_errors=field(default_factory=dict),
+             parameter_ci95=field(default_factory=dict),
+             offset_um2=nan,
+             fit_times_s=field(default_factory=lambda: np.array([], dtype=float)),
+             observed_fit_msd_um2=field(default_factory=lambda: np.array([], dtype=float)),
+             predicted_fit_msd_um2=field(default_factory=lambda: np.array([], dtype=float)),
+             residuals_um2=field(default_factory=lambda: np.array([], dtype=float)),
+             rss=nan, rmse=nan, r_squared=nan, pseudo_r_squared=nan,
+             aicc=nan, at_parameter_bound=False, weakly_identified=False,
+             classification='Indeterminate', status_message='',
+             warnings=field(default_factory=list))
 ```
 
 **Properties:** `fit_reliable`
@@ -697,7 +721,7 @@ Compute MSD and diffusion coefficients from trajectories.
 ```python
 __init__(trackpy_dataframe, microns_per_pixel=1, step_size_in_sec=1,
          max_lagtime=100, show_plot=True, remove_drift=False, spot_type=0,
-         plot_name=None, max_fit_points=20, is_3d=False,
+         plot_name=None, max_fit_points=5, is_3d=False,
          microns_per_pixel_z=None)
 ```
 
@@ -734,7 +758,7 @@ __init__(image, df_crops, crop_size, remove_outliers=True,
 Euclidean-distance colocalization between two spot channels.
 
 ```python
-__init__(df, list_spot_type_to_compare=[0, 1], time_point=0,
+__init__(df, list_spot_type_to_compare=None, time_point=0,
          threshold_intensity_0=0, threshold_intensity_1=0,
          threshold_distance=2, show_plot=False, voxel_size_z=None,
          psf_z=None, voxel_size_yx=None, psf_yx=None,
@@ -786,7 +810,7 @@ __init__()
 
 | Method | Description |
 | --- | --- |
-| `detrend_trajectories(intensity_array)` | Remove linear trend from trajectories |
+| `detrend_trajectories(intensity_array, method='exponential')` | Remove trend from trajectories |
 | `simulate_missing_data(matrix1, matrix2, ...)` | Randomly blank data entries |
 | `shift_initial_nans(data)` | Move leading NaNs to end |
 | `find_last_valid_column(data)` | Find last non-NaN column index |
@@ -800,7 +824,7 @@ __init__()
 | Method | Description |
 | --- | --- |
 | `gaussian_laplace_filter_image(image_TZYXC, ...)` | Apply LoG across channels |
-| `erode_mask(img, px_to_remove)` | Binary erosion of mask |
+| `erode_mask(img, px_to_remove=1)` | Binary erosion of mask |
 | `convert_to_int8(image, rescale, ...)` | Convert array to uint8 |
 | `calculate_threshold_for_spot_detection(image_TZYXC, ...)` | Deterministic multi-frame Big-FISH elbow threshold picker |
 | `is_spot_in_crop(selected_crop_id, ...)` | Check if crop contains a spot |
@@ -810,12 +834,12 @@ __init__()
 
 | Method | Description |
 | --- | --- |
-| `masks_to_contours(masks, downsample_factor)` | Convert label masks to contour lists |
+| `masks_to_contours(masks, downsample_factor=1)` | Convert label masks to contour lists |
 | `separate_masks(masks)` | Split merged mask into components |
-| `spots_in_mask(df, mask, edge_exclusion_px)` | Filter spots inside mask |
+| `spots_in_mask(df, mask, edge_exclusion_px=2, border_zero_px=0)` | Filter spots inside mask |
 | `reorder_mask_image(mask_image_tested)` | Sort mask labels by area |
-| `remove_artifacts_from_mask_image(mask_image_tested, minimal_mask_area_size)` | Remove small mask artifacts |
-| `metric_max_cells_and_area(masks, mode)` | Score mask quality |
+| `remove_artifacts_from_mask_image(mask_image_tested, minimal_mask_area_size=2000)` | Remove small mask artifacts |
+| `metric_max_cells_and_area(masks, mode='max_cells_and_area')` | Score mask quality |
 
 #### File, Folder & Metadata Utilities
 
@@ -888,7 +912,7 @@ D4-equivariant 5-fold native-`11×11` CNN spot classification for colocalization
 | `save_model(model, path='spot_detection_cnn.pth')` | Save pure CPU contiguous model weights |
 | `predict_crops(model, list_crops, threshold=0.5, batch_size=256)` | Run mini-batched calibrated `[0, 1]` CNN inference on crop list |
 | `validate(model, loader, criterion, device, fold_idx=None)` | Validation loop preserving training mode |
-| `run_network(image_dir, num_epochs=120, learning_rate=3e-3, batch_size=64, perform_validation=True, n_splits=5, seed=42)` | Train 5-fold D4-equivariant CNN with inner-val early stopping and strict out-of-fold evaluation |
+| `run_network(image_dir='training_crops', num_epochs=120, learning_rate=3e-3, batch_size=64, perform_validation=True, n_splits=5, seed=42)` | Train 5-fold D4-equivariant CNN with inner-val early stopping and strict out-of-fold evaluation |
 
 ### Classes
 
@@ -997,12 +1021,12 @@ Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
 | --- | --- |
 | `get_cached_model_path(model_name)` | Resolve cached model path |
 | `is_model_cached(model_name)` | Check if model is in cache |
-| `cache_model(model_name, force_download)` | Download and cache model |
+| `cache_model(model_name, force_download=False)` | Download and cache model |
 | `verify_model_integrity(model_name)` | Checksum verification |
 | `list_cached_models()` | Dictionary of all cached models |
-| `clear_model_cache(model_name)` | Remove model(s) from cache |
+| `clear_model_cache(model_name=None)` | Remove model(s) from cache |
 | `get_frap_nuclei_model_path()` | Path to FRAP nuclei model |
-| `download_url_to_file(url, dst, progress)` | Low-level URL downloader |
+| `download_url_to_file(url, dst, progress=True, expected_sha256=None)` | Low-level URL downloader |
 
 ### `microlive.utils.device`
 
@@ -1010,6 +1034,7 @@ Multi-cell fixed-cell FISH spot detection and quantification batch pipeline.
 | --- | --- |
 | `get_device()` | Return best available torch device |
 | `is_gpu_available()` | Return True if GPU is detected |
+| `is_mps_available()` | Return True if Apple Silicon MPS is available |
 | `get_device_info()` | Dict of device properties |
 | `check_gpu_status()` | Print GPU status summary |
 

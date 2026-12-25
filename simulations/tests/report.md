@@ -1,6 +1,6 @@
 # MicroLive Simulation Validation Report
 
-**Generated:** 2026-12-24 18:18:31  
+**Generated:** 2026-12-24 18:51:44  
 **Status:** ✅ ALL PASS
 
 ---
@@ -107,7 +107,13 @@
 
 **Status:** ✅ PASS
 
-*Evaluates spot detection accuracy using BigFISH's automatic thresholding. Measures what fraction of ground truth spots are detected (recall ≥70%) and reports false positive rate. Uses a 5-pixel matching radius.*
+*Evaluates spot detection accuracy using MicroLive automatic thresholding. Measures ground truth recall (≥80%), mean matched position error (≤2.5 px), and precision (≥2%) using a 5-pixel matching radius.*
+
+- Recall (true positive rate): 94.0%
+- Precision: 3.2%
+- Mean matched error: 0.55 px
+- Ground truth: 50
+- Detected: 1460
 
 ---
 

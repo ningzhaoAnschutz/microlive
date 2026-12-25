@@ -48,29 +48,15 @@ import tifffile
 import cv2
 from scipy.ndimage import gaussian_filter
 
-# MicroLive imports — ensure the package is importable
-try:
-    import microlive.microscopy as mi
-    from matplotlib_scalebar.scalebar import ScaleBar
-except ImportError as exc:
-    sys.exit(
-        f"Could not import MicroLive or matplotlib-scalebar: {exc}\n"
-        "Make sure the 'microlive' environment is activated."
-    )
-
-import matplotlib
-matplotlib.use("Agg")  # headless backend — no GUI required
+# MicroLive imports — ensure the package is importable (fail loudly with ImportError, never sys.exit on import)
+import microlive.microscopy as mi
+from matplotlib_scalebar.scalebar import ScaleBar
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 
 # ---------------------------------------------------------------------------
-# Logging
+# Logging (configured in main() to avoid import-time side effects)
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%H:%M:%S",
-)
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -155,9 +141,20 @@ def export_ome_tif(
     if bit_depth is None or bit_depth == 0:
         bit_depth = 16
 
-    physical_size_x = float(voxel_yx_nm) / 1000.0 if voxel_yx_nm else 1.0
-    physical_size_z = float(voxel_z_nm) / 1000.0 if voxel_z_nm else 1.0
     channel_metadata = {'Name': channel_names} if channel_names else {}
+    ome_meta = {
+        'axes': 'TCZYX',
+        'TimeIncrement': float(time_interval),
+        'TimeIncrementUnit': 's',
+        'SignificantBits': bit_depth,
+        'Channel': channel_metadata,
+    }
+    if voxel_yx_nm is not None and float(voxel_yx_nm) > 0:
+        physical_size_x = float(voxel_yx_nm) / 1000.0
+        ome_meta['PhysicalSizeX'] = physical_size_x
+        ome_meta['PhysicalSizeY'] = physical_size_x
+    if voxel_z_nm is not None and float(voxel_z_nm) > 0:
+        ome_meta['PhysicalSizeZ'] = float(voxel_z_nm) / 1000.0
 
     tifffile.imwrite(
         str(out_path),
@@ -165,16 +162,7 @@ def export_ome_tif(
         shape=shape,
         dtype='uint16',
         imagej=False,
-        metadata={
-            'axes': 'TCZYX',
-            'PhysicalSizeX': physical_size_x,
-            'PhysicalSizeY': physical_size_x,
-            'PhysicalSizeZ': physical_size_z,
-            'TimeIncrement': float(time_interval),
-            'TimeIncrementUnit': 's',
-            'SignificantBits': bit_depth,
-            'Channel': channel_metadata,
-        },
+        metadata=ome_meta,
     )
     log.info("  TIF  → %s", out_path.name)
 
@@ -274,8 +262,8 @@ def export_avi(
             )
             ax.add_artist(scalebar)
 
-        # Timestamp
-        if show_timestamp and time_interval is not None:
+        # Timestamp (only render when frame interval is strictly positive)
+        if show_timestamp and time_interval is not None and float(time_interval) > 0:
             time_val = float(t) * float(time_interval)
             ts = _format_time(time_val, reference_s=time_interval)
             ax.text(
@@ -301,6 +289,9 @@ def export_avi(
     height, width = frames[0].shape[:2]
     fourcc = cv2.VideoWriter_fourcc(*'MJPG')
     out = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height), isColor=True)
+    if not out.isOpened():
+        out.release()
+        raise RuntimeError(f"Could not open VideoWriter for {out_path}")
     for frame in frames:
         out.write(frame)
     out.release()
@@ -1015,48 +1006,48 @@ def filter_exported_data(
 
 
 def _copy_with_max_projection(src_path: Path, dst_path: Path):
-    """Read an OME-TIFF, apply max-Z projection, and save.
-
-    If the file is already single-Z (Z=1), it is copied directly.
-    The max projection collapses the Z dimension via ``np.max``.
-    """
-    try:
-        data = tifffile.imread(str(src_path))
-    except Exception as exc:
-        log.warning("    Could not read %s for max projection, copying as-is: %s",
-                    src_path.name, exc)
-        shutil.copy2(str(src_path), str(dst_path))
-        return
-
-    # Determine axes layout — exported OME-TIFFs are TCZYX
-    if data.ndim == 5:
-        # (T, C, Z, Y, X) → max over Z axis (index 2)
+    """Read an OME-TIFF, apply max-Z projection along the true Z axis, and save preserving OME metadata."""
+    with tifffile.TiffFile(str(src_path)) as tif:
+        data = tif.asarray()
+        series = tif.series[0] if tif.series else None
+        axes = getattr(series, 'axes', '') if series is not None else ''
+        ome_xml = tif.ome_metadata
+    if 'Z' in axes:
+        z_axis = axes.index('Z')
+        if data.shape[z_axis] <= 1:
+            shutil.copy2(str(src_path), str(dst_path))
+            return
+        projected = np.max(data, axis=z_axis, keepdims=True)
+        out_axes = axes
+    elif data.ndim == 5:
         if data.shape[2] <= 1:
-            # Already single-Z, just copy
             shutil.copy2(str(src_path), str(dst_path))
             return
         projected = np.max(data, axis=2, keepdims=True)
-    elif data.ndim == 4:
-        # Could be (T, Z, Y, X) or (T, C, Y, X) — assume Z is axis 1
-        if data.shape[1] <= 1:
-            shutil.copy2(str(src_path), str(dst_path))
-            return
-        projected = np.max(data, axis=1, keepdims=True)
+        out_axes = 'TCZYX'
     elif data.ndim == 3:
-        # (Z, Y, X) — max over axis 0
         if data.shape[0] <= 1:
             shutil.copy2(str(src_path), str(dst_path))
             return
         projected = np.max(data, axis=0, keepdims=True)
+        out_axes = 'ZYX'
     else:
-        # 2D or unexpected — just copy
-        shutil.copy2(str(src_path), str(dst_path))
-        return
+        raise ValueError(
+            f"Cannot determine Z axis for max projection of {src_path.name} "
+            f"(shape={data.shape}, axes={axes!r})."
+        )
 
-    # Write the projected data, preserving dtype
-    tifffile.imwrite(str(dst_path), projected.astype(data.dtype))
+    write_kwargs = {'metadata': {'axes': out_axes}}
+    if ome_xml:
+        write_kwargs['description'] = ome_xml
+    tifffile.imwrite(str(dst_path), projected.astype(data.dtype), **write_kwargs)
     log.info("    Max-Z projected: %s → shape %s", src_path.name, projected.shape)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(levelname)-8s  %(message)s",
+        datefmt="%H:%M:%S",
+    )
     main()

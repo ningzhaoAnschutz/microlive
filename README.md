@@ -2,7 +2,7 @@
 
 **Authors:** Luis U. Aguilera, William S. Raymond, Rhiannon M. Sears, Nathan L. Nowling, Brian Munsky, Ning Zhao
 
-[![PyPI version](https://img.shields.io/pypi/v/microlive.svg)](https://pypi.org/project/microlive/) [![Documentation](https://img.shields.io/badge/docs-available-brightgreen.svg)](docs/user_guide.md) [![Tutorial](https://img.shields.io/badge/tutorial-step--by--step-orange.svg)](docs/tutorial.md) [![API Reference](https://img.shields.io/badge/API-reference-blue.svg)](docs/api_reference.md) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0) [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/) [![PyQt5](https://img.shields.io/badge/GUI-PyQt5-green.svg)](https://pypi.org/project/PyQt5/)
+[![PyPI version](https://img.shields.io/pypi/v/microlive.svg)](https://pypi.org/project/microlive/) [![Documentation](https://img.shields.io/badge/docs-available-brightgreen.svg)](docs/user_guide.md) [![Tutorial](https://img.shields.io/badge/tutorial-step--by--step-orange.svg)](docs/tutorial.md) [![API Reference](https://img.shields.io/badge/API-reference-blue.svg)](docs/api_reference.md) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0) [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/) [![PyQt5](https://img.shields.io/badge/GUI-PyQt5-green.svg)](https://pypi.org/project/PyQt5/)
 
 ## About
 
@@ -21,7 +21,7 @@
 - **Segmentation**: Cellpose (GPU), watershed, manual ROI, or external mask import
 - **Photobleaching correction**: Exponential decay modeling
 - **Particle tracking**: 2D (TrackPy) and 3D (Big-FISH) detection with multi-channel support
-- **Automated threshold detection**: Hybrid Big-FISH/TrueSpot method with fixed-threshold mode for inhibitor experiments
+- **Automated threshold detection**: Foreground-masked 2-pass clipped upper-MAD (`AutoThreshold`) in LoG space with fixed-threshold mode for inhibitor experiments
 - **Trajectory linking**: Nearest-neighbor with memory and cluster analysis
 - **Intensity quantification**: Background subtraction, PSF fitting, SNR calculation
 - **Colocalization**: CNN-based, distance-based, and manual verification
@@ -202,6 +202,7 @@ spots = mi.SpotDetection(
     yx_spot_size_in_px=5,
     threshold_for_spot_detection=100
 )
+df_spots, _, _ = spots.get_dataframe()
 ```
 
 ---
@@ -219,10 +220,12 @@ microlive/
 │   │   └── main.py               # CLI entry point
 │   ├── utils/                    # Utility modules
 │   │   ├── device.py             # GPU detection
+│   │   ├── frame_range.py        # Frame-range slicing helpers
 │   │   ├── model_downloader.py   # ML model provisioning
 │   │   └── resources.py          # Resource paths
 │   ├── data/                     # ML models and resources
 │   └── pipelines/                # Analysis pipeline modules
+├── tests/                        # Automated pytest suite
 ├── simulations/                  # Spot simulation & validation (not in pip)
 │   ├── spot_simulator.py         # Multi-cell simulation engine
 │   ├── run_simulation.py         # CLI runner
@@ -232,7 +235,8 @@ microlive/
 ├── docs/                         # Documentation
 │   ├── user_guide.md             # User manual
 │   ├── tutorial.md               # Step-by-step tutorials
-│   └── api_reference.md          # API documentation
+│   ├── api_reference.md          # API documentation
+│   └── FISH_parameters.md        # Telomere PNA-FISH parameter notes
 ├── modeling/                     # Research/development (not in pip package)
 ├── notebooks/                    # Example Jupyter notebooks
 ├── installation/                 # Environment files

@@ -21,12 +21,14 @@ Plotting Functions:
 
 Data Utility Functions:
 -----------------------
+- save_image_as_tiff: Export 5D image array as ImageJ-compatible TIFF
 - load_frap_datasets: Scan result folders and build a combined DataFrame
 - fit_all_cells: Batch exponential fitting across all cells
 
 Usage:
 ------
     from frap_utilities import (
+        save_image_as_tiff,
         plot_images_frap_all_channels_representative,
         plot_kymograph,
         plot_merged_image,
@@ -35,6 +37,9 @@ Usage:
         save_video_as_avi,
         compose_pngs,
         plot_FRAP_trajectories,
+        plot_mean_trajectories_all,
+        plot_box_swarm_final_values,
+        plot_box_swarm_fit_results,
         load_frap_datasets,
         fit_all_cells,
     )
@@ -84,7 +89,7 @@ def _get_colormap(cmap):
     Colormap object that can be called with values
     """
     if isinstance(cmap, str):
-        return plt.cm.get_cmap(cmap)
+        return plt.get_cmap(cmap)
     return cmap
 
 
@@ -106,7 +111,7 @@ def save_image_as_tiff(
     Parameters
     ----------
     image_TZXYC : np.ndarray
-        5D image array with shape (T, Z, X, Y, C)
+        5D image array with shape (T, Z, Y, X, C)
     output_path : Path or str
         Output file path (should end with .tif or .tiff)
     pixel_xy_um : float
@@ -130,16 +135,16 @@ def save_image_as_tiff(
     """
     output_path = Path(output_path)
     
-    # Convert from TZXYC to TZCYX for ImageJ compatibility
-    # T=0, Z=1, X=2, Y=3, C=4 -> T=0, Z=1, C=4, Y=3, X=2
-    image_TZCYX = np.transpose(image_TZXYC, (0, 1, 4, 3, 2))
+    # Convert from TZYXC to TZCYX for ImageJ compatibility
+    # T=0, Z=1, Y=2, X=3, C=4 -> T=0, Z=1, C=4, Y=2, X=3
+    image_TZCYX = np.transpose(image_TZXYC, (0, 1, 4, 2, 3))
     
     tifffile.imwrite(
         output_path,
         image_TZCYX,
         imagej=True,
         ome=False,
-        resolution=(pixel_xy_um, pixel_xy_um),
+        resolution=(1.0 / pixel_xy_um, 1.0 / pixel_xy_um),
         resolutionunit='MICROMETER',
         metadata={
             'axes': 'TZCYX',
@@ -161,12 +166,12 @@ def save_image_as_tiff(
 
 def plot_images_frap_all_channels_representative(
     image_TZXYC,
-    list_selected_frames=[0, 11, 40, 100, 139],
+    list_selected_frames=None,
     cmap_list=None,
     selected_color_channel=None,
     coordinates_roi=None,
     radius_roi_size_px=10,
-    plot_name='temp.png',
+    plot_name='temp',
     list_axis_limits=None,
     y_label_list=None,
     list_selected_frame_values_real_time=None,  # Kept for backwards compatibility
@@ -224,8 +229,8 @@ def plot_images_frap_all_channels_representative(
     """
     if results_folder is None:
         results_folder = Path('.').resolve()
-    
-    if selected_color_channel is not None:
+    if list_selected_frames is None:
+        list_selected_frames = [0, 11, 40, 100, 139]
         image_TZXYC = image_TZXYC[..., selected_color_channel]
         image_TZXYC = np.expand_dims(image_TZXYC, axis=-1)
 
@@ -263,8 +268,10 @@ def plot_images_frap_all_channels_representative(
             y_end += pad_top
             x_start += pad_left
             x_end += pad_left
-    else:
-        y_start, y_end, x_start, x_end = None, None, None, None
+            if coordinates_roi is not None:
+                coordinates_roi = np.array(coordinates_roi, dtype=float, copy=True)
+                coordinates_roi[:, 0] += pad_left
+                coordinates_roi[:, 1] += pad_top
     
     if cmap_list is None:
         cmap_list = ['gray'] * number_color_channels
@@ -397,7 +404,8 @@ def plot_kymograph(
     
     # Bug fix: Add default colormap list if None
     if cmap_list is None:
-        cmap_list = [green_colormap, magenta_colormap][:number_of_channels]
+        base_cmaps = [green_colormap, magenta_colormap]
+        cmap_list = [base_cmaps[i % len(base_cmaps)] for i in range(number_of_channels)]
     
     kymographs = []
     min_kymo_height = y  # Track minimum height across all channels
@@ -461,7 +469,7 @@ def plot_merged_image(
     length_kymograph_line,
     cmap_list_imagej,
     list_axis_limits=None,
-    channel_order=[0, 1, 2],
+    channel_order=None,
     normalize_each_color_channel=False,
     plot_name='temp',
     masks_TXY=None,
@@ -556,6 +564,10 @@ def plot_merged_image(
             y1 += pad_t
             x0 += pad_l
             x1 += pad_l
+            if coordinates_roi is not None:
+                coordinates_roi = np.array(coordinates_roi, dtype=float, copy=True)
+                coordinates_roi[:, 0] += pad_l
+                coordinates_roi[:, 1] += pad_t
         
         # Bug fix: Get updated dimensions after padding
         H_padded, W_padded = image_TZXYC.shape[2], image_TZXYC.shape[3]
@@ -601,15 +613,16 @@ def plot_merged_image(
             ch = (ch - ch.min()) / (ch.max() - ch.min() + 1e-8)
         ch = gaussian_filter(ch, sigma=0.3)
         ch = ch ** gamma
-        col = cmap_list_imagej[i](ch)[..., :3]
+        col = _get_colormap(cmap_list_imagej[i])(ch)[..., :3]
         merged += col
     
     merged /= float(C)
     merged = np.clip(merged, 0, 1)
     merged = exposure.equalize_adapthist(merged, clip_limit=clip_limit)
     
-    if channel_order is not None:
-        merged = merged[..., channel_order]
+    if channel_order is None:
+        channel_order = [0, 1, 2]
+    merged = merged[..., channel_order]
     
     fig, ax = plt.subplots(figsize=(8, 8))
     ax.imshow(merged, interpolation='bicubic')
@@ -725,7 +738,8 @@ def plot_cell_images_individual(
     frame = frame_for_images
 
     if cmap_list is None:
-        cmap_list = [green_colormap, magenta_colormap][:number_of_channels]
+        base_cmaps = [green_colormap, magenta_colormap]
+        cmap_list = [base_cmaps[i % len(base_cmaps)] for i in range(number_of_channels)]
     if y_label_list is None:
         y_label_list = [f'Ch{ch}' for ch in range(number_of_channels)]
 
@@ -761,6 +775,10 @@ def plot_cell_images_individual(
                 y_end += pad_top
                 x_start += pad_left
                 x_end += pad_left
+                if coordinates_roi is not None:
+                    coordinates_roi = np.array(coordinates_roi, dtype=float, copy=True)
+                    coordinates_roi[:, 0] += pad_left
+                    coordinates_roi[:, 1] += pad_top
             use_crop = True
 
     # Update dimensions after potential padding
@@ -837,7 +855,7 @@ def plot_cell_images_individual(
         ch_data = (ch_data - p1) / (p99 - p1 + 1e-8)
         ch_data = gaussian_filter(ch_data, sigma=0.3)
         ch_data = ch_data ** gamma
-        col = cmap_list[i](ch_data)[..., :3]
+        col = _get_colormap(cmap_list[i])(ch_data)[..., :3]
         merged += col
     merged /= float(C)
     merged = np.clip(merged, 0, 1)
@@ -974,7 +992,8 @@ def plot_combined_cell_and_kymograph(
     height, width = image_TZXYC.shape[2:4]
 
     if cmap_list is None:
-        cmap_list = [green_colormap, magenta_colormap][:number_of_channels]
+        base_cmaps = [green_colormap, magenta_colormap]
+        cmap_list = [base_cmaps[i % len(base_cmaps)] for i in range(number_of_channels)]
     if y_label_list is None:
         y_label_list = [f'Ch {ch}' for ch in range(number_of_channels)]
 
@@ -1010,6 +1029,10 @@ def plot_combined_cell_and_kymograph(
                 y_end += pad_top
                 x_start += pad_left
                 x_end += pad_left
+                if coordinates_roi is not None:
+                    coordinates_roi = np.array(coordinates_roi, dtype=float, copy=True)
+                    coordinates_roi[:, 0] += pad_left
+                    coordinates_roi[:, 1] += pad_top
             use_crop = True
     
     # Bug fix: Update width/height after potential padding
@@ -1077,7 +1100,7 @@ def plot_combined_cell_and_kymograph(
         ch = (ch - p1) / (p99 - p1 + 1e-8)
         ch = gaussian_filter(ch, sigma=0.3)
         ch = ch ** gamma
-        col = cmap_list[i](ch)[..., :3]
+        col = _get_colormap(cmap_list[i])(ch)[..., :3]
         merged += col
     merged /= float(C)
     merged = np.clip(merged, 0, 1)
@@ -1574,7 +1597,7 @@ def plot_mean_trajectories_all(
     drop_threshold=0.2,
     apply_min_max_normalization=True,
     fig_size=(6, 4),
-    color_map=['darkgreen', 'black'],
+    color_map=None,
     use_sem=True,
     results_folder=None,
 ):
@@ -1610,8 +1633,8 @@ def plot_mean_trajectories_all(
     """
     if results_folder is None:
         results_folder = Path('.').resolve()
-
-    fig, ax = plt.subplots(figsize=fig_size)
+    if color_map is None:
+        color_map = ['darkgreen', 'black']
     ax.set_facecolor('white')
 
     for index, ds in enumerate(selected_datasets):
@@ -1626,9 +1649,12 @@ def plot_mean_trajectories_all(
 
             # Quality filter
             if apply_quality_check:
+                early = series.loc[series['frame'] <= 20, selected_field]
+                if early.empty:
+                    continue
                 init = series[selected_field].iloc[0]
-                drop = init - series.loc[series['frame'] <= 20, selected_field].min()
-                if drop <= drop_threshold:
+                drop = init - early.min()
+                if not np.isfinite(drop) or drop <= drop_threshold:
                     continue
 
             # Min-max normalize
@@ -1692,7 +1718,7 @@ def plot_box_swarm_final_values(
     swarm_color="black",
     tick_size=16,
     show_stats=False,
-    order_categories=['sf', 'uv'],
+    order_categories=None,
     stats_offset_multiplier=0.15,
     results_folder=None,
 ):
@@ -1732,10 +1758,8 @@ def plot_box_swarm_final_values(
     """
     if results_folder is None:
         results_folder = Path('.').resolve()
-        
-    sns.set_style("ticks")
-
-    # Extract final time point for each cell
+    if order_categories is None:
+        order_categories = ['sf', 'uv']
     final_df = df.loc[df.groupby('cell_id')['frame'].idxmax()].copy()
 
     # Print statistics
@@ -1766,11 +1790,15 @@ def plot_box_swarm_final_values(
         order=order_categories, color=swarm_color
     )
 
-    plt.xlabel('')
+    plt.xlabel(xlabel, fontsize=tick_size + 4, fontname="Arial", color='black')
     plt.ylabel(ylabel, fontsize=tick_size + 4, fontname="Arial", color='black')
+    if title:
+        plt.title(title, fontsize=tick_size + 4, fontname="Arial", color='black')
 
-    if y_min is not None and y_max is not None:
-        plt.ylim(y_min, y_max)
+    if y_min is not None:
+        ax.set_ylim(bottom=y_min)
+    if y_max is not None:
+        ax.set_ylim(top=y_max)
 
     if show_stats:
         _add_statistical_annotations(ax, final_df, selected_field, order_categories,
@@ -1808,7 +1836,7 @@ def plot_box_swarm_fit_results(
     swarm_color="black",
     tick_size=16,
     show_stats=False,
-    order_categories=['sf', 'uv'],
+    order_categories=None,
     stats_offset_multiplier=0.15,
     results_folder=None,
 ):
@@ -1846,7 +1874,9 @@ def plot_box_swarm_fit_results(
     """
     if results_folder is None:
         results_folder = Path('.').resolve()
-        
+    if order_categories is None:
+        order_categories = ['sf', 'uv']
+
     sns.set_style("ticks")
 
     # Filter out NaN values
@@ -1880,13 +1910,15 @@ def plot_box_swarm_fit_results(
         sem_val = data_subset.sem()
         print(f"  {dataset}: Mean = {mean_val:.4f}, Std = {std_val:.4f}, n = {count_val} (SEM = {sem_val:.4f})")
 
-    plt.xlabel('')
+    plt.xlabel(xlabel, fontsize=tick_size + 4, fontname="Arial", color='black')
     plt.ylabel(ylabel, fontsize=tick_size + 4, fontname="Arial", color='black')
     if title:
         plt.title(title, fontsize=tick_size + 4, fontname="Arial", color='black')
 
-    if y_min is not None and y_max is not None:
-        plt.ylim(y_min, y_max)
+    if y_min is not None:
+        ax.set_ylim(bottom=y_min)
+    if y_max is not None:
+        ax.set_ylim(top=y_max)
 
     if show_stats and len(order_categories) >= 2:
         _add_statistical_annotations(ax, df_clean, selected_field, order_categories,
@@ -2026,22 +2058,23 @@ def load_frap_datasets(
         Number of unique cells in the combined DataFrame.
     """
     results_main_folder = Path(results_main_folder)
-    subfolders = [f for f in results_main_folder.iterdir() if f.is_dir()]
+    subfolders = sorted(f for f in results_main_folder.iterdir() if f.is_dir())
 
     list_df_FRAP = []
     total_number_cells = 0
 
     for dataset_type in list_datasets:
         for subfolder in subfolders:
-            match_a, match_b = subfolder_strings[dataset_type]
-            if match_a not in subfolder.stem and match_b not in subfolder.stem:
+            match_patterns = subfolder_strings[dataset_type]
+            if not any(pat in subfolder.stem for pat in match_patterns):
                 continue
 
-            csv_files = [
+            csv_files = sorted(
                 f for f in subfolder.glob("*.csv")
                 if "no_roi_detected" not in f.name
                 and "df_FRAP_fit" not in f.name
-            ]
+                and not f.name.startswith("results_quantification_frap_")
+            )
             if not csv_files:
                 continue
 
@@ -2176,6 +2209,7 @@ def fit_all_cells(
                     suptitle=None,
                     save_plot=False,
                     plot_name=None,
+                    show_plot=False,
                 )
                 print(
                     f"  Single exp t½: {t_half_single:.2f}, "
@@ -2185,7 +2219,7 @@ def fit_all_cells(
                     f"  Double exp t½1: {t_half_double_1st:.2f}, "
                     f"t½2: {t_half_double_2nd:.2f}, R²: {r2_double:.3f}"
                 )
-            except Exception as e:
+            except (RuntimeError, ValueError) as e:
                 print(f"  Error fitting cell {cell_id}: {e}")
                 t_half_single = t_half_double_1st = t_half_double_2nd = np.nan
                 r2_single = r2_double = np.nan
@@ -2210,5 +2244,8 @@ def fit_all_cells(
     print(f"{'=' * 50}")
     print(f"Total cells processed: {len(df_all_fit_results)}")
     print("\nCells per dataset:")
-    print(df_all_fit_results['dataset_type'].value_counts())
+    if df_all_fit_results.empty:
+        print("  (none)")
+    else:
+        print(df_all_fit_results['dataset_type'].value_counts())
     return df_all_fit_results

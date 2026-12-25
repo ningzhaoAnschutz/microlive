@@ -75,7 +75,7 @@ the `microlive` conda environment, the current working tree, and the checked-in
 
 ```bash
 conda run -n microlive python simulations/tests/run_test.py \
-    --report simulation_report.md
+    --report simulations/tests/report.md
 ```
 
 | Result | Count |
@@ -136,7 +136,7 @@ simulations/
 │   ├── mask_cytosol.tif
 │   ├── mask_nucleus.tif
 │   └── ground_truth.csv
-└── results_multicell_gui/      # Multi-cell GUI export (user-exported)
+└── results_multicell_gui/      # Multi-cell GUI export (not checked in; created on user export)
     ├── Metadata_simulated_spots.txt
     ├── tracking_simulated_spots.csv
     └── ...
@@ -341,8 +341,8 @@ VALIDATION SUMMARY
 | Ground Truth | <10% in background | 0.0% ✅ |
 | Colocalization | ≤25% error | <5% error |
 | Photobleaching | ≤0.10 final retained intensity error | max 0.053 ✅ |
-| Spot Detection | ≥80% true positive | 95% matched |
-| Position | ≥50% recall or <5px error | 2.6px error |
+| Spot Detection | ≥80% recall, ≤2.5 px mean error, ≥2% precision | 95% matched |
+| Position | ≥10 matched (or ≥1% GT), ≥50% precision, ≤5.0 px mean error | 2.6px error |
 | Compartment | ≥75% accuracy | 80-97% |
 | MSD | ≤50% error on D | <5% error |
 | Colocalization Recovery | ≤25% error (ML) | <22% error |
@@ -458,10 +458,10 @@ import pandas as pd
 import numpy as np
 from microlive import microscopy as mi
 
-# Load simulation output
-image = tifffile.imread('results/simulated_spots.tif')
+# Load simulation output (use results_single_cell/ or your custom --output folder)
+image = tifffile.imread('results_single_cell/simulated_spots.tif')
 image_tzyxc = np.moveaxis(image, 1, -1)  # TCZYX -> TZYXC
-df_gt = pd.read_csv('results/ground_truth.csv')
+df_gt = pd.read_csv('results_single_cell/ground_truth.csv')
 
 # Run MicroLive photobleaching analysis
 pb = mi.Photobleaching(image_TZYXC=image_tzyxc, time_interval_seconds=5.0)
@@ -483,7 +483,7 @@ pm = mi.ParticleMotion(
     step_size_in_sec=5.0,
     show_plot=False
 )
-D_measured, r2 = pm.calculate_msd()
+D_measured, *_ = pm.calculate_msd()
 print(f"Config D: 0.000169 µm²/s, Measured D: {D_measured:.6f} µm²/s")
 ```
 

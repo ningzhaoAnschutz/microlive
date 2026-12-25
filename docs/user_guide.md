@@ -16,7 +16,7 @@
 12. [Colocalization Analysis](#colocalization-analysis)
 13. [Tracking Visualization](#tracking-visualization)
 14. [Data Structures](#data-structures)
-15. [Data Export](#data-export)
+15. [Data Export](#data-export-and-integration)
 
 ## Getting Started
 
@@ -79,19 +79,7 @@ The application is organized into **12 main tabs** in the following order:
 
 ## Loading and Managing Images
 
-### File Format Support
-
-**Input Formats:**
-
-- **LIF Files**: Native Leica format with complete metadata extraction
-- **TIFF/OME-TIFF**: Standard microscopy formats with embedded metadata support
-- **Multi-dimensional Arrays**: Automatic dimension mapping for arbitrary file structures
-
-**Metadata Handling:**
-
-- Automatic extraction of voxel sizes, time intervals, and channel information
-- Manual entry prompts for missing critical metadata
-- Validation and unit conversion (μm to nm, etc.)
+See [File Format Support](#file-format-support) above for supported input formats (LIF, CZI/Apotome, TIFF/OME-TIFF).
 
 ### Loading Workflow
 
@@ -102,15 +90,15 @@ The application is organized into **12 main tabs** in the following order:
    - Z-step size in nanometers
    These values are crucial for quantitative analysis
 
-3. **Dimension Mapping** (if required): For non-standard file formats, map file dimensions to standard microscopy axes:
-   - Choose from **TCZYX**, **TZYXC**, or **XYZCT** (Time, Channels, Z, Y, X permutations)
-   - Select **"Singleton"** for missing axes to insert placeholder dimensions
-   - Standard format: [T, Z, Y, X, C] (Time, Z-planes, Y-pixels, X-pixels, Channels)
+3. **Dimension Mapping** (if required): For non-standard file formats, assign each axis individually using the per-axis (`T`, `Z`, `Y`, `X`, `C`) dropdown selectors in `open_dimension_mapping_dialog`:
+   - Map each dimension to `T`, `Z`, `Y`, `X`, or `C` (Time, Z-planes, Y-pixels, X-pixels, Channels)
+   - Leave missing axes unassigned / singleton to insert placeholder dimensions
+   - Standard format: `[T, Z, Y, X, C]`
 
 4. **File Tree Navigation**: Select specific scenes from LIF files using the hierarchical tree view
 5. **Metadata Review**: Confirm and review extracted metadata in the info panel
 
-For technical details on supported formats, see [API Reference](api_reference.md#file-format-support).
+For technical details on supported formats, see [API Reference](api_reference.md#readlif).
 
 ## Display and Visualization
 
@@ -213,7 +201,7 @@ After any segmentation (Watershed, Cellpose, Manual, or Imported), you can refin
 
 The **Eraser** removes pixels from the mask by painting with a circular brush.
 
-- **Activate**: Click the "🖌️ Eraser" button (active by default)
+- **Activate**: Click the "🖌️ Eraser" button (note: **Knife** is active by default)
 - **Use**: Click and drag on the image to erase pixels (sets them to background)
 - **Brush Size**: Fixed 10-pixel circular brush
 - **Undo**: Use the "↩ Undo" button to revert the last eraser stroke
@@ -249,20 +237,21 @@ The watershed algorithm automatically identifies cell boundaries based on intens
 
 #### Workflow
 
-1. **Threshold Factor**: Adjust the sensitivity slider (0.1-2.0)
-2. **Run Watershed**: Click to execute automatic segmentation
+1. **Threshold Factor**: Adjust the sensitivity slider (`0.10–2.00`, default `1.00`) — updates live automatically
+2. **Size Adjust**: Expand (`+`) or shrink (`−`) the mask (`-40` to `+40 px`, default `0`)
 3. **Review Results**: Check the segmentation overlay
 4. **Export Mask**: Save the binary mask as a TIFF file
 
-#### Segmentation Parameters Reference
+#### Segmentation Parameters Reference (GUI & API Defaults)
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Threshold Factor** | 0.1-2.0 | 1.0 | Controls segmentation sensitivity. Lower values detect dimmer regions; higher values require brighter signals |
-| **Expected Radius** | 10-500 px | 50 | Approximate cell radius used for smoothing and marker separation |
-| **Min Object Size** | 100-50000 px² | 500 | Minimum area for valid objects; smaller regions are removed |
-| **Separation Size** | 1-20 px | 3 | Erosion radius to separate touching cells when multiple objects detected |
-| **Threshold Method** | otsu, li | otsu | Algorithm for automatic threshold calculation |
+| **Threshold Factor** *(GUI slider)* | 0.10–2.00 | 1.00 | Controls segmentation sensitivity. Lower values detect dimmer regions; higher values require brighter signals |
+| **Size Adjust** *(GUI slider)* | -40 to +40 px | 0 | Expands (+) or shrinks (−) the resulting mask |
+| **Expected Radius** *(API)* | 10–500 px | 200 | Approximate cell radius used for smoothing and marker separation |
+| **Min Object Size** *(API)* | 100–50000 px² | 500 | Minimum area for valid objects; smaller regions are removed |
+| **Separation Size** *(API)* | 1–20 px | 1 | Erosion radius to separate touching cells when multiple objects detected |
+| **Threshold Method** *(API)* | `log_otsu`, `otsu`, `li` | `log_otsu` | Algorithm for automatic threshold calculation |
 
 #### Parameter Selection Guidelines
 
@@ -316,7 +305,7 @@ Cellpose provides deep learning-based cell segmentation that can automatically i
 |----------------------|-----------|--------------------| --------|-------------------------------------|
 | **Model**            | Cytosol   | cyto3, cyto2, cyto | cyto3   | Cytoplasm segmentation model        |
 | **Model**            | Nucleus   | nuclei, cyto3, etc.| nuclei  | Nuclear segmentation model          |
-| **Diameter**         | Both      | 0-1000 px          | 150/60  | Expected cell/nucleus diameter      |
+| **Diameter**         | Both      | 0-1000 px          | 350/60  | Expected cell/nucleus diameter      |
 | **Optimize Parameters** | Both   | Boolean            | False   | Auto-optimize diameter              |
 | **Size Adjust**      | Both      | -40 to +40 px      | 0       | Expand (+) or shrink (-) masks      |
 
@@ -338,148 +327,97 @@ This allows you to independently adjust cytosol and nucleus masks. For example, 
 
 ## Photobleaching Correction
 
-Photobleaching correction compensates for the gradual loss of fluorescence intensity over time during imaging. The analysis fits decay models to intensity time courses and generates corrected image stacks.
+Photobleaching correction compensates for the gradual loss of fluorescence intensity over time during imaging. The analysis fits a single-exponential decay model to intensity time courses and generates corrected image stacks.
 
-### Mathematical Models
+### Mathematical Model
 
-The photobleaching correction implements a single exponential decay model:
-
-#### 1. Single Exponential Decay
+The photobleaching correction implements a single-exponential decay model:
 
 ```text
-I(t) = I₀ × exp(-τ t) + C
+I(t) = I₀ × exp(-k × t)
 ```
 
 Where:
 
-- **I(t)**: Intensity at time t
-- **I₀**: Initial amplitude (intensity at t=0)
-- **τ**: Decay time constant (characteristic bleaching time,units: 1/time)
-- **C**: Background/baseline intensity
+- **I(t)**: Intensity at time `t`
+- **I₀**: Initial amplitude (intensity at `t = 0`)
+- **k**: Decay rate (units: `1/s`)
 - **t**: Time
 
-### Correction Methods
+### Region Selection
 
-#### Region Selection
-
-**Inside Cell**: Use pixels within the segmentation mask
-
-- Measures photobleaching of cellular fluorescence
-- Accounts for intracellular environment effects
-- Most appropriate for cytoplasmic or membrane proteins
-
-**Outside Cell**: Use background pixels outside the mask
-
-- Measures background fluorescence decay
-- Controls for autofluorescence bleaching
-- Useful for background subtraction applications
-
-**Circular Region**: Define a circular region in the center of the mask with adjustable radius
-
-- Focuses on specific cellular regions
-- Reduces spatial heterogeneity effects
-- Radius parameter (pixels): Size of analysis region. (1–200 pixels, default: 30)
-
-**Entire Image**: Use all pixels from the full field of view
+**Entire Image (`entire_image`, default)**: Use all pixels from the full field of view
 
 - Measures global fluorescence decay
 - Does not require any segmentation mask
 - Captures both specimen and background bleaching
 
-#### Model Selection Guidelines
+**Inside Cell (`inside_cell`)**: Use pixels within the segmentation mask
 
-- **Single Exponential**: Most fluorescent proteins, single fluorophore systems
-- **Double Exponential**: Mixed populations, complex cellular environments
-- **Linear**: Short time courses, minimal bleaching
+- Measures photobleaching of cellular fluorescence
+- Accounts for intracellular environment effects
+- Most appropriate for cytoplasmic or membrane proteins
+
+**Outside Cell (`outside_cell`)**: Use background pixels outside the mask
+
+- Measures background fluorescence decay
+- Controls for autofluorescence bleaching
+- Useful for background subtraction applications
+
+**Circular Region (`use_circular_region`)**: Define a circular region in the center of the mask with adjustable radius
+
+- Focuses on specific cellular regions
+- Reduces spatial heterogeneity effects
+- Radius slider (pixels): `10–100 px`, default: `30`
 
 ### Workflow
 
-1. **Prerequisites**: Ensure segmentation is complete
-2. **Configure Parameters**:
-   - Select region mode (inside_cell/outside_cell/circular_region)
-   - Set circular radius (1-200 pixels, default: 30)
-   - Choose model type
-3. **Exclude Points**: Set number of initial time points to ignore (0-200, default: 0)
-4. **Run Correction**: Execute photobleaching analysis
-5. **Review Results**: Examine fit quality and corrected data
+1. **Select Mode**: Choose `entire_image` (default, no mask needed), `inside_cell`, `outside_cell`, or `use_circular_region`
+2. **Adjust Radius** *(circular mode only)*: Set the radius slider (`10–100 px`, default `30`)
+3. **Run Correction**: Execute photobleaching analysis
+4. **Review Results**: Examine fit quality and corrected data
 
 ### Results Interpretation
 
 #### Left Plots: Fitted Decay Curves
 
-**Displayed Parameters (Single Exponential)**:
-
-- **τ (tau)**: Decay time constant in acquisition units
-- **k**: Decay rate = 1/τ (units: 1/time)
+- **k**: Decay rate (units: `1/s`)
 - **I₀**: Initial amplitude
-- **C**: Baseline intensity
-
-**Displayed Parameters (Double Exponential)**:
-
-- **τ₁**: Fast component time constant
-- **τ₂**: Slow component time constant  
-- **A₁**: Fast component amplitude
-- **A₂**: Slow component amplitude
-- **Fast %**: A₁/(A₁ + A₂) × 100
-- **Slow %**: A₂/(A₁ + A₂) × 100
-- **C**: Baseline intensity
-
-**Displayed Parameters (Linear)**:
-
-- **Slope**: Linear decay rate k (intensity/time)
-- **Intercept**: Initial intensity I₀
+- **R²**: Goodness of fit for the single-exponential model
 
 #### Right Plots: Original vs. Corrected Comparison
 
 **Original Data** (blue):
 
-- Raw intensity time course
-- Shows actual photobleaching decay
-- Error bars: Standard error across pixels
+- Raw intensity time course showing actual photobleaching decay
 
 **Corrected Data** (orange):
 
 - Intensity after bleaching compensation
 - Should show stable intensity over time
-- Correction formula: I_corrected(t) = I_original(t) × [I₀ / I_fitted(t)]
+- Correction formula: `I_corrected(t) = I_original(t) × [I₀ / I_fitted(t)]`
 
 #### Quality Metrics
 
 **Good Correction Indicators**:
 
-- **High R²**: >0.8 for exponential, >0.7 for linear
+- **High R²**: >0.8
 - **Stable corrected intensity**: Minimal drift in orange curve
-- **Reasonable parameters**: τ values consistent with fluorophore properties
-- **Error reduction**: Smaller error bars in corrected data
+- **Reasonable parameters**: `k` values consistent with fluorophore properties
 
 **Poor Correction Indicators**:
 
-- **Low R²**: <0.5 suggests inappropriate model choice
-- **Unrealistic parameters**: Extremely short or long τ values
+- **Low R²**: <0.5 suggests non-exponential decay or focus drift
 - **Overcorrection**: Corrected intensity increases over time
 - **High residuals**: Large deviations from fitted curve
 
 ### Practical Guidelines
 
-#### Parameter Selection
-
-- **Exclude initial points**: Remove frames with focus drift or settling artifacts
 - **Circular radius**:
-  - Small radius (10-20 px): Nuclear regions, specific organelles
-  - Medium radius (20-40 px): General cellular analysis
-  - Large radius (40+ px): Whole-cell averaging
-
-#### Model Choice
-
-- Start with single exponential for most applications
-- Use double exponential if single exponential fits poorly (R² < 0.7)
-- Linear model only for very short acquisitions or minimal bleaching
-
-#### Validation
-
-- Compare uncorrected vs. corrected time courses in subsequent analyses
-- Verify that biological conclusions remain consistent
-- Check that correction doesn't introduce artifacts in quantitative measurements
+  - Small radius (`10–20 px`): Nuclear regions, specific organelles
+  - Medium radius (`20–40 px`): General cellular analysis
+  - Large radius (`40–100 px`): Whole-cell averaging
+- Compare uncorrected vs. corrected time courses in subsequent analyses to verify that biological conclusions remain consistent.
 
 ### Integration with Tracking
 
@@ -502,7 +440,7 @@ MicroLive utilizes different computational approaches depending on your tracking
 
 #### 2D Projection Tracking
 
-When **"Use 2D Projection for Tracking"** is enabled:
+When the **Mode** toggle is set to **2D** (default):
 
 - **Detection**: Uses **trackpy** library for 2D spot detection on maximum Z-projections
 - **Tracking**: Uses **trackpy** for trajectory linking across time frames
@@ -511,7 +449,7 @@ When **"Use 2D Projection for Tracking"** is enabled:
 
 #### 3D Tracking
 
-When **"Use 2D Projection for Tracking"** is disabled:
+When the **Mode** toggle is switched to **3D**:
 
 - **Detection**: Uses **big-fish** library for 3D spot detection across all Z-planes
 - **Tracking**: Uses **trackpy** for trajectory linking in 3D space
@@ -659,14 +597,14 @@ Toggle **"Fixed"** off to opt back into per-frame adaptive threshold estimation.
 | **YX Spot Size** | 3-15 pixels | 5 | Expected spot diameter in XY |
 | **Z Spot Size** | 1-10 pixels | 2 | Expected spot extent in Z |
 | **Max Spots for Threshold** | 100-10000 | 3000 | Spots used for automatic threshold calculation |
-| **Random Spots** | Boolean | False | Generate control trajectories (see Quality Control section) |
+| **Random Spots** | Boolean | True | Generate control trajectories (see Quality Control section) |
 | **Fixed Threshold** | Boolean | True | Use frame-0 threshold for all frames (default; disable for per-frame estimation) |
 
 #### Clustering Parameters (3D Mode Only)
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Cluster Radius** | 100-2000 nm | 500 | Maximum distance for spot grouping |
+| **Cluster Radius** | 100-6000 nm | 500 | Maximum distance for spot grouping |
 | **Max Cluster Size** | 0-1000 | None (0) | Maximum spots per cluster |
 | **Separate Analysis** | Boolean | False | Analyze clusters and spots independently |
 
@@ -674,19 +612,19 @@ Toggle **"Fixed"** off to opt back into per-frame adaptive threshold estimation.
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Min Trajectory Length** | 1-200 frames | 20 | Filter for minimum track duration |
-| **Max Search Range** | 1-50 pixels | 7 | Maximum distance between frames |
-| **Memory** | 0-10 frames | 1 | Frames a particle can disappear |
+| **Min Trajectory Length** | 1-1000 frames | 20 | Filter for minimum track duration |
+| **Max Search Range** | ≥1 px | 15 | Maximum distance between frames |
+| **Memory** | 0-5 frames | 1 | Frames a particle can disappear |
 | **Use 3D Coordinates** | Boolean | True | Include Z dimension in linking |
 
 #### Display Parameters (Tracking Tab)
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Min Intensity Percentile** | 0-50% | 1.0% | Lower display threshold for tracking visualization |
+| **Min Intensity Percentile** | 0-90% | 0.05% | Lower display threshold for tracking visualization |
 | **Max Intensity Percentile** | 90-100% | 99.95% | Upper display threshold for tracking visualization |
 
-For algorithm implementation details, see [API Reference](api_reference.md#tracking-pipeline-classes).
+For algorithm implementation details, see [API Reference](api_reference.md#particletracking).
 
 ### Visualization Options
 
@@ -820,7 +758,7 @@ This approach ensures accurate size measurements across different imaging condit
 1. Select "psf_sigma" from the field dropdown menu (this provides the PSF width used to calculate spot size)
 2. Choose the channel for analysis
 3. Set percentile ranges to filter outliers (default: 0-99.5%)
-4. Click "Plot Histogram" to generate the distribution
+4. Click "Plot" to generate the distribution
 
 ### Time Course Analysis
 
@@ -865,12 +803,15 @@ Where:
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| **Min Trajectory Length** | 10-500 frames | 25 | Minimum number of frames for trajectory inclusion |
-| **Max Lag Time** | 10-500 frames | 100 | Maximum time lag (τ) for correlation calculation |
-| **G(0) Points** | 2-20 points | 10 | Number of points used for G(0) extrapolation |
-| **Bootstrap Iterations** | 50-1000 | 100 | Number of resamples for error estimation |
-| **Outlier Threshold** | 2-6 MAD | 4 | Median absolute deviation threshold for outlier removal |
-| **Fit Method** | linear, exponential | exponential | Model for decorrelation time extraction |
+| **Fit Type** | Linear, Exponential | Linear | Model for decorrelation time extraction |
+| **Start Lag** | ≥0 frames | 0 | First lag index plotted and fitted |
+| **Fit Lag** | 1–1000 frames | 99 | Maximum lag index used for fitting |
+| **Max Lag Time** | 1–10000 frames | 200 | Maximum time lag (τ) displayed |
+| **Min % Data** | 0–100% | 80% | Minimum data completeness per trajectory |
+| **Decorrelation Threshold** | -0.5 to 1.0 | 0.01 | Threshold for decorrelation time extraction |
+| **Remove Outliers** | Boolean | True | Exclude outlier curves (API default: `MAD_THRESHOLD_FACTOR=6.0`) |
+| **Baseline Correction** | Boolean | True | Shift baseline offset in correlation curve |
+| **Multi-Tau** | Boolean | False | Logarithmically binned lags (`multi_tau_raw_points=20`, `multi_tau_bins_per_stage=12`) |
 
 #### Parameter Selection Guidelines
 
@@ -1048,8 +989,8 @@ The MSD tab provides tools for calculating diffusion coefficients from tracked p
 |-----------|-------|---------|-------------|
 | **Fit Points** | 2 to available tracked lags | 5 | Initial lag points shared by normal and anomalous fits; ≥4 are required for α/Kα |
 | **Mode** | 2D, 3D | Auto-detect | Dimensionality for diffusion calculation (D = slope/4 for 2D, slope/6 for 3D) |
-| **Max Lag Time** | 10-1000 frames | 100 | Maximum lag time for MSD calculation |
-| **Remove Drift** | Boolean | False | Subtract ensemble drift before MSD calculation |
+| **Max Lag Time** *(API only)* | 10–1000 frames | `None` (GUI) | `ParticleMotion` API option; not exposed as a widget in the MSD tab |
+| **Remove Drift** *(API only)* | Boolean | `False` | `ParticleMotion` API option; not exposed as a widget in the MSD tab |
 | **Log-Log Scale** | Boolean | False | Display MSD plot on logarithmic axes; does not refit the data |
 
 ### Parameter Selection Guidelines
@@ -1259,7 +1200,7 @@ Colocalization analysis determines whether particles detected in one channel (re
 
 **Display Options:**
 
-- **Crop Columns**: Grid layout for visualization (1-100, default: 50)
+- **Crop Columns**: Grid layout for visualization (`4–200`, default: `20`)
 - **Export Format**: PNG images, CSV data tables
 
 #### 4. Results Interpretation
@@ -1388,15 +1329,14 @@ This means a track that is colocalized in 50% of its frames will still appear as
 #### Workflow
 
 1. **Run Distance Colocalization**: Complete analysis in the Distance subtab
-2. **Click "Populate"**: Load results into the Verify Distance view
+2. **Click "Populate"**: Load results into the Verify Distance view (automatically sorted by minimum distance to threshold)
 3. **Review Thumbnails**: Each row shows a time-averaged crop of both channels
 4. **Adjust Classifications**: Check/uncheck based on visual inspection
-5. **Click "Sort"**: Orders spots by distance (closest to threshold first)
-6. **Export Data**: Save verified classifications
+5. **Export Data**: Save verified classifications
 
-#### Sorting Purpose
+#### Automatic Sorting
 
-The **Sort** button orders spots by their minimum distance to the threshold:
+Spots are automatically sorted by their minimum distance to the threshold on Populate:
 
 - Spots closest to the threshold (most uncertain) appear first
 - Enables efficient review of borderline cases

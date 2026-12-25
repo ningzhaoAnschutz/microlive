@@ -196,31 +196,27 @@ The Segmentation tab contains five sub-tabs: **Watershed**, **Cellpose**, **Manu
 ### Step 2: Watershed Sub-tab (Automated, no deep learning)
 
 1. Click the **"Watershed"** sub-tab
-2. Adjust the **Threshold Factor** slider (0.5–2.0; default 1.0)
+2. Adjust the **Threshold Factor** slider (`0.10–2.00`; default `1.00`)
    - Higher values = more conservative/smaller masks
-   - The slider updates the segmentation live as you drag
-3. Use the **Size** slider to expand (+) or shrink (−) the resulting mask in pixels
-4. Click **"Run Watershed"** to apply
-5. A cyan semi-transparent overlay with white contours shows the result
+   - The segmentation updates live automatically as you drag (no separate Run button)
+3. Use the **Size Adjust** slider (`-40` to `+40 px`) to expand (+) or shrink (−) the resulting mask
+4. A cyan semi-transparent overlay with white contours shows the result
 
 ### Step 3: Cellpose Sub-tab (Deep learning, recommended)
 
 1. Click the **"Cellpose"** sub-tab
-2. Set the expected cell **diameter in pixels** (read the pixel scale from the axis labels in the image panel)
+2. Set the expected cell **diameter in pixels** (read the pixel scale from the axis labels in the image panel; defaults `350` cyto / `60` nuclei)
 3. Choose **cytoplasm** and/or **nucleus** channels from the dropdowns
-4. Click **"Run Cellpose (Cyto)"** and/or **"Run Cellpose (Nuc)"**
-5. Click **"Synchronize"** to align cytosol and nucleus masks across cells
-   - Only cells with a matched nucleus inside the cytosol are kept
-6. Optionally enable **"Remove border cells"**, **"Remove unpaired cells"**, or **"Keep center cell only"**
+4. Click **"Segment Cytosol"** and/or **"Segment Nucleus"** — cytosol and nucleus masks are synchronized automatically
+5. Optionally enable **"Remove border cells"**, **"Remove unpaired cells"**, or **"Keep center cell only"**
 
 ### Step 4: Manual Sub-tab (Polygon drawing)
 
 1. Click the **"Manual"** sub-tab
-2. Click **"Manual Segmentation"** to enter polygon-draw mode
-3. Click points around the cell perimeter (clockwise or counter-clockwise)
+2. Click points around the cell perimeter (clockwise or counter-clockwise)
    - Points are connected automatically
-4. Click **"Finish Segmentation"** to close the polygon and generate a mask
-5. Click **"Clear Mask"** to start over if needed
+3. Click **"✓ Finish Polygon"** to close the polygon and generate a mask
+4. Click **"Clear Mask"** to start over if needed
 
 ### Step 5: Import Sub-tab (Load external mask)
 
@@ -265,9 +261,9 @@ Correct for photobleaching artifacts that affect quantitative fluorescence measu
 ### Step 1: Prerequisites Check
 
 1. **Ensure Requirements are Met**
-   - Must have segmentation mask from previous step
    - Time-series fluorescence data required
-   - Sufficient time points for fitting (>20 frames recommended)
+   - Sufficient time points (>20 frames recommended)
+   - Segmentation mask is optional for the default **`entire_image`** mode (required for `inside_cell`, `outside_cell`, and `use_circular_region`)
 
 ### Step 2: Photobleaching Analysis Setup
 
@@ -276,12 +272,13 @@ Correct for photobleaching artifacts that affect quantitative fluorescence measu
    - Review available parameters
 
 2. **Select Analysis Mode**
-   - **Inside Cell**: Use pixels within segmentation mask
-   - **Outside Cell**: Use background pixels outside mask
-   - **Circular Region**: Define custom circular analysis area
+   - **Entire Image (`entire_image`, default)**: Use all pixels (no mask required)
+   - **Inside Cell (`inside_cell`)**: Use pixels within segmentation mask
+   - **Outside Cell (`outside_cell`)**: Use background pixels outside mask
+   - **Circular Region (`use_circular_region`)**: Define custom circular analysis area
 
 3. **Configure Parameters**
-   - **Radius**: Size of analysis region (for circular mode)
+   - **Radius**: Size of analysis region (`10–100 px`, default `30`, for circular mode)
 
 ### Step 3: Execute Correction
 
@@ -304,9 +301,7 @@ Correct for photobleaching artifacts that affect quantitative fluorescence measu
    - Fit should capture the decay trend well
 
 2. **Adjust if Needed**
-   - Try different model types if fit is poor
-   - Adjust removed time points if early frames are problematic
-   - Consider different analysis regions
+   - Consider switching between `entire_image`, `inside_cell`, `outside_cell`, and `use_circular_region` (and adjusting the circular radius) if the fit is poor
 
 ### Step 5: Apply Corrected Data
 
@@ -342,7 +337,7 @@ Detect particles and link them into trajectories for dynamic analysis.
 2. **Configure Image Source**
    - Select "Original Image" or "Photobleaching Corrected"
    - Use corrected images for quantitative intensity measurements
-   - 2D projection checkbox controls Z-processing (default **on**, i.e. 3D detection is used unless you disable 2D)
+   - **Mode** toggle defaults to **2D** (maximum Z-projection); toggle it on to enable **3D** detection across Z-planes
 
 3. **Set Display Parameters**
    - Adjust "Min Int" and "Max Int" percentiles
@@ -361,7 +356,7 @@ Detect particles and link them into trajectories for dynamic analysis.
    - Red line shows current threshold on histogram
    - Aim for 3-5× background level
    - Balance sensitivity vs. false detections
-   - **Alternatively**: Click the **"Auto"** button for automated threshold detection using a hybrid approach that combines methods from Big-FISH and TrueSpot
+   - **Alternatively**: Click the **"Auto"** button for automated threshold detection using `AutoThreshold` (foreground-masked 2-pass clipped upper-MAD in LoG space)
    - **For inhibitor experiments**: Enable the **"Fixed"** button (next to Auto) to lock the threshold from frame 0 across all frames, preventing false detections when signal decreases over time
 
 ### Step 3: Detection Parameters
@@ -552,7 +547,7 @@ Generate histograms and statistical summaries of measured particle properties.
    - Helps exclude outliers and focus on main distribution
 
 2. **Generate Histogram**
-   - Click "Plot Histogram" to create distribution plot
+   - Click "Plot" to create distribution plot
    - 60 bins used by default
    - Statistics displayed: mean and median values
 
@@ -613,7 +608,7 @@ Analyze how particle properties change over time, revealing dynamic processes.
 ### Step 3: Generate Time Course
 
 1. **Execute Analysis**
-   - Click "Plot Time Course" button
+   - Click "Plot" button
    - Processing time depends on dataset size
    - Multiple traces may appear for different particles/conditions
 
@@ -691,11 +686,10 @@ Analyze temporal correlations in particle dynamics to extract kinetic informatio
    - **Fit Type**: Choose "Linear" or "Exponential"
    - **Index Max Lag for Plot**: Set range for visualization
    - **Index Max Lag for Fit**: Set range for curve fitting
-   - **Start Lag**: Usually set to 1 to exclude τ=0
+   - **Start Lag**: Defaults to `0` (increase to `1` to exclude `τ=0`)
 
 3. **Display Options**
    - **Min/Max Percentile**: Set plot range
-   - **Normalize**: Normalize correlation amplitude
    - **Baseline correction**: Remove systematic trends
 
 ### Step 5: Execute Correlation Analysis
@@ -727,7 +721,7 @@ Analyze temporal correlations in particle dynamics to extract kinetic informatio
    - Enable the **"Multi-Tau"** checkbox for logarithmically-spaced lag bins
    - Compresses long lag ranges into fewer points, improving signal-to-noise at long lags
    - Recommended when analyzing slow processes or very long trajectories
-   - Configure via **Multi-Tau Raw Points** and **Bins per Stage** parameters
+   - Uses default internal multi-tau binning (`20` raw points, `12` bins per stage)
 
 3. **Quality Assessment**
    - **Error bars**: Indicate statistical uncertainty
@@ -833,13 +827,6 @@ Quantify spatial relationships between particles in different channels using aut
    - High-resolution documentation of results
    - Includes colocalization percentage in title
 
-### Expected Results (Tutorial 10)
-
-- Quantitative colocalization percentage
-- Visual matrix showing analysis results
-- CSV file with detailed statistics
-- Publication-ready visualization
-
 > **Tip:** After running colocalization, an `is_colocalized` column is automatically added to your tracking DataFrame (`df_tracking`). When you export tracking data (from the Export tab or the Tracking tab's "Export DataFrame" button), each particle will carry its colocalization label alongside position and intensity data. If you perform manual verification, the exported labels reflect your verified classifications.
 
 ### Distance Sub-tab
@@ -847,8 +834,8 @@ Quantify spatial relationships between particles in different channels using aut
 The **Distance** sub-tab computes pairwise Euclidean distances between spots in two channels:
 
 1. Select source and target channels from the dropdowns
-2. Set the **distance threshold** (in nm) for colocalization calls
-3. Click **"Run Distance Colocalization"**
+2. Set the **distance threshold** in pixels (`0.5–20.0 px`, with live nm readout) for colocalization calls
+3. Click **"Run"**
 4. Use the frame slider and playback to review distance overlays frame by frame
 5. Click **"Export Data"** or **"Export Image"** for results
 
@@ -997,18 +984,24 @@ Organize and export all analysis results in a structured, documented format for 
 ### Step 3: Select Export Items
 
 1. **Review Available Exports**
-   - **Export Entire Image as OME-TIF**: Original data with metadata in tif format
+   - **Export Entire Image as OME-TIF**: Original data with metadata in tif format (unchecked by default)
    - **Export Displayed Image**: Current visualization
    - **Export Segmentation Image**: Segmentation overlay
    - **Export Mask as TIF**: Binary segmentation mask
+   - **Export Cellpose Masks**: Cellpose cytosol/nucleus masks
    - **Export Photobleaching Image**: Correction analysis plots
    - **Export Tracking Data**: Complete trajectory CSV
    - **Export Tracking Image**: Tracking visualization
-   - **Export Distribution Image**: Histogram analysis
+   - **Export MSD Data**: Per-trajectory MSD CSV
+   - **Export MSD Fit Summary**: Overall and per-cell MSD fit summary CSV
+   - **Export MSD Image**: MSD plot
+   - **Export Distributions Image**: Histogram analysis
    - **Export Time Course Image**: Temporal analysis plots
    - **Export Correlation Image**: Correlation analysis
    - **Export Colocalization Image**: Colocalization matrix
    - **Export Colocalization Data**: Colocalization CSV
+   - **Export Distance Coloc Image**: Distance colocalization visualization
+   - **Export Distance Coloc Data**: Distance colocalization CSV
    - **Export Manual Colocalization Image**: Manual verification
    - **Export Manual Colocalization Data**: Manual CSV
    - **Export Metadata File**: Complete analysis parameters
@@ -1023,7 +1016,7 @@ Organize and export all analysis results in a structured, documented format for 
 ### Step 4: Execute Batch Export
 
 1. **Choose Export Location**
-   - Click "Export Selected Items"
+   - Click "Export"
    - Select parent directory for export
    - Organized subfolder created automatically
 

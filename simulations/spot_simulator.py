@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import tifffile
 import yaml
-from scipy.ndimage import gaussian_filter
+from scipy import ndimage
 from scipy.stats import truncnorm
 
 
@@ -324,6 +324,8 @@ class SpotSimulator:
             
             if len(positions) < self.num_cells:
                 print(f"Warning: Only placed {len(positions)}/{self.num_cells} cells (couldn't fit more)")
+        else:
+            raise ValueError(f"Unsupported cell layout: {self.layout!r}")
         
         return positions
         
@@ -450,39 +452,6 @@ class SpotSimulator:
                 particle_id += 1
             
             
-    def _sample_position_inside_cell(self) -> np.ndarray:
-        """Sample random position inside cytosol OR nucleus (never background).
-        
-        Uses rejection sampling: generate random positions until one is inside cell.
-        
-        Returns:
-            Position array [z, y, x] in absolute image coordinates
-        """
-        # Determine which compartments are valid based on config
-        if self.particle_compartment == 'cytosol':
-            valid_mask = self.cytosol_mask & ~self.nucleus_mask
-        elif self.particle_compartment == 'nucleus':
-            valid_mask = self.nucleus_mask
-        else:  # 'both'
-            valid_mask = self.cell_mask
-        
-        # Get all valid positions
-        valid_positions = np.argwhere(valid_mask)
-        
-        if len(valid_positions) == 0:
-            raise ValueError("No valid positions inside cell. Check mask generation.")
-        
-        # Random selection with sub-pixel offset
-        idx = self.rng.integers(0, len(valid_positions))
-        z, y, x = valid_positions[idx]
-        
-        # Add sub-pixel offset for continuous positions
-        z_offset = self.rng.uniform(-0.5, 0.5)
-        y_offset = self.rng.uniform(-0.5, 0.5)
-        x_offset = self.rng.uniform(-0.5, 0.5)
-        
-        return np.array([z + z_offset, y + y_offset, x + x_offset], dtype=np.float64)
-    
     def _sample_position_inside_specific_cell(self, cell: CellRegion) -> np.ndarray:
         """Sample random position inside a specific cell's mask.
         
@@ -495,8 +464,6 @@ class SpotSimulator:
         Returns:
             Position array [z, y, x] in absolute image coordinates
         """
-        from scipy import ndimage
-        
         # Buffer zone in pixels (erode mask to keep particles away from boundary)
         buffer_px = 5
         
@@ -592,34 +559,6 @@ class SpotSimulator:
                 return cell
         return None
             
-    def _reflect_into_cell(
-        self, pos: np.ndarray, prev_pos: np.ndarray
-    ) -> np.ndarray:
-        """Ensure position stays inside any cell (for backwards compatibility)."""
-        # Clamp to image bounds
-        pos = np.clip(pos, [0, 0, 0], [s - 1 for s in self.shape])
-        
-        iz, iy, ix = int(pos[0]), int(pos[1]), int(pos[2])
-        
-        # Bounds check
-        if iz < 0 or iz >= self.shape[0] or iy < 0 or iy >= self.shape[1] or ix < 0 or ix >= self.shape[2]:
-            return prev_pos
-        
-        # Check if inside valid region based on confinement mode
-        if self.confinement_mode == 'cell':
-            valid = self.cell_mask[iz, iy, ix]
-        elif self.confinement_mode == 'cytosol':
-            valid = self.cytosol_mask[iz, iy, ix] and not self.nucleus_mask[iz, iy, ix]
-        elif self.confinement_mode == 'nucleus':
-            valid = self.nucleus_mask[iz, iy, ix]
-        else:  # 'none'
-            valid = True
-        
-        if valid:
-            return pos
-        else:
-            return prev_pos
-    
     def _reflect_into_specific_cell(
         self, pos: np.ndarray, prev_pos: np.ndarray, cell: CellRegion
     ) -> np.ndarray:
@@ -671,11 +610,6 @@ class SpotSimulator:
             return 'nucleus'
         elif self.cytosol_mask[iz, iy, ix]:
             return 'cytosol'
-        
-        # Edge case: position is technically outside mask but particle
-        # was spawned inside cell - check cell_mask as fallback
-        if self.cell_mask[iz, iy, ix]:
-            return 'cytosol'  # Default to cytosol if in cell but not nucleus
         
         return 'background'
     
@@ -1138,17 +1072,32 @@ class SpotSimulator:
             "Particle Statistics",
             "-" * 50,
             f"Total Particles: {len(self.particles)}",
-            f"Avg Birth Frame: {np.mean([p.birth_frame for p in self.particles]):.1f}",
-            f"Avg Trajectory Length: {np.mean([p.death_frame - p.birth_frame for p in self.particles]):.1f}",
-            f"Ch1 Colocalized: {sum(p.has_ch1_partner for p in self.particles)} ({100*sum(p.has_ch1_partner for p in self.particles)/len(self.particles):.0f}%)",
-            f"Ch2 Colocalized: {sum(p.has_ch2_partner for p in self.particles)} ({100*sum(p.has_ch2_partner for p in self.particles)/len(self.particles):.0f}%)",
+        ]
+        if self.particles:
+            n_particles = len(self.particles)
+            ch1_coloc = sum(p.has_ch1_partner for p in self.particles)
+            ch2_coloc = sum(p.has_ch2_partner for p in self.particles)
+            lines.extend([
+                f"Avg Birth Frame: {np.mean([p.birth_frame for p in self.particles]):.1f}",
+                f"Avg Trajectory Length: {np.mean([p.death_frame - p.birth_frame for p in self.particles]):.1f}",
+                f"Ch1 Colocalized: {ch1_coloc} ({100*ch1_coloc/n_particles:.0f}%)",
+                f"Ch2 Colocalized: {ch2_coloc} ({100*ch2_coloc/n_particles:.0f}%)",
+            ])
+        else:
+            lines.extend([
+                "Avg Birth Frame: N/A",
+                "Avg Trajectory Length: N/A",
+                "Ch1 Colocalized: 0 (N/A)",
+                "Ch2 Colocalized: 0 (N/A)",
+            ])
+        lines.extend([
             "",
             "Baseline Intensities",
             "-" * 50,
             f"Outside Cell: {self.baseline_outside}",
             f"Cytosol: {self.baseline_cytosol}",
             f"Nucleus: {self.baseline_nucleus}",
-        ]
+        ])
         
         with open(output_dir / 'simulation_metadata.txt', 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines))

@@ -6,33 +6,52 @@ To use, install MicroLive in development mode: pip install -e /path/to/microlive
 from microlive.imports import *
 
 import gzip
-import json
-import math
+import hashlib
 import urllib.request
 from collections import Counter
+from datetime import datetime, timezone
 
 from Bio.Data import CodonTable
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 from dna_features_viewer import GraphicFeature, GraphicRecord
-from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.animation import PillowWriter
 from numba import njit, types
 from numba.typed import List as TypedList
 from scipy.integrate import odeint
 from snapgene_reader import snapgene_file_to_seqrecord
 
-def download_human_genome_cds (human_genome_path):
-    if human_genome_path.exists() == False:
+def download_human_genome_cds(human_genome_path):
+    human_genome_path = Path(human_genome_path)
+    if not human_genome_path.exists():
         print("human_genome_path does not exist. Downloading...")
         human_genome_dir = human_genome_path.parent
         human_genome_dir.mkdir(parents=True, exist_ok=True)
-        url = ("ftp://ftp.ensembl.org/pub/release-108/fasta/"
-            "homo_sapiens/cds/Homo_sapiens.GRCh38.cds.all.fa.gz" )
+        url = (
+            "ftp://ftp.ensembl.org/pub/release-108/fasta/"
+            "homo_sapiens/cds/Homo_sapiens.GRCh38.cds.all.fa.gz"
+        )
         gz_path = human_genome_dir / (human_genome_path.name + ".gz")
-        urllib.request.urlretrieve(url, gz_path)
-        with gzip.open(gz_path, "rb") as f_in, open(human_genome_path, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
-        gz_path.unlink()
+        try:
+            urllib.request.urlretrieve(url, gz_path)
+            if not gz_path.exists() or gz_path.stat().st_size == 0:
+                raise RuntimeError(f"Downloaded empty archive from {url}")
+            with gzip.open(gz_path, "rb") as f_in, open(human_genome_path, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            if human_genome_path.stat().st_size == 0:
+                raise RuntimeError(f"Extracted empty CDS file from {url}")
+            sha256 = hashlib.sha256(human_genome_path.read_bytes()).hexdigest()
+            print(
+                f"Downloaded {url} on {datetime.now(timezone.utc).isoformat()} "
+                f"(sha256={sha256})"
+            )
+        except Exception:
+            if human_genome_path.exists():
+                human_genome_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if gz_path.exists():
+                gz_path.unlink(missing_ok=True)
 
 
 
@@ -85,8 +104,7 @@ def simulate_missing_data(matrix1, matrix2=None, percentage_to_remove_data=0, re
     else:
         raise ValueError("Invalid replace_with argument. Use 'zeros' or 'nan'.")
     for i in range(num_rows):
-        #total_cols_to_remove = int(num_cols * (percentage_to_remove_data / 100))
-        # Randomly select columns to remove between 20% of the percentage_to_remove_data
+        # Randomly select percentage of columns to remove in [0.5x, 1.5x)
         rand_percentage_to_remove_data = np.random.randint(int(0.5*percentage_to_remove_data), int(1.5*percentage_to_remove_data))
         total_cols_to_remove = int(num_cols * (rand_percentage_to_remove_data / 100))
         total_cols_to_remove = min(total_cols_to_remove, num_cols)  # Ensure not removing more columns than available
@@ -210,29 +228,38 @@ for aa, codons in synonymous_codons.items():
         codon_to_aa[rna_c] = aa
 
 
-def deoptimize_sequence(sequence):
-    """
-    Deoptimizes an RNA sequence by replacing each codon with the
-    least-frequent synonymous codon.
-    """
-    seq = sequence.upper().replace('T', 'U')  # work in RNA
+def _substitute_synonymous_codons(sequence, selector):
+    """Replace each codon using `selector(syns, key=...)` on synonymous RNA codons."""
+    seq_rna = sequence.upper().replace('T', 'U')
     out = []
-    for i in range(0, len(seq), 3):
-        cod = seq[i:i+3]
+    for i in range(0, len(seq_rna), 3):
+        cod = seq_rna[i:i+3]
         aa = codon_to_aa.get(cod)
         if aa:
-            # get synonyms (also normalized to RNA) that we actually have frequencies for
-            syns = [c.replace('T','U') for c in synonymous_codons[aa]
-                    if c.replace('T','U') in codon_frequency_dict]
+            syns = [
+                c.replace('T', 'U') for c in synonymous_codons[aa]
+                if c.replace('T', 'U') in codon_frequency_dict
+            ]
             if syns:
-                # pick the least-frequent one
-                min_codon = min(syns, key=lambda x: codon_frequency_dict[x])
-                out.append(min_codon)
+                out.append(selector(syns, key=lambda x: codon_frequency_dict[x]))
                 continue
-        # fallback: either non-standard codon or no synonyms → leave as-is
         out.append(cod)
-    # if you want DNA output, convert U→T here:
     return ''.join(out).replace('U', 'T')
+
+
+def deoptimize_sequence(sequence):
+    """
+    Deoptimizes an RNA (or DNA) coding sequence by replacing each codon with the
+    least-frequent synonymous codon.
+
+    Args:
+        sequence (str): Input DNA/RNA sequence.
+
+    Returns:
+        str: Deoptimized sequence in DNA alphabet (T).
+    """
+    return _substitute_synonymous_codons(sequence, min)
+
 
 def optimize_sequence(sequence):
     """
@@ -241,38 +268,15 @@ def optimize_sequence(sequence):
 
     Args:
         sequence (str): Input DNA/RNA sequence.
-        codon_frequency_dict (dict): Mapping RNA codon -> frequency.
-        synonymous_codons (dict): AA -> list of codons (T/U mixed).
 
     Returns:
         str: Optimized sequence in DNA alphabet (T).
     """
-    # normalize to RNA
-    seq_rna = sequence.upper().replace('T', 'U')
-    out = []
-    for i in range(0, len(seq_rna), 3):
-        cod = seq_rna[i:i+3]
-        aa = codon_to_aa.get(cod)
-        if aa:
-            # gather synonyms in RNA form that we have frequencies for
-            syns = [
-                syn.replace('T','U')
-                for syn in synonymous_codons[aa]
-                if syn.replace('T','U') in codon_frequency_dict
-            ]
-            if syns:
-                # pick the most-used one
-                best = max(syns, key=lambda x: codon_frequency_dict[x])
-                out.append(best)
-                continue
-        # fallback: emit original codon
-        out.append(cod)
-    # convert back to DNA for output
-    return ''.join(out).replace('U', 'T')
+    return _substitute_synonymous_codons(sequence, max)
 
 
 
-def compute_CAI(sequence):
+def compute_CAI(sequence, skip_start=True):
     """
     Matches BioPython's calculation method.
     Exclude Met (ATG) and Trp (TGG) which have only one codon.
@@ -284,8 +288,8 @@ def compute_CAI(sequence):
     SINGLE_CODON_AA = {'ATG', 'TGG'}  # Met and Trp - only one codon each
     valid_weights = []
     for i, codon in enumerate(codons):
-        # Skip first codon (start)
-        if i == 0:
+        # Skip first codon (start) when requested
+        if skip_start and i == 0:
             continue
         if codon in STOP_CODONS:
             continue
@@ -329,12 +333,9 @@ def sliding_window_cai(sequence, window_size=30, step=1):
         start_nt = start_codon * 3
         end_nt = (start_codon + window_size) * 3
         window_seq = sequence[start_nt:end_nt]
-        try:
-            cai = compute_CAI(window_seq)
-            positions.append(start_codon + window_size / 2)  # center of window
-            cai_values.append(cai)
-        except Exception:
-            continue
+        cai = compute_CAI(window_seq, skip_start=(start_codon == 0))
+        positions.append(start_codon + window_size / 2)  # center of window
+        cai_values.append(cai)
     return np.array(positions), np.array(cai_values)
 
 
@@ -360,7 +361,7 @@ def plot_sliding_window_cai(
     sequence_names : list of str
         Names for each sequence
     window_size : int
-        Window size in codons (default: 30 codons = 90 bp)
+        Window size in codons (default: 20 codons = 60 bp)
     step : int
         Step size in codons (default: 1)
     figsize : tuple
@@ -632,13 +633,12 @@ def calculate_codon_elongation_rates( rna, global_elongation_rate=10,remove_last
     Args:
         rna (str): RNA sequence.
         global_elongation_rate (float): The baseline elongation rate to adjust based on codon frequency.
-        codon_frequency_dict (dict): A dictionary mapping codons to their frequency values.
+        remove_last_stop_codon (bool): Whether to drop the trailing stop codon rate.
 
     Returns:
         np.array: An array of elongation rates for each codon in the RNA sequence.
     """
     stop_codons = ['UAA', 'UAG', 'UGA']
-    #average_codon_velocity = np.mean(list(codon_frequency_dict.values()))
     average_codon_frequency = np.mean([freq for codon, freq in codon_frequency_dict.items() if codon not in stop_codons])
     codon_frequency_in_gene = np.array([codon_frequency_dict[rna[i:i+3]] for i in range(0, len(rna), 3)])
     codon_frequency_normalized = codon_frequency_in_gene / average_codon_frequency
@@ -649,56 +649,39 @@ def calculate_codon_elongation_rates( rna, global_elongation_rate=10,remove_last
 
 # The codon elongation rate should be calculated using the formal definition using the codon usage frequency for each type of aminoacid.
 
-"""
-Codon Usage by Etsuko N. Moriyama
-
-The codon adaptation index (CAI) estimates the extent of
-bias toward codons that are known to be favored in highly ex-
-pressed genes (Sharp and Li, 1987a). A “relative adaptedness”
-value, wi, for codon i is calculated from its relative frequency
-of use in a species-specific reference set of very highly ex-
-pressed genes.
-where RSCUmax and X
-max are the RSCU and X values for the
-most frequently used codon for an amino acid. The CAI for a
-gene is then defined as the geometric mean of w values for co-
-dons in that gene:
-
-where L is the number of codons in the gene excluding methionine, tryptophan, and stop codons. The CAI ranges from 0
-for no bias (all synonymous codons are used equally) to 1 for the strongest bias (only optimal codons are used).
-
-"""
+# Codon Usage by Etsuko N. Moriyama
+#
+# The codon adaptation index (CAI) estimates the extent of bias toward codons
+# favored in highly expressed genes (Sharp and Li, 1987a). A "relative
+# adaptedness" value, w_i, for codon i is calculated from its relative usage
+# in a reference set of highly expressed genes: w_i = RSCU_i / RSCU_max = X_i / X_max.
+# CAI is the geometric mean of w values across codons in the gene (excluding Met,
+# Trp, and stop codons), ranging from 0 (no bias) to 1 (strongest bias).
 
 
 
 def read_sequence(seq, min_protein_length=20, TAG='YPYDVPDYA', PAUSE_SEQUENCE=None):
     """
-    Reads a DNA sequence, translates it to protein, searches for ORFs, TAG sequences, and calculates codon elongation rates.
+    Reads a DNA sequence, translates it to protein, searches for ORFs, TAG sequences, and optional pause motifs.
 
     Args:
-        seq (str or pathlib.PurePath): DNA sequence or path to a file containing the DNA sequence.
+        seq (str or pathlib.PurePath): DNA sequence or path to a SnapGene file.
         min_protein_length (int): Minimum length of protein for ORFs to be considered.
         TAG (str or list): TAG sequence(s) to find within the protein.
-        global_elongation_rate (float): Baseline global elongation rate for codon usage calculations.
-        codon_frequency_dict (dict): Codon frequency dictionary for elongation rate calculations.
+        PAUSE_SEQUENCE (str or None): Optional pause motif to locate.
 
     Returns:
-        tuple: Tuple containing:
-               - protein sequence (str),
-               - RNA sequence (str),
-               - DNA sequence (str),
-               - list of TAG indices (list),
-               - codon elongation rates (np.array).
+        tuple: 7-tuple containing (protein, rna, dna, indexes_tags, index_pauses, seqrecord, graphic_features).
     """
     # Ensure seqrecord exists for both string and file input
     if isinstance(seq, str):
-        # Build a SeqRecord directly from the input string
         seq = Seq(seq)
         seqrecord = SeqRecord(seq, id="input_sequence")
     elif isinstance(seq, pathlib.PurePath):
-        # Read a SeqRecord from file
         seqrecord = snapgene_file_to_seqrecord(seq)
         seq = Seq(str(seqrecord.seq))
+    else:
+        raise TypeError(f"Unsupported seq type: {type(seq).__name__}. Expected str or pathlib.PurePath.")
     orfs = []
     graphic_features = convert_features(seqrecord)
     # Check both strands and three frames each
@@ -723,21 +706,25 @@ def read_sequence(seq, min_protein_length=20, TAG='YPYDVPDYA', PAUSE_SEQUENCE=No
         orfs = [(orf, dna) for orf, dna in orfs if TAG[0] in orf]
     else:
         orfs = [(orf, dna) for orf, dna in orfs if TAG in orf]
-    # return two variables the protein and the dna sequence
-    protein, dna = orfs[0] if orfs else (None, None)
+    if not orfs:
+        raise ValueError(f"No ORF of length >= {min_protein_length} containing requested TAG {TAG!r} was found.")
+    protein, dna = orfs[0]
     rna = dna.upper().replace('T', 'U')
 
     # if TAG is a list of tags calculate the indexes of the tags for each tag
     if isinstance(TAG, list):
         indexes_tags = [find_TAG_location(protein, TAG=tag) for tag in TAG]
+        if not any(indexes_tags):
+            print(f'No matching tag found in the protein sequence for {TAG!r}.')
     else:
         indexes_tags = find_TAG_location(protein, TAG=TAG)
-    if not indexes_tags:
-        print('No HA tag found in the protein sequence.')
+        if not indexes_tags:
+            print(f'No matching tag found in the protein sequence for {TAG!r}.')
 
     # detect if pause sequences are in the protein sequence
     if PAUSE_SEQUENCE:
-        index_pauses = find_TAG_location(protein, PAUSE_SEQUENCE)[0]
+        pause_hits = find_TAG_location(protein, PAUSE_SEQUENCE)
+        index_pauses = pause_hits[0] if pause_hits else None
     else:
         index_pauses = None
 
@@ -766,7 +753,9 @@ def create_probe_vector(tag_positions, gene_length, efficiency=1):
 
 
 
-def read_gene_sequence_return_probes(gene_sequence, min_protein_length=50, list_tag_sequences=[HA_TAG]):
+def read_gene_sequence_return_probes(gene_sequence, min_protein_length=50, list_tag_sequences=None):
+    if list_tag_sequences is None:
+        list_tag_sequences = [HA_TAG]
     protein, rna, _, indexes_tags, *_ = read_sequence(seq=gene_sequence, min_protein_length=min_protein_length, TAG=list_tag_sequences)
     gene_length = len(protein)+1
     tag_positions_first_probe_vector = indexes_tags[0]
@@ -818,21 +807,21 @@ def get_feature_color(feature_type: str, qualifiers) -> str:
     return color_dict.get(feature_type.lower(), '#cccccc')  # Default to gray
 
 # Function to convert features
-def convert_features(seq_record: SeqRecord) -> List[GraphicFeature]:
+def convert_features(seq_record: SeqRecord, list_no_plot=None) -> List[GraphicFeature]:
     graphic_features = []
+    if list_no_plot is None:
+        list_no_plot = ['G67A']
     for feature in seq_record.features:
         feature_type = feature.type.lower()
-        list_no_plot = ['G67A']
-        if feature_type in ['rep_origin', 'cds', 'promoter']: 
-            #if feature.qualifiers['label'] in list_no_plot: # and feature.qualifiers['label'] not in list_no_plot:
-            if all(sub not in feature.qualifiers['label'] for sub in list_no_plot):
+        if feature_type in ['rep_origin', 'cds', 'promoter']:
+            raw_label = feature.qualifiers.get('label', [feature_type])
+            label_str = ' '.join(raw_label) if isinstance(raw_label, list) else str(raw_label)
+            if all(sub not in label_str for sub in list_no_plot):
                 start = int(feature.location.start)
                 end = int(feature.location.end)
                 strand = feature.location.strand
                 qualifiers = feature.qualifiers
-                # Get a descriptive label
-                label =  qualifiers['label'] # get_label_from_qualifiers(qualifiers, feature_type)
-                # Get the feature color
+                label = raw_label
                 color = get_feature_color(feature_type, qualifiers)
                 # Create the GraphicFeature
                 graphic_feature = GraphicFeature(
@@ -1280,6 +1269,8 @@ def TASEP_SSA_numba(k, t_array, timePerturbationApplication, evaluatingInhibitor
                     if cumul >= r2:
                         break
                     i_rxn += 1
+                if i_rxn >= total_events:
+                    i_rxn = total_events - 1
                 r_type = reaction_type[i_rxn]
                 r_idx = reaction_index[i_rxn]
                 if r_type == 0:
@@ -1470,14 +1461,9 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
                 res['intensity_second_signal'] = None
             return res
 
-    try:
-        results = Parallel(n_jobs=n_jobs, batch_size=batch_size)(
-            delayed(run_single_simulation)(args) for args in args_list
-        )
-    except Exception:
-        results = Parallel(n_jobs=n_jobs, batch_size=batch_size)(
-            delayed(run_single_simulation)(args) for args in args_list
-        )
+    results = Parallel(n_jobs=n_jobs, batch_size=batch_size)(
+        delayed(run_single_simulation)(args) for args in args_list
+    )
 
     list_ribosome_trajectories = [r['ribosome_trajectories'] for r in results]
     list_occupancy_output = [r['occupancy_output'] for r in results]
@@ -1532,14 +1518,26 @@ def simulate_TASEP_SSA(ki, ke, gene_length, t_max, time_interval_in_seconds=1, n
 
 
 def plot_trajectories(matrix_intensity_first_signal_RT, intensity_vector_first_signal_ode, time_array, number_repetitions, plot_color = 'orangered'):
-    # --- Set fonts and background as before ---
-    plt.rcParams["font.family"] = "Arial"
-    plt.rcParams["figure.facecolor"] = "white"
-    plt.rcParams["axes.facecolor"] = "white"
-    plt.rcParams["axes.edgecolor"] = "black"
-    plt.rcParams["axes.labelcolor"] = "black"
-    plt.rcParams["xtick.color"] = "black"
-    plt.rcParams["ytick.color"] = "black"
+    rc_style = {
+        "font.family": "Arial",
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+        "axes.edgecolor": "black",
+        "axes.labelcolor": "black",
+        "xtick.color": "black",
+        "ytick.color": "black",
+    }
+    with plt.rc_context(rc_style):
+        _plot_trajectories_impl(
+            matrix_intensity_first_signal_RT,
+            intensity_vector_first_signal_ode,
+            time_array,
+            number_repetitions,
+            plot_color=plot_color,
+        )
+
+
+def _plot_trajectories_impl(matrix_intensity_first_signal_RT, intensity_vector_first_signal_ode, time_array, number_repetitions, plot_color = 'orangered'):
 
     # --- Determine the global intensity range from both datasets ---
     global_min = min(matrix_intensity_first_signal_RT.min(), intensity_vector_first_signal_ode.min())
@@ -1604,8 +1602,8 @@ def plot_trajectories(matrix_intensity_first_signal_RT, intensity_vector_first_s
 
 def plot_dual_signal_trajectories(matrix_intensity_first_signal_RT, matrix_intensity_second_signal_RT,
                                   time_array, trajectory_index=0,
-                                  colors=['forestgreen', 'indigo'],
-                                  labels=['Signal 1', 'Signal 2'], smooth_window=1,
+                                  colors=None,
+                                  labels=None, smooth_window=1,
                                    figsize=(12, 3),
                                    verbose=False,
                                   normalize=True):
@@ -1630,6 +1628,10 @@ def plot_dual_signal_trajectories(matrix_intensity_first_signal_RT, matrix_inten
         If True, normalize both signals from 0 to 1 (default: True)
     """
 
+    if colors is None:
+        colors = ['forestgreen', 'indigo']
+    if labels is None:
+        labels = ['Signal 1', 'Signal 2']
     # Validate trajectory index
     max_trajectories = matrix_intensity_first_signal_RT.shape[0]
     if trajectory_index >= max_trajectories:
@@ -1741,29 +1743,28 @@ def plot_RibosomeMovement(RibosomePositions, IntensityVector, probePositions, Se
     Parameters:
     - RibosomePositions: numpy array of shape (num_ribosomes, num_timepoints)
     - IntensityVector: numpy array of length num_timepoints
-    - time: numpy array of time points
-    - geneLength: length of the gene (scalar)
-    - fileNameGif: filename for the output GIF (without extension)
     - probePositions: numpy array of probe positions along the gene
-    - timePerturbationApplication: time when perturbation is applied
-    - color: color to use for plotting (e.g., 'blue')
+    - SecondIntensityVector: optional numpy array for a second signal
+    - second_probePositions: optional numpy array of second-signal probe positions
+    - fileNameGif: filename for the output GIF (without extension)
+    - color: color to use for the primary signal
+    - second_color: color to use for the secondary signal
     - FrameVelocity: frames per second (int)
+    - timePerturbationApplication: optional time when perturbation is applied
     """
     # Normalize IntensityVector
     time = np.arange(0, len(IntensityVector),1)
     geneLength = np.max(RibosomePositions)
-    IntensityVector = IntensityVector / np.max(IntensityVector)
+    max_int = np.max(IntensityVector)
+    IntensityVector = IntensityVector / max_int if max_int > 0 else IntensityVector
     if SecondIntensityVector is not None:
-        SecondIntensityVector = SecondIntensityVector / np.max(SecondIntensityVector)
+        max_sec = np.max(SecondIntensityVector)
+        SecondIntensityVector = SecondIntensityVector / max_sec if max_sec > 0 else SecondIntensityVector
     maxIntensity = 1
     Max_No_Ribosomes, num_timepoints = RibosomePositions.shape
 
 
     timePoints = len(time)
-    if geneLength > 1100:
-        pointSize = 4.5
-    else:
-        pointSize = 6
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 4), facecolor='black',gridspec_kw={'height_ratios': [0.6, 0.4]})
     fig.subplots_adjust(hspace=0.5)
@@ -2128,7 +2129,9 @@ def plot_ribosome_density(list_occupancy_output,
                 smooth_window = 40,):
     rib_matrix_codon_time = list_occupancy_output[selected_trajectory].T # Transpose to have codons on x-axis and time on y-axis
     ribosome_occupancy = np.sum(rib_matrix_codon_time, axis=0)
-    ribosome_occupancy /= np.sum(ribosome_occupancy)
+    occ_total = np.sum(ribosome_occupancy)
+    if occ_total > 0:
+        ribosome_occupancy /= occ_total
     plt.figure(figsize=figsize)
     if smooth_window > 1:
         ribosome_occupancy_smooth = pd.Series(ribosome_occupancy).rolling(window=smooth_window, min_periods=1, center=True).mean().to_numpy()

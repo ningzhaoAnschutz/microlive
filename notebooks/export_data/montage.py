@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-export_multichannel_montage.py
-==============================
+montage.py
+==========
 Library and CLI for exporting multi-channel microscopy movies as
 subplot montages (grayscale per channel + color merge).
 
 Can be used as:
   1. **Importable module** — from notebooks or scripts.
-  2. **CLI tool** — ``python export_multichannel_montage.py --help``
+  2. **CLI tool** — ``python montage.py --help``
   3. **Interactive viewer** — via ``launch_viewer()`` in Jupyter.
 
 Overlays (scale bar, timestamp) use image metadata matching the
@@ -27,32 +27,25 @@ import tifffile
 import cv2
 from scipy.ndimage import gaussian_filter
 
-# MicroLive imports
-try:
-    import microlive.microscopy as mi
-    from matplotlib_scalebar.scalebar import ScaleBar
-except ImportError as exc:
-    sys.exit(
-        f"Could not import MicroLive or matplotlib-scalebar: {exc}\n"
-        "Make sure the 'microlive' environment is activated."
-    )
-
-import matplotlib
-matplotlib.use("Agg")
+# MicroLive imports (fail loudly with ImportError, never sys.exit on import)
+import microlive.microscopy as mi
+from matplotlib_scalebar.scalebar import ScaleBar
 import matplotlib.pyplot as plt
-import matplotlib.figure
-import matplotlib.backends.backend_agg
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 
+# Optional Jupyter dependencies for interactive launch_viewer()
+try:
+    import ipywidgets as widgets
+    from IPython.display import display, clear_output
+except ImportError:
+    widgets = None
+    display = None
+    clear_output = None
+
 # ---------------------------------------------------------------------------
-# Logging
+# Logging (configured in main() to avoid import-time side effects)
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%H:%M:%S",
-)
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -314,10 +307,10 @@ def resolve_config(data: dict, channel_order=None, panel_titles=None):
     if channel_order is None:
         channel_order = list(range(C))
     else:
-        assert len(channel_order) == C, \
-            f"channel_order must have {C} entries, got {len(channel_order)}"
-        assert set(channel_order) == set(range(C)), \
-            f"channel_order must be a permutation of {list(range(C))}"
+        if len(channel_order) != C:
+            raise ValueError(f"channel_order must have {C} entries, got {len(channel_order)}")
+        if set(channel_order) != set(range(C)):
+            raise ValueError(f"channel_order must be a permutation of {list(range(C))}")
 
     n_panels = C + 1
 
@@ -328,8 +321,8 @@ def resolve_config(data: dict, channel_order=None, panel_titles=None):
         ]
         panel_titles.append("Merge")
     else:
-        assert len(panel_titles) == n_panels, \
-            f"panel_titles must have {n_panels} entries, got {len(panel_titles)}"
+        if len(panel_titles) != n_panels:
+            raise ValueError(f"panel_titles must have {n_panels} entries, got {len(panel_titles)}")
 
     print(f"Channel order : {channel_order}")
     print(f"Panel titles  : {panel_titles}")
@@ -340,8 +333,8 @@ def resolve_config(data: dict, channel_order=None, panel_titles=None):
 # Frame rendering
 # ---------------------------------------------------------------------------
 
-def _render_single_frame(maxz, t, Y, X, C, channel_order, colors,
-                         panel_titles, n_panels, ch_names, voxel_yx_nm,
+def _render_single_frame(maxz, t, channel_order, colors,
+                         panel_titles, n_panels, voxel_yx_nm,
                          time_interval, show_scalebar, show_timestamp,
                          min_pcts, max_pcts, sigma, low_sigma,
                          fig_w, fig_h, dpi, crop=None):
@@ -414,7 +407,6 @@ def _render_single_frame(maxz, t, Y, X, C, channel_order, colors,
     canvas.draw()
     buf = canvas.buffer_rgba()
     arr = np.asarray(buf)[:, :, :3].copy()
-    plt.close(fig)
     return arr
 
 
@@ -496,7 +488,7 @@ def export_montage_from_data(
     out_dir = Path(output_folder)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    lif_stem = _sanitize(Path(lif_path).name.split('.')[0])
+    lif_stem = _results_stem(Path(lif_path).name)
     s_name   = _sanitize(data['series_name'])
     base     = f"{lif_stem}_{s_name}_montage"
 
@@ -526,8 +518,8 @@ def export_montage_from_data(
         if t == 0 or t == T - 1 or (t + 1) % 10 == 0:
             print(f"  Frame {t + 1:>4d} / {T}")
         arr = _render_single_frame(
-            maxz, t, Y, X, C, channel_order, colors,
-            panel_titles, n_panels, ch_names, voxel_yx_nm,
+            maxz, t, channel_order, colors,
+            panel_titles, n_panels, voxel_yx_nm,
             time_interval, show_scalebar, show_timestamp,
             min_pcts, max_pcts, sigma, low_sigma,
             fig_w, fig_h, dpi, crop=crop)
@@ -539,6 +531,9 @@ def export_montage_from_data(
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
         writer = cv2.VideoWriter(str(avi_path), fourcc, fps,
                                  (w, h), isColor=True)
+        if not writer.isOpened():
+            writer.release()
+            raise RuntimeError(f"Could not open VideoWriter for {avi_path}")
         for frm in rendered:
             writer.write(cv2.cvtColor(frm, cv2.COLOR_RGB2BGR))
         writer.release()
@@ -640,11 +635,14 @@ def launch_viewer(data: dict, channel_order: list, panel_titles: list,
     dict
         Widget references (pass to :func:`export_from_viewer`).
     """
-    import ipywidgets as widgets
-    from IPython.display import display, clear_output
+    if widgets is None or display is None or clear_output is None:
+        raise ImportError(
+            "launch_viewer() requires ipywidgets and IPython. "
+            "Install them with: pip install ipywidgets ipython"
+        )
 
     T = data['T']
-    Y, X, C = data['Y'], data['X'], data['C']
+    C = data['C']
     maxz = data['maxz']
     ch_names = data['channel_names']
     voxel_yx_nm = data['voxel_yx_nm']
@@ -770,14 +768,14 @@ def launch_viewer(data: dict, channel_order: list, panel_titles: list,
                       bbox=dict(facecolor='black', alpha=0.7, pad=3,
                                 boxstyle='round,pad=0.3'))
 
-            if show_sb and voxel_yx_nm > 0:
+            if show_sb and voxel_yx_nm is not None and voxel_yx_nm > 0:
                 um_px = voxel_yx_nm / 1000.0
                 for ax in axes:
                     ax.add_artist(ScaleBar(
                         um_px, units='um', length_fraction=0.2,
                         location='lower right', box_color='black',
                         color='white', font_properties={'size': 10}))
-            if show_ts and time_interval > 0:
+            if show_ts and time_interval is not None and time_interval > 0:
                 ts = format_time_interval(
                     frame * time_interval, time_interval)
                 axes[0].text(5, 5, ts, color='white', fontsize=12,
@@ -786,6 +784,7 @@ def launch_viewer(data: dict, channel_order: list, panel_titles: list,
             fig.subplots_adjust(left=0.01, right=0.99, top=0.88,
                                 bottom=0.08, wspace=0.05)
             plt.show()
+            plt.close(fig)
 
     wd = {'frame': w_frame, 'sigma': w_sigma, 'low_sigma': w_low_sigma,
           'show_sb': w_scalebar, 'show_ts': w_timestamp}
@@ -896,8 +895,8 @@ def export_all_from_viewer(
     panel_width_inches: float = 3.0,
     show_timestamp: bool = False,
     show_scalebar: bool = False,
-    min_percentile: float = 0.1,
-    max_percentile: float = 99.9,
+    min_percentile: float | list[float] = 0.1,
+    max_percentile: float | list[float] = 99.9,
     sigma: float = 0.7,
     low_sigma: float = 0.15,
     crop=None,
@@ -974,18 +973,18 @@ def main():
 Examples
 --------
   # List all series:
-  python export_multichannel_montage.py \\
+  python montage.py \\
       --lif_path /path/to/file.lif --list_series
 
   # Export series 0, ch0=green, ch1=magenta:
-  python export_multichannel_montage.py \\
+  python montage.py \\
       --lif_path /path/to/file.lif \\
       --series 0 \\
       --colors Green Magenta \\
       --output_folder /path/to/output
 
   # Swap channel order and use custom titles:
-  python export_multichannel_montage.py \\
+  python montage.py \\
       --lif_path /path/to/file.lif \\
       --series 0 \\
       --colors Magenta Green \\
@@ -994,7 +993,7 @@ Examples
       --show_timestamp --show_scalebar
 
   # Export all series:
-  python export_multichannel_montage.py \\
+  python montage.py \\
       --lif_path /path/to/file.lif \\
       --series all \\
       --colors Green Magenta
@@ -1064,4 +1063,9 @@ Examples
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(levelname)-8s  %(message)s",
+        datefmt="%H:%M:%S",
+    )
     main()

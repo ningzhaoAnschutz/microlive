@@ -31,23 +31,14 @@ import argparse
 import sys
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any
+from typing import Dict
 
 import numpy as np
 import pandas as pd
-import tifffile
-
-# Silence matplotlib before import
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-plt.ioff()
 
 from helpers import (
     load_config,
     parse_metadata,
-    compute_cell_centroids,
-    match_cells_by_centroid,
     load_cell_matches,
     align_matches_to_tracking_ids,
     print_summary,
@@ -88,12 +79,12 @@ def photobleaching_duration_seconds(config: Dict) -> float:
 # TEST FUNCTIONS
 # =============================================================================
 
-def test_segmentation(gui_dir: Path, metadata: Dict, config: Dict) -> Dict:
+def test_segmentation(metadata: Dict, config: Dict) -> Dict:
     """
     TEST 1: Segmentation Verification
     
     Validates that the GUI correctly segmented the expected number of cells.
-    Checks that Cellpose detected 4 cells as configured in the simulation.
+    Checks that Cellpose detected the expected number of cells configured in the simulation.
     """
     expected_cells = config.get('cell_geometry', {}).get('num_cells', 4)
     cell_word = 'Cell' if expected_cells == 1 else 'Cells'
@@ -120,7 +111,7 @@ def test_segmentation(gui_dir: Path, metadata: Dict, config: Dict) -> Dict:
     }
 
 
-def test_spot_count_per_cell(gui_dir: Path, gt_dir: Path, config: Dict) -> Dict:
+def test_spot_count_per_cell(gui_dir: Path, gt_dir: Path) -> Dict:
     """
     TEST 2: Spot Count per Cell
     
@@ -365,9 +356,13 @@ def test_compartment_assignment(gui_dir: Path, gt_dir: Path) -> Dict:
                 matched += 1
                 gt_match = gt_frame.iloc[distances.argmin()]
                 
-                # Compare compartment
-                gui_is_nuc = gui_row.get('is_nuc', 0)
-                gt_is_nuc = gt_match.get('is_nuc', 0)
+                # Compare compartment (derive from 'compartment' text if 'is_nuc' is absent)
+                if 'is_nuc' in gui_row.index and pd.notna(gui_row['is_nuc']):
+                    gui_is_nuc = int(bool(gui_row['is_nuc']))
+                else:
+                    comp_val = str(gui_row.get('compartment', '')).strip().lower()
+                    gui_is_nuc = 1 if comp_val in ('nucleus', 'nuc') else 0
+                gt_is_nuc = int(bool(gt_match.get('is_nuc', 0)))
                 
                 if gui_is_nuc == gt_is_nuc:
                     correct_compartment += 1
@@ -417,7 +412,21 @@ def test_photobleaching(metadata: Dict, config: Dict) -> Dict:
     
     for ch in range(3):
         k_config = pb_cfg.get(f'ch{ch}_decay_rate', 0)
-        k_gui = metadata.get(f'k_ch{ch}', 0)
+        key = f'k_ch{ch}'
+        if key not in metadata or metadata[key] is None:
+            print(f"  | Ch{ch} | {k_config:.6f} | MISSING | - | - | - ❌ |")
+            all_pass = False
+            channel_results[ch] = {
+                'config': k_config,
+                'gui': None,
+                'retained_config': np.exp(-k_config * duration_seconds),
+                'retained_gui': None,
+                'error': None,
+                'passed': False,
+                'missing_key': key,
+            }
+            continue
+        k_gui = metadata[key]
 
         retained_config = np.exp(-k_config * duration_seconds)
         retained_gui = np.exp(-k_gui * duration_seconds)
@@ -471,7 +480,17 @@ def test_msd(metadata: Dict, config: Dict) -> Dict:
     frame_rate = config.get('simulation', {}).get('frame_rate_seconds', 5.0)
     
     D_config = D_px_per_frame * (voxel_yx)**2 / frame_rate / 1e6  # µm²/s
-    D_gui = metadata.get('D_um2_s', 0)
+    if 'D_um2_s' not in metadata or metadata['D_um2_s'] is None:
+        print(f"  Config D: {D_config:.6f} µm²/s")
+        print("  GUI D: MISSING ❌")
+        return {
+            'D_config': D_config,
+            'D_gui': None,
+            'error': None,
+            'passed': False,
+            'missing_key': 'D_um2_s',
+        }
+    D_gui = metadata['D_um2_s']
     
     print(f"  Config D: {D_config:.6f} µm²/s")
     print(f"  GUI D: {D_gui:.6f} µm²/s")
@@ -569,7 +588,7 @@ def test_colocalization(gui_dir: Path, gt_dir: Path, config: Dict) -> Dict:
     }
 
 
-def test_is_colocalized_tracking(gui_dir: Path, gt_dir: Path, config: Dict) -> Dict:
+def test_is_colocalized_tracking(gui_dir: Path, gt_dir: Path) -> Dict:
     """
     TEST 7: is_colocalized Tracking Column Validation
     
@@ -976,13 +995,13 @@ def main():
     # Run tests
     results = {}
     
-    results['Segmentation'] = test_segmentation(gui_dir, metadata, config)
-    results['Spot Count per Cell'] = test_spot_count_per_cell(gui_dir, gt_dir, config)
+    results['Segmentation'] = test_segmentation(metadata, config)
+    results['Spot Count per Cell'] = test_spot_count_per_cell(gui_dir, gt_dir)
     results['Compartment Assignment'] = test_compartment_assignment(gui_dir, gt_dir)
     results['Photobleaching'] = test_photobleaching(metadata, config)
     results['MSD'] = test_msd(metadata, config)
     results['Colocalization'] = test_colocalization(gui_dir, gt_dir, config)
-    results['is_colocalized Tracking'] = test_is_colocalized_tracking(gui_dir, gt_dir, config)
+    results['is_colocalized Tracking'] = test_is_colocalized_tracking(gui_dir, gt_dir)
     
     # Generate report
     generate_report(results, report_path, config)

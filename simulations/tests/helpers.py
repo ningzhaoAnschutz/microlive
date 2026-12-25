@@ -30,6 +30,8 @@ from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
+import tifffile
+import yaml
 
 
 # =============================================================================
@@ -45,7 +47,6 @@ def load_config(config_path: Path) -> Dict:
     Returns:
         Dictionary of configuration parameters.
     """
-    import yaml
     with open(config_path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)
 
@@ -199,8 +200,6 @@ def load_cell_matches(
         Tuple of (cell_matches, success, gui_centroids, gt_centroids).
         If masks are not found, returns ({}, False, {}, {}).
     """
-    import tifffile
-
     gui_mask_file = list(gui_dir.glob("cellpose_cytosol_*.tif"))
     gt_mask_file = gt_dir / "mask_cytosol.tif"
 

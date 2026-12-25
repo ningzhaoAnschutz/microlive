@@ -23,8 +23,8 @@ python run_test.py --sim-dir ../results_multicell --config ../config_multicell.y
 | Ground Truth Quality | <10% particles in background |
 | Colocalization | ≤25% error on Ch1/Ch2 rates |
 | Photobleaching | ≤0.10 retained intensity error |
-| Spot Detection | ≥80% true positive rate |
-| Position Accuracy | ≥50% recall or <5px mean error |
+| Spot Detection | ≥80% true positive rate, ≤2.5 px mean error, ≥2% precision |
+| Position Accuracy | ≥min_matches (≥10 or ≥1% GT), ≥50% precision, ≤5.0 px mean error |
 | Compartment Assignment | ≥75% nucleus/cytosol accuracy |
 | MSD Recovery | ≤50% error on D coefficient |
 | Colocalization Recovery | ≤25% error (ML-based) |
@@ -72,8 +72,8 @@ python run_test_gui.py \
 
 ```text
 tests/
-├── run_test.py         # Programmatic API test suite (1,760 lines)
-├── run_test_gui.py     # GUI export test suite (970 lines)
+├── run_test.py         # Programmatic API test suite
+├── run_test_gui.py     # GUI export test suite
 ├── helpers.py          # Shared utilities (config, cell matching, reporting)
 ├── __init__.py         # Package docstring
 ├── report.md           # Generated: API validation report

@@ -32,6 +32,7 @@ Author: Auto-generated from MicroLive export pipeline.
 import logging
 import os
 import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -80,7 +81,6 @@ def _relaunch_in_microlive_env_if_needed():
     if python_exe.is_file():
         print("Relaunching script using the microlive environment Python...\n")
         if platform.system() == 'Windows':
-            import subprocess
             raise SystemExit(subprocess.call([str(python_exe), *sys.argv]))
         os.execl(str(python_exe), str(python_exe), *sys.argv)
     print(f"Warning: microlive environment not found at {env_dir}.")
@@ -88,8 +88,13 @@ def _relaunch_in_microlive_env_if_needed():
     print('  Run: conda activate microlive && python -c "import sys; print(sys.prefix)"')
     print("  Then update the environment path or activate microlive before running.\n")
 
+if __name__ == "__main__":
+    _relaunch_in_microlive_env_if_needed()
+
 # Ensure export_lif_data is importable from the same directory
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_export_dir = str(Path(__file__).resolve().parent)
+if _export_dir not in sys.path:
+    sys.path.insert(0, _export_dir)
 
 import pandas as pd
 
@@ -99,11 +104,6 @@ from export_lif_data import _results_stem, _sanitize, export_avi, export_ome_tif
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    datefmt="%H:%M:%S",
-)
 log = logging.getLogger(__name__)
 
 # ============================================================
@@ -111,8 +111,7 @@ log = logging.getLogger(__name__)
 # ============================================================
 
 # Base directory containing all tag data
-# BASE_DIR = Path("/Volumes/LaCie/UTag_paper_data/Harringtonine")
-BASE_DIR = Path("/Volumes/LaCie/test_export/UTag")
+BASE_DIR = Path(os.environ.get("MICROLIVE_EXPORT_BASE_DIR", "/path/to/export_base_dir"))
 
 # Define each tag with its LIF folder, results folder, and rename prefix.
 TAG_CONFIGS = {
@@ -353,12 +352,18 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
                     "" if len(matching_results) == 1 else "s",
                 )
 
+                scene_ok = True
                 if not is_dry_run:
                     # Read the scene data
-                    image_stack = reader.read_scene(idx)  # (T, Z, Y, X, C)
+                    try:
+                        image_stack = reader.read_scene(idx)  # (T, Z, Y, X, C)
+                    except Exception as exc:
+                        log.error("      Failed to read scene %d (%s): %s", idx, stem, exc)
+                        scene_ok = False
+                        image_stack = None
 
                     # Export TIF
-                    if should_export_tif:
+                    if scene_ok and should_export_tif:
                         tif_dir = output_dir / "tif"
                         tif_dir.mkdir(parents=True, exist_ok=True)
                         tif_suffix = "_maxZ" if should_max_project else ""
@@ -377,9 +382,10 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
                             )
                         except Exception as exc:
                             log.error("      TIF export failed: %s", exc)
+                            scene_ok = False
 
                     # Export AVI
-                    if should_export_video:
+                    if scene_ok and should_export_video:
                         avi_dir = output_dir / "avi"
                         avi_dir.mkdir(parents=True, exist_ok=True)
                         avi_name = f"{new_base}.avi"
@@ -394,6 +400,11 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
                             )
                         except Exception as exc:
                             log.error("      AVI export failed: %s", exc)
+                            scene_ok = False
+
+                if not scene_ok:
+                    skipped_count += 1
+                    continue
 
                 manifest_records.append({
                     'Seq': sequence_counter,
@@ -431,7 +442,9 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
         if not is_dry_run:
             output_dir.mkdir(parents=True, exist_ok=True)
             manifest_path = output_dir / "export_manifest.csv"
-            manifest_df.to_csv(manifest_path, index=False)
+            tmp_manifest = manifest_path.with_suffix(".csv.tmp")
+            manifest_df.to_csv(tmp_manifest, index=False)
+            tmp_manifest.replace(manifest_path)
             log.info("  Manifest saved to: %s", manifest_path)
 
     log.info("-" * 60)
@@ -444,6 +457,11 @@ def _process_tag(tag_name, config, output_base_dir, start_index, zero_pad,
 
 def main():
     """Run all configured filtered LIF exports."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(levelname)-8s  %(message)s",
+        datefmt="%H:%M:%S",
+    )
     print("=" * 70)
     print("  Filtered LIF Export & Sequential Rename")
     print(f"  Dry Run: {DRY_RUN}")
@@ -500,5 +518,4 @@ def main():
 
 
 if __name__ == "__main__":
-    _relaunch_in_microlive_env_if_needed()
     main()

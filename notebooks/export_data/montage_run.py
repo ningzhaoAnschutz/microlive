@@ -7,11 +7,14 @@
 # **Workflow:** run each cell top-to-bottom.
 
 # %%
+import os
 import sys
 from pathlib import Path
 
-# Ensure montage.py is importable from the same directory
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Ensure montage.py is importable from the same directory (Jupyter-safe)
+_script_dir = str(Path(__file__).resolve().parent) if "__file__" in globals() else str(Path.cwd())
+if _script_dir not in sys.path:
+    sys.path.insert(0, _script_dir)
 from montage import (
     read_lif_metadata, print_series_table, load_series,
     resolve_config, launch_viewer, export_from_viewer,
@@ -23,7 +26,7 @@ from montage import (
 # ## 1. LIF File Path
 
 # %%
-lif_path = "/Volumes/LaCie/Final coTFT LIF Files/20250827 pRS032_012_JF646 6hr Tfx.lif"
+lif_path = os.environ.get("MICROLIVE_LIF_PATH", "/path/to/your/experiment.lif")
 
 meta = read_lif_metadata(lif_path)
 print_series_table(meta, lif_path)
@@ -35,7 +38,7 @@ print_series_table(meta, lif_path)
 # Set `SERIES_INDEX` to a number to load one series, or `None` to
 # batch-export **all** series (skips the interactive viewer).
 
-# %%[100, 400, 50, 350]
+# %%
 SERIES_INDEX  = None               # ← series index, or None = all series
 channel_order = None            # ← None = natural, or e.g. [1, 0]
 panel_titles  = ["Folding Spots", "Nascent Chain Spots", "Merge"]  # ← None = metadata names
@@ -72,10 +75,9 @@ else:
 # %% [markdown]
 # ---
 # ## 4. Export
-# Uses the current widget settings (colors, sigma, percentiles, overlays).
-#
-# When `SERIES_INDEX = None`, exports all series with the default
-# settings specified below.
+# In single-series mode (`SERIES_INDEX` is set), the flags and percentiles
+# below override the widget values before exporting.
+# When `SERIES_INDEX = None`, exports all series with these settings.
 
 # %%
 OUTPUT_FOLDER      = str(Path(lif_path).parent / "montage_export")
@@ -98,10 +100,16 @@ if SERIES_INDEX is not None:
     wdg['w_scalebar'].value  = SHOW_SCALEBAR
     wdg['w_timestamp'].value = SHOW_TIMESTAMP
     # Override per-channel percentile widgets
-    _min_list = (MIN_PERCENTILE if isinstance(MIN_PERCENTILE, list)
-                 else [MIN_PERCENTILE] * len(wdg['w_min_pcts']))
-    _max_list = (MAX_PERCENTILE if isinstance(MAX_PERCENTILE, list)
-                 else [MAX_PERCENTILE] * len(wdg['w_max_pcts']))
+    _min_list = (
+        [float(MIN_PERCENTILE)] * len(wdg['w_min_pcts'])
+        if isinstance(MIN_PERCENTILE, (int, float))
+        else list(MIN_PERCENTILE)
+    )
+    _max_list = (
+        [float(MAX_PERCENTILE)] * len(wdg['w_max_pcts'])
+        if isinstance(MAX_PERCENTILE, (int, float))
+        else list(MAX_PERCENTILE)
+    )
     for w, v in zip(wdg['w_min_pcts'], _min_list):
         w.value = v
     for w, v in zip(wdg['w_max_pcts'], _max_list):
