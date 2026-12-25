@@ -2785,6 +2785,111 @@ def test_audit_8917da0_gui_regressions(design_window):
     win.distance_coloc_results = None
 
 
+def test_wave1_gui_msd_non_zero_channel(design_window):
+    """BUG-01: calculate_msd_from_gui succeeds on tracking channel != 0 (spot_type=1)."""
+    win = design_window
+    win.image_stack = np.zeros((10, 1, 32, 32, 2), dtype=np.uint16)
+    win.total_frames = 10
+    win.voxel_yx_nm = 130.0
+    win.time_interval_value = 1.0
+    win.use_maximum_projection = True
+    win.df_tracking = pd.DataFrame([
+        {
+            "frame": f,
+            "particle": 0,
+            "unique_particle": "1_1_0",
+            "cell_id": 1,
+            "spot_type": 1,
+            "x": 10.0 + 0.5 * f,
+            "y": 10.0 + 0.3 * f,
+            "z": 0,
+        }
+        for f in range(10)
+    ])
+    win.msd_tracking_channel_combo.clear()
+    win.msd_tracking_channel_combo.addItem("Ch 1", 1)
+    win.msd_tracking_channel_combo.setCurrentIndex(0)
+    critical_calls = []
+    with patch.object(QMessageBox, "critical", lambda *a, **k: critical_calls.append(a)):
+        win.calculate_msd_from_gui()
+    assert not critical_calls
+    assert win.tracking_D_um2_s is not None and win.tracking_D_um2_s > 0
+
+
+def test_wave3_gui_cellpose_cache_invalidation_export_and_flag_color(design_window, tmp_path):
+    """Wave 3 GUI regressions: cellpose cache, mask invalidation, tracked_channels list, flag_color, export errors."""
+    win = design_window
+    warnings_seen = []
+    infos_seen = []
+    with (
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: warnings_seen.append(a[1] if len(a) > 1 else "")),
+        patch.object(QMessageBox, "information", lambda *a, **k: infos_seen.append(a[1] if len(a) > 1 else "")),
+    ):
+        # 1. _run_cellpose_compartment updates _original_cellpose_masks_cyto on Run 2
+        win.image_stack = np.zeros((3, 1, 32, 32, 1), dtype=np.uint16)
+        m1 = np.zeros((32, 32), dtype=np.uint16)
+        m1[4:12, 4:12] = 1
+        m2 = np.zeros((32, 32), dtype=np.uint16)
+        m2[16:28, 16:28] = 1
+        m2[2:8, 20:28] = 2
+        win._original_cellpose_masks_cyto = m1.copy()
+        win.msd_data = {"dummy": 1}
+        win.tracking_D_um2_s = 0.42
+        with patch.object(mi.CellSegmentation, "calculate_masks", return_value=(m2.copy(), None, None)):
+            win._run_cellpose_compartment("cyto")
+        assert np.array_equal(win._original_cellpose_masks_cyto, m2)
+        # 2. synchronize_and_plot_cellpose cleared stale MSD state
+        assert win.msd_data is None
+        assert win.tracking_D_um2_s is None
+
+        # 3. tracked_channels list cleanup on post-tracking failure
+        win.tracked_channels = [0, 1]
+        win.multi_channel_tracking_data = {1: pd.DataFrame([{"frame": 0, "particle": 0, "x": 1, "y": 1}])}
+        win._last_tracking_run_channel = 1
+        with patch.object(win, "plot_tracking"):
+            win.on_tracking_finished([pd.DataFrame([{"frame": 0, "x": 1, "y": 1}])])  # missing 'particle' raises
+        assert 1 not in win.tracked_channels
+
+        # 4. app.Plots.plot_matrix_pair_crops honors flag_color="lightblue"
+        mean_crop = np.full((11, 11, 2), 100.0, dtype=np.float32)
+        fig = plt.Figure()
+        captured_rgb = []
+        orig_imshow = plt.matplotlib.axes.Axes.imshow
+
+        def _spy_imshow(self, X, *a, **kw):
+            captured_rgb.append(np.asarray(X).copy())
+            return orig_imshow(self, X, *a, **kw)
+
+        with patch.object(plt.matplotlib.axes.Axes, "imshow", _spy_imshow):
+            gui_app.Plots(None).plot_matrix_pair_crops(
+                mean_crop=mean_crop, crop_size=11, flag_vector=[True],
+                selected_channels=(0, 1), number_columns=1, crop_spacing=0,
+                figure=fig, flag_color="lightblue",
+            )
+        assert captured_rgb
+        top_px = captured_rgb[0][0, 0]
+        assert not (top_px[0] == 255 and top_px[1] == 0 and top_px[2] == 0)
+        assert int(top_px[2]) > int(top_px[0])  # blue > red for lightblue
+
+        # 5. export_selected_items surfaces helper failures as "Export Completed With Errors"
+        win.deselect_all_exports()
+        for row in range(win.export_table.rowCount()):
+            item = win.export_table.item(row, 0)
+            if item and item.text() == "Export Displayed Image":
+                cb = win._export_checkbox_from_cell(win.export_table.cellWidget(row, 1))
+                cb.setChecked(True)
+                break
+        with (
+            patch.object(QFileDialog, "getExistingDirectory", return_value=str(tmp_path)),
+            patch.object(win.figure_display, "savefig", side_effect=OSError("disk full")),
+        ):
+            win.export_selected_items()
+        assert "Export Completed With Errors" in warnings_seen
+
+
+
+
 
 
 

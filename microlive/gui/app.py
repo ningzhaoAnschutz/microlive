@@ -184,8 +184,12 @@ def _ensure_dialog_extension(file_path, selected_filter="", default_ext=""):
 
 
 def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
-    """Write RGB/gray frames via OpenCV safely across Windows and macOS."""
-    height, width = frames[0].shape[:2]
+    """Write RGB/gray frames (list or streaming iterable) via OpenCV safely across Windows and macOS."""
+    frame_iter = iter(frames)
+    first_frame = next(frame_iter, None)
+    if first_frame is None:
+        return False
+    height, width = first_frame.shape[:2]
     pad_h, pad_w = height % 2, width % 2
     even_h, even_w = height + pad_h, width + pad_w
     native_path = os.fspath(Path(file_path))
@@ -210,7 +214,11 @@ def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
             candidate.release()
         if out is None:
             return False
-        for frame in frames:
+        def _iter_all_frames():
+            yield first_frame
+            yield from frame_iter
+
+        for frame in _iter_all_frames():
             if pad_h or pad_w:
                 pad_spec = ((0, pad_h), (0, pad_w), (0, 0)) if frame.ndim == 3 else ((0, pad_h), (0, pad_w))
                 frame = np.pad(frame, pad_spec, mode='edge')
@@ -404,9 +412,8 @@ class Plots:
                     combined_img = resize_image_to_target(combined_img, target_size)
                     combined_img_rgb = np.stack([combined_img, combined_img, combined_img], axis=-1)
                     if flag_vector is not None and flag_vector[idx]:
-                        combined_img_rgb[0:2, :, 0] = 255
-                        combined_img_rgb[0:2, :, 1] = 0
-                        combined_img_rgb[0:2, :, 2] = 0
+                        flag_rgb = (np.array(mcolors.to_rgb(flag_color)) * 255).astype(np.uint8)
+                        combined_img_rgb[0:2, :, :] = flag_rgb
                     start_y = row * total_crop_height + crop_spacing
                     end_y = start_y + single_crop_height
                     start_x = col * total_crop_width + crop_spacing
@@ -3350,6 +3357,7 @@ class MicroLiveGUI(QMainWindow):
         self.time_interval_value = dt_seconds
 
         self.source_image_stack = None
+        self.image_stack = None
         self.registered_image = None
         self.corrected_image = None
         self.segmentation_maxproj = None
@@ -3856,6 +3864,10 @@ class MicroLiveGUI(QMainWindow):
                 self._style_z_label(self.z_label_display, f"Z={value}")
         # No need to sync other sliders; just refresh the display
         self.current_frame = 0  # Reset to first frame for new Z selection
+        if hasattr(self, 'time_slider_display'):
+            self.time_slider_display.blockSignals(True)
+            self.time_slider_display.setValue(0)
+            self.time_slider_display.blockSignals(False)
         self.plot_image()
 
     def _clear_loaded_image_ui_state(self):
@@ -5217,6 +5229,7 @@ class MicroLiveGUI(QMainWindow):
             progress.setLabelText(message)
             QApplication.processEvents()
         
+        self._analysis_busy = True
         try:
             if confirm and self._has_registration_dependent_results():
                 reply = QMessageBox.question(
@@ -5266,6 +5279,7 @@ class MicroLiveGUI(QMainWindow):
             self.plot_tracking()
             QMessageBox.critical(self, "Registration Error", str(e))
         finally:
+            self._analysis_busy = False
             progress.close()
 
     def _has_registration_dependent_results(self):
@@ -5674,6 +5688,7 @@ class MicroLiveGUI(QMainWindow):
         self.corrected_image = None
         self.photobleaching_calculated = False
         self.reset_photobleaching_tab()
+        self._clear_all_tracking_data()
         self.reset_tracking_tab()
         
         # Clear polygon points (mask created)
@@ -5932,6 +5947,8 @@ class MicroLiveGUI(QMainWindow):
         slider_attr = 'cyto_size_slider' if is_cyto else 'nuc_size_slider'
         label_attr = 'cyto_size_label' if is_cyto else 'nuc_size_label'
 
+        progress = None
+        self._analysis_busy = True
         try:
             channel = self.segmentation_current_channel
             diameter = int(diameter_input.value())
@@ -5982,6 +5999,7 @@ class MicroLiveGUI(QMainWindow):
                 tyx_generator = mi.CellposeTimeSeries(**tyx_kwargs)
                 masks_cyto_tyx, masks_nuc_tyx = tyx_generator.calculate_tyx_masks()
                 progress.close()
+                progress = None
                 masks_tyx = masks_cyto_tyx if is_cyto else masks_nuc_tyx
 
                 if masks_tyx is not None:
@@ -6023,6 +6041,13 @@ class MicroLiveGUI(QMainWindow):
                 setattr(self, tyx_attr, None)
                 self.use_tyx_masks = False
 
+            orig_attr = '_original_cellpose_masks_cyto' if is_cyto else '_original_cellpose_masks_nuc'
+            orig_tyx_attr = '_original_cellpose_masks_cyto_tyx' if is_cyto else '_original_cellpose_masks_nuc_tyx'
+            new_mask_val = getattr(self, mask_attr)
+            new_tyx_val = getattr(self, tyx_attr)
+            setattr(self, orig_attr, new_mask_val.copy() if new_mask_val is not None else None)
+            setattr(self, orig_tyx_attr, new_tyx_val.copy() if new_tyx_val is not None else None)
+
             masks_to_check = getattr(self, mask_attr)
             if masks_to_check is None or np.max(masks_to_check) == 0:
                 QMessageBox.warning(
@@ -6053,6 +6078,10 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             traceback.print_exc()
             QMessageBox.critical(self, "Error", f"{noun_cap} segmentation failed: {str(e)}")
+        finally:
+            self._analysis_busy = False
+            if progress is not None:
+                progress.close()
 
     def run_cellpose_cyto(self):
         """Run Cellpose cytoplasm segmentation on the current image."""
@@ -6111,6 +6140,7 @@ class MicroLiveGUI(QMainWindow):
         self.plot_cellpose_results()
         # Reset dependent tabs since masks changed
         self.reset_photobleaching_tab()
+        self._clear_all_tracking_data()
         self.reset_tracking_tab()
 
     def clear_cellpose_masks(self):
@@ -6375,6 +6405,7 @@ class MicroLiveGUI(QMainWindow):
             self.plot_cellpose_results()
             if masks_synced:
                 self.reset_photobleaching_tab()
+                self._clear_all_tracking_data()
                 self.reset_tracking_tab()
             # Record Z-slice used: -3 indicates imported mask
             self.segmentation_z_used_for_mask = -3  # Special value for imported masks
@@ -10759,33 +10790,37 @@ class MicroLiveGUI(QMainWindow):
         self._sync_tracking_channel()
         
         # Run spot detection (no linking)
-        list_dataframes_trajectories, _ = mi.ParticleTracking(
-            image=image_to_use,
-            channels_spots=[self.current_channel],
-            masks=masks_complete,
-            masks_nuclei=masks_nuc,
-            masks_cytosol_no_nuclei=masks_cyto_no_nuc,
-            list_voxels=list_voxels,
-            memory=self.memory,
-            channels_cytosol=self.channels_cytosol,
-            channels_nucleus=self.channels_nucleus,
-            min_length_trajectory=self.min_length_trajectory,
-            threshold_for_spot_detection=threshold_value,
-            yx_spot_size_in_px=self.yx_spot_size_in_px,
-            z_spot_size_in_px=self.z_spot_size_in_px,
-            cluster_radius_nm=self.cluster_radius_nm,
-            maximum_spots_cluster=self.maximum_spots_cluster,
-            separate_clusters_and_spots=self.separate_clusters_and_spots,
-            maximum_range_search_pixels=self.maximum_range_search_pixels,
-            use_maximum_projection=self.use_maximum_projection,
-            use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
-            link_particles=False,
-            step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
-            fast_gaussian_fit=self.fast_gaussian_fit,
-            snr_method=self.snr_method,
-            use_fixed_threshold=self.use_fixed_threshold,
-        ).run()
-        progress.close()
+        self._analysis_busy = True
+        try:
+            list_dataframes_trajectories, _ = mi.ParticleTracking(
+                image=image_to_use,
+                channels_spots=[self.current_channel],
+                masks=masks_complete,
+                masks_nuclei=masks_nuc,
+                masks_cytosol_no_nuclei=masks_cyto_no_nuc,
+                list_voxels=list_voxels,
+                memory=self.memory,
+                channels_cytosol=self.channels_cytosol,
+                channels_nucleus=self.channels_nucleus,
+                min_length_trajectory=self.min_length_trajectory,
+                threshold_for_spot_detection=threshold_value,
+                yx_spot_size_in_px=self.yx_spot_size_in_px,
+                z_spot_size_in_px=self.z_spot_size_in_px,
+                cluster_radius_nm=self.cluster_radius_nm,
+                maximum_spots_cluster=self.maximum_spots_cluster,
+                separate_clusters_and_spots=self.separate_clusters_and_spots,
+                maximum_range_search_pixels=self.maximum_range_search_pixels,
+                use_maximum_projection=self.use_maximum_projection,
+                use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
+                link_particles=False,
+                step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
+                fast_gaussian_fit=self.fast_gaussian_fit,
+                snr_method=self.snr_method,
+                use_fixed_threshold=self.use_fixed_threshold,
+            ).run()
+        finally:
+            self._analysis_busy = False
+            progress.close()
         # Store detection results - detection now properly stores data for export
         if list_dataframes_trajectories:
             df_detected = pd.concat(list_dataframes_trajectories, ignore_index=True)
@@ -11667,6 +11702,7 @@ class MicroLiveGUI(QMainWindow):
             'photobleaching_applied_to_source': getattr(self, 'photobleaching_applied_to_source', None),
             'photobleaching_fit_parameters_source': getattr(self, 'photobleaching_fit_parameters_source', None),
         }
+        self._analysis_busy = True
         try:
             results = self.track_particles(image_to_use, masks_complete, masks_nuc, masks_cyto_no_nuc, parameters, self.use_maximum_projection)
             self.on_tracking_finished_with_progress(results, progress)
@@ -11674,8 +11710,10 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.critical(self, "Tracking Error", f"An error occurred while starting tracking:\n{str(e)}")
             self.tracking_button.setText("Tracking")
             self.tracking_button.setEnabled(True)
-            progress.close()
             return
+        finally:
+            self._analysis_busy = False
+            progress.close()
         if hasattr(self, 'random_mode_enabled') and self.random_mode_enabled:
             random_tracking = mi.ParticleTracking(
                 image=image_to_use,
@@ -11850,8 +11888,12 @@ class MicroLiveGUI(QMainWindow):
             mc_data = getattr(self, 'multi_channel_tracking_data', None)
             if isinstance(mc_data, dict) and failed_ch in mc_data:
                 del mc_data[failed_ch]
-            if isinstance(getattr(self, 'tracked_channels', None), set) and failed_ch in self.tracked_channels:
-                self.tracked_channels.discard(failed_ch)
+            tc = getattr(self, 'tracked_channels', None)
+            if isinstance(tc, set):
+                tc.discard(failed_ch)
+            elif isinstance(tc, list):
+                while failed_ch in tc:
+                    tc.remove(failed_ch)
             if isinstance(mc_data, dict) and mc_data:
                 self._rebuild_combined_tracking_dataframe()
             else:
@@ -13384,6 +13426,7 @@ class MicroLiveGUI(QMainWindow):
                 microns_per_pixel_z = float(z_val) / 1000.0
             
             # Create ParticleMotion instance
+            spot_type_val = int(tracking_ch) if (tracking_ch is not None and tracking_ch >= 0) else 0
             motion = mi.ParticleMotion(
                 trackpy_dataframe=df_to_analyze,
                 microns_per_pixel=microns_per_pixel,
@@ -13393,7 +13436,8 @@ class MicroLiveGUI(QMainWindow):
                 remove_drift=False,
                 max_fit_points=max_fit_points,
                 is_3d=is_3d,
-                microns_per_pixel_z=microns_per_pixel_z
+                microns_per_pixel_z=microns_per_pixel_z,
+                spot_type=spot_type_val,
             )
             
             # Calculate MSD
@@ -13734,6 +13778,11 @@ class MicroLiveGUI(QMainWindow):
             # Fit a pair-weighted ensemble MSD for the cell, using the same
             # estimator and calibration as the overall result.
             try:
+                cell_spot_type = (
+                    int(cell_df['spot_type'].iloc[0])
+                    if ('spot_type' in cell_df.columns and not cell_df.empty)
+                    else 0
+                )
                 cell_motion = mi.ParticleMotion(
                     trackpy_dataframe=cell_df,
                     microns_per_pixel=microns_per_pixel,
@@ -13744,6 +13793,7 @@ class MicroLiveGUI(QMainWindow):
                     max_fit_points=self.msd_fit_points_slider.value(),
                     is_3d=is_3d,
                     microns_per_pixel_z=microns_per_pixel_z,
+                    spot_type=cell_spot_type,
                 )
                 (
                     cell_D_ensemble,
@@ -16493,7 +16543,8 @@ class MicroLiveGUI(QMainWindow):
                     remove_outliers=False,
                     max_percentile=99.95,
                     selected_time_point=None,
-                    normalize_each_particle=False
+                    normalize_each_particle=False,
+                    return_croparray=False,
                 ).run()
                 flag_vector_cell, pred_values_cell = self._compute_coloc_flags(
                     mean_crop_cell, crop_size, ch2, method_used, threshold
@@ -18999,7 +19050,8 @@ class MicroLiveGUI(QMainWindow):
                 df_crops=df_ch0,
                 crop_size=crop_size,
                 remove_outliers=False,
-                max_percentile=99.95
+                max_percentile=99.95,
+                return_croparray=False,
             ).run()
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Failed to create crops:\n{str(e)}")
@@ -20438,6 +20490,32 @@ class MicroLiveGUI(QMainWindow):
         results_folder.mkdir(parents=True, exist_ok=True)
         row_count = self.export_table.rowCount()
         failed_exports = []
+        self._active_batch_export_errors = failed_exports
+        try:
+            self._run_export_selected_rows(row_count, results_folder, failed_exports)
+        finally:
+            self._active_batch_export_errors = None
+        if failed_exports:
+            QMessageBox.warning(
+                self,
+                "Export Completed With Errors",
+                f"Exported to:\n{str(results_folder)}\n\nFailed items:\n" + "\n".join(failed_exports),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Selected items have been exported to:\n{str(results_folder)}"
+            )
+
+    def _record_export_error(self, label, exc):
+        """Log a batch export failure and attach it to the active export summary."""
+        logging.error("Failed to export %s: %s", label, exc)
+        active_errors = getattr(self, '_active_batch_export_errors', None)
+        if active_errors is not None:
+            active_errors.append(f"{label}: {exc}")
+
+    def _run_export_selected_rows(self, row_count, results_folder, failed_exports):
         for row in range(row_count):
             label_item = self.export_table.item(row, 0)
             if label_item is None:
@@ -20452,7 +20530,8 @@ class MicroLiveGUI(QMainWindow):
                 # The user wants to export this item
                 if label_text == "Export Entire Image as OME-TIF":
                     if self.image_stack is not None:
-                        self._export_ome_tif(results_folder)
+                        if self._export_ome_tif(results_folder) is False:
+                            failed_exports.append(label_text)
 
                 elif label_text == "Export Displayed Image":
                     default_filename = self.get_default_export_filename(prefix="display", extension="png")
@@ -20589,19 +20668,6 @@ class MicroLiveGUI(QMainWindow):
                             failed_exports.append(f"{label_text}: {e}")
                     else:
                         logging.warning("No random spots data to export.")
-        if failed_exports:
-            QMessageBox.warning(
-                self,
-                "Export Completed With Errors",
-                f"Exported to:\n{str(results_folder)}\n\nFailed items:\n" + "\n".join(failed_exports),
-            )
-        else:
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Selected items have been exported to:\n{str(results_folder)}"
-            )
-
     def _export_user_comments(self, file_path):
         """
         Write the user comments (from self.user_comment_textedit) into a .txt file.
@@ -20614,6 +20680,7 @@ class MicroLiveGUI(QMainWindow):
                 f.write(comments)
             logging.info("User comments exported to: %s", file_path)
         except Exception as e:
+            self._record_export_error("Export User Comments", e)
             QMessageBox.critical(self, "Export Error", f"Failed to export user comments:\n{str(e)}")
 
     def select_all_exports(self):
@@ -20727,7 +20794,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.figure_display.savefig(file_path, dpi=300, bbox_inches='tight')
         except Exception as e:
-            print(f"Failed to export displayed image: {e}")
+            self._record_export_error("Export Displayed Image", e)
 
     def _export_segmentation_image(self, file_path):
         has_mask = (
@@ -20740,7 +20807,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.figure_segmentation.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export segmentation image: {e}")
+            self._record_export_error("Export Segmentation Image", e)
 
     def _collect_masks_for_export(self, source="active", context="single"):
         """Collect mask arrays to export with label-preservation metadata."""
@@ -20857,7 +20924,7 @@ class MicroLiveGUI(QMainWindow):
                 out_path = base_path.with_name(f"{base_path.stem}_{spec['suffix']}{ext}")
                 self._write_mask_tiff(out_path, spec['array'], preserve_labels=spec['preserve_labels'])
         except Exception as e:
-            print(f"Failed to export mask: {e}")
+            self._record_export_error("Export Mask as TIF", e)
 
     def _export_cellpose_masks(self, results_folder):
         """Export Cellpose masks to the results folder (for batch export)."""
@@ -20868,7 +20935,7 @@ class MicroLiveGUI(QMainWindow):
                 out_path = results_folder / filename
                 self._write_mask_tiff(out_path, spec['array'], preserve_labels=True)
         except Exception as e:
-            print(f"Failed to export Cellpose masks: {e}")
+            self._record_export_error("Export Cellpose Masks", e)
 
     def _export_photobleaching_image(self, file_path):
         if self.image_stack is None or not getattr(self, 'photobleaching_calculated', False):
@@ -20885,7 +20952,7 @@ class MicroLiveGUI(QMainWindow):
             self._apply_manual_verification_to_tracking()  # §5.8: manual override at export
             self.df_tracking.to_csv(file_path, index=False)
         except Exception as e:
-            print(f"Failed to export tracking data: {e}")
+            self._record_export_error("Export Tracking Data", e)
 
     def _export_colocalization_data_to_csv(self, out_folder: Path):
         if not hasattr(self, 'df_colocalization') or self.df_colocalization is None or self.df_colocalization.empty:
@@ -20893,7 +20960,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.df_colocalization.to_csv(out_folder, index=False)
         except Exception as e:
-            print(f"Failed to export colocalization data: {e}")
+            self._record_export_error("Export Colocalization Data", e)
 
     def _export_manual_colocalization_image(self, file_path):
         source_kind, checkboxes = self._resolve_active_manual_colocalization_source()
@@ -20935,7 +21002,7 @@ class MicroLiveGUI(QMainWindow):
             # Save the figure as a PNG
             fig.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export manual colocalization image: {e}")
+            self._record_export_error("Export Manual Colocalization Image", e)
         finally:
             if 'fig' in locals():
                 fig.clear()
@@ -20949,7 +21016,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.df_manual_colocalization.to_csv(out_path, index=False)
         except Exception as e:
-            print(f"Failed to export manual colocalization data: {e}")
+            self._record_export_error("Export Manual Colocalization Data", e)
 
     def _export_distance_coloc_image(self, file_path):
         """Export Distance Colocalization image (overlay view) from Export tab."""
@@ -20959,7 +21026,7 @@ class MicroLiveGUI(QMainWindow):
             self.figure_dist_coloc.savefig(file_path, dpi=150, bbox_inches='tight', 
                                            facecolor='black', edgecolor='none')
         except Exception as e:
-            print(f"Failed to export distance colocalization image: {e}")
+            self._record_export_error("Export Distance Coloc Image", e)
 
     def _export_distance_coloc_data_to_csv(self, out_path: Path):
         """Export Distance Colocalization data as CSV from Export tab.
@@ -20974,7 +21041,7 @@ class MicroLiveGUI(QMainWindow):
                 return
             df_export.to_csv(out_path, index=False)
         except Exception as e:
-            print(f"Failed to export distance colocalization data: {e}")
+            self._record_export_error("Export Distance Coloc Data", e)
 
     def _export_tracking_image(self, file_path):
         if self.image_stack is None or (self.df_tracking.empty and self.detected_spots_frame is None):
@@ -20982,7 +21049,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.figure_tracking.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export tracking image: {e}")
+            self._record_export_error("Export Tracking Image", e)
 
     def _export_intensity_image(self, file_path):
         if self.image_stack is None or self.df_tracking.empty:
@@ -20990,7 +21057,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.figure_distribution.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export intensity image: {e}")
+            self._record_export_error("Export Distributions Image", e)
 
     def _export_figure_with_enlarged_fonts(self, figure, file_path, error_label):
         """Temporarily enlarge axis fonts, save figure at 300 DPI, and restore original sizes."""
@@ -21014,7 +21081,7 @@ class MicroLiveGUI(QMainWindow):
             figure.tight_layout()
             figure.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export {error_label}: {e}")
+            self._record_export_error(f"Export {error_label}", e)
         finally:
             for ax, t_sz, x_sz, y_sz, xt_sz, yt_sz in saved_fonts:
                 ax.title.set_fontsize(t_sz)
@@ -21081,7 +21148,7 @@ class MicroLiveGUI(QMainWindow):
             # Default: Export the current figure (unsorted)
             self.figure_colocalization.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export colocalization image: {e}")
+            self._record_export_error("Export Colocalization Image", e)
 
     def _export_metadata(self, file_path):        
         # Photobleaching: Read from widgets if available, else fallback to attribute
@@ -21283,7 +21350,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             meta.write_metadata()
         except Exception as e:
-            print(f"Failed to export metadata file: {e}")
+            self._record_export_error("Export Metadata File", e)
 
     def export_displayed_image_as_png(self):
         """Export the currently displayed image in high quality (300 dpi PNG)."""
@@ -21345,20 +21412,37 @@ class MicroLiveGUI(QMainWindow):
             return
 
         locked_bounds = locked_contrast_builder(stack) if callable(locked_contrast_builder) else None
-        frames = []
         total_frames = int(stack.shape[0])
+        if total_frames <= 0:
+            QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
+            return
         saved_frame = self.current_frame
-        try:
-            self._is_exporting_video = True
-            self._video_export_locked_contrast = locked_bounds
-            self._video_export_display_source = display_source_override
+
+        def _iter_rendered_frames():
             for i in range(total_frames):
                 self.current_frame = i
                 self._sync_tyx_masks_for_frame(i)
                 plot_fn()
                 canvas.draw()
-                frame_rgb = np.asarray(canvas.buffer_rgba())[:, :, :3].copy()
-                frames.append(frame_rgb)
+                yield np.asarray(canvas.buffer_rgba())[:, :, :3].copy()
+
+        try:
+            self._is_exporting_video = True
+            self._video_export_locked_contrast = locked_bounds
+            self._video_export_display_source = display_source_override
+            if ext == ".gif":
+                frames = list(_iter_rendered_frames())
+                if not frames:
+                    QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
+                    return
+                imageio.mimsave(file_path, frames, duration=0.1)
+            elif ext in (".mp4", ".avi"):
+                if not _write_video_frames_cv2(file_path, _iter_rendered_frames(), ext, fps=10, is_color=True):
+                    QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
+                    return
+        except Exception as e:
+            QMessageBox.critical(self, "Export Failed", f"An error occurred:\n{str(e)}")
+            return
         finally:
             self._is_exporting_video = False
             self._video_export_locked_contrast = None
@@ -21368,17 +21452,7 @@ class MicroLiveGUI(QMainWindow):
             plot_fn()
             canvas.draw_idle()
 
-        if not frames:
-            QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
-            return
         try:
-            if ext == ".gif":
-                imageio.mimsave(file_path, frames, duration=0.1)
-            elif ext in (".mp4", ".avi"):
-                is_color = frames[0].ndim == 3 and frames[0].shape[2] == 3
-                if not _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=is_color):
-                    QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
-                    return
             out_p = Path(file_path)
             if not out_p.is_file() or out_p.stat().st_size == 0:
                 QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
@@ -23388,6 +23462,15 @@ def main():
     icon_path = get_aurora_app_icon_path()
     if icon_path and icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
+    def _handle_uncaught_exception(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logging.critical("Uncaught GUI exception", exc_info=(exc_type, exc_value, exc_tb))
+        if QApplication.instance() is not None:
+            QMessageBox.critical(None, "Unexpected Error", f"{exc_type.__name__}: {exc_value}")
+
+    sys.excepthook = _handle_uncaught_exception
     window = GUI(icon_path=icon_path)
     window.show()
     sys.exit(app.exec_())

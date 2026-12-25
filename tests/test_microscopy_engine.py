@@ -1701,5 +1701,221 @@ def test_audit_8917da0_engine_regressions():
     assert np.isfinite(th_3d)
 
 
+def test_wave1_reader_plot_and_cell_segmentation_regressions(tmp_path):
+    """Wave 1 P0 regressions: BUG-02 (.convert), BUG-03 (plot_images axes/offset), BUG-04 (CellSegmentation)."""
+    # BUG-02 & BUG-03: _BioImageSceneReader._print_and_export_scene with format='TCZYX', save_tif=True, save_png=True
+    class _DummySceneReader(mi._BioImageSceneReader):
+        def __init__(self, path):
+            self.path = Path(path)
+            self.format = "TCZYX"
+            self.save_tif = True
+            self.save_png = True
+            self.show_metadata = False
+
+    dummy_tif = tmp_path / "wave1_scene.tif"
+    dummy_tif.write_bytes(b"")
+    arr_tczyx = np.zeros((2, 2, 5, 20, 30), dtype=np.uint16)  # T=2, C=2, Z=5, Y=20, X=30
+    arr_tczyx[:, 0, 2, 10, 15] = 500
+    captured_shapes = []
+    orig_imshow = matplotlib.axes.Axes.imshow
+
+    def _spy_imshow(self, X, *a, **kw):
+        captured_shapes.append(np.asarray(X).shape)
+        return orig_imshow(self, X, *a, **kw)
+
+    with patch.object(matplotlib.axes.Axes, "imshow", _spy_imshow):
+        _DummySceneReader(dummy_tif)._print_and_export_scene(
+            0, 1, "scene0", arr_tczyx, ["Ch0", "Ch1"], 0.13, 0.3, 1.0, 16, [], [], []
+        )
+    assert len(captured_shapes) == 2 and all(s == (20, 30) for s in captured_shapes)
+    assert (tmp_path / "images_reformatted" / "wave1_scene_0.ome.tif").exists()
+    assert (tmp_path / "images_reformatted" / "wave1_scene_0.png").exists()
+
+    # BUG-03: 5D TZYXC plot_images preserves (Y, X) orientation and exact (x, y) scatter coordinates
+    arr_tzyxc = np.zeros((2, 5, 20, 30, 2), dtype=np.uint16)
+    df_spot = pd.DataFrame([{"frame": 0, "particle": 0, "x": 12.5, "y": 7.5, "z": 2.0}])
+    captured_shapes.clear()
+    captured_offsets = []
+    orig_scatter = matplotlib.axes.Axes.scatter
+
+    def _spy_scatter(self, x, y, *a, **kw):
+        captured_offsets.append((float(np.asarray(x).ravel()[0]), float(np.asarray(y).ravel()[0])))
+        return orig_scatter(self, x, y, *a, **kw)
+
+    with (
+        patch.object(matplotlib.axes.Axes, "imshow", _spy_imshow),
+        patch.object(matplotlib.axes.Axes, "scatter", _spy_scatter),
+    ):
+        mi.Plots().plot_images(
+            arr_tzyxc, df=df_spot, selected_time=0, use_maximum_projection=True, show_plot=False, save_plots=False
+        )
+    assert len(captured_shapes) == 2 and all(s == (20, 30) for s in captured_shapes)
+    assert captured_offsets and all(o == pytest.approx((12.5, 7.5)) for o in captured_offsets)
+
+    # BUG-04: CellSegmentation handles Z==2 without empty-slice ValueError and fails loudly when both channels are None
+    img_z2 = np.ones((2, 32, 32, 1), dtype=np.uint16)
+    fake_mask = np.zeros((32, 32), dtype=np.uint16)
+    fake_mask[8:24, 8:24] = 1
+    with patch.object(mi.Cellpose, "calculate_masks", return_value=fake_mask):
+        mc, mn, mcno = mi.CellSegmentation(
+            img_z2, channels_cytosol=[0], channels_nucleus=[None],
+            optimization_segmentation_method="default", show_plot=False,
+        ).calculate_masks()
+    assert mc.shape == (32, 32) and mn is None and mcno is None
+
+    img_z1 = np.ones((1, 32, 32, 1), dtype=np.uint16)
+    with pytest.raises(ValueError, match="No nucleus or cytosol channels"):
+        mi.CellSegmentation(
+            img_z1, channels_cytosol=[None], channels_nucleus=[None],
+            optimization_segmentation_method="center_slice", show_plot=False,
+        ).calculate_masks()
+
+
+def test_wave2_tracking_spot_coloc_pb_apotome_regressions():
+    """Wave 2 P1 regressions: BUG-07, BUG-08, BUG-09, BUG-10, BUG-11, BUG-13."""
+    # BUG-09: 3D linking scales Z by voxel_z / voxel_yx and restores original Z
+    class _Fake3DSpotDet:
+        def __init__(self, image, channels_spots, **_kw):
+            self.f = int(image.flat[0])
+
+        def get_dataframe(self):
+            if self.f == 0:
+                rows = [{"z": 2.0, "y": 20.0, "x": 20.0, "cluster_size": 1, "spot_type": 0}]
+            else:
+                rows = [
+                    {"z": 2.0, "y": 20.0, "x": 22.2, "cluster_size": 1, "spot_type": 0},  # 286 nm
+                    {"z": 3.8, "y": 20.0, "x": 20.0, "cluster_size": 1, "spot_type": 0},  # 900 nm
+                ]
+            return pd.DataFrame(rows), [], [1]
+
+    img3d = np.zeros((2, 5, 40, 40, 1), dtype=np.uint16)
+    img3d[1] = 1
+    mask3d = np.ones((40, 40), dtype=np.int32)
+    with patch.object(mi, "SpotDetection", _Fake3DSpotDet):
+        trajs_3d, _ = mi.ParticleTracking(
+            image=img3d, channels_spots=[0], list_voxels=[500.0, 130.0],
+            channels_cytosol=[0], channels_nucleus=[None], masks=mask3d,
+            min_length_trajectory=2, maximum_range_search_pixels=3,
+            use_maximum_projection=False, link_using_3d_coordinates=True, number_cores=1,
+        ).run()
+    f1_row = trajs_3d[0][trajs_3d[0]["frame"] == 1].iloc[0]
+    assert f1_row["x"] == pytest.approx(22.2)
+    assert f1_row["z"] == pytest.approx(2.0)
+
+    # BUG-08: ParticleTracking.run() emits unique_particle while preserving cell-local particle
+    with patch.object(mi, "SpotDetection", _SyntheticSpotDetection):
+        trajs_mc, _ = _make_tracker().run()
+    df_mc = trajs_mc[0]
+    assert "unique_particle" in df_mc.columns
+    assert df_mc["cell_id"].nunique() == 2
+    assert df_mc["particle"].unique().tolist() == [0]
+    assert df_mc["unique_particle"].nunique() == 2
+    pm_mc = mi.ParticleMotion(
+        df_mc, microns_per_pixel=0.16, step_size_in_sec=1.0, max_lagtime=2, show_plot=False
+    )
+    assert pm_mc.calculate_msd()[0] >= 0.0
+
+    # BUG-10: SpotDetection retains valid (y=0, x=10) spot when no mask border trim is active, while excluding (-1, -1) sentinel rows
+    img_y0 = np.zeros((1, 20, 20, 1), dtype=np.uint16)
+    fake_spots = np.array([[0, 0, 10, 1], [0, 10, 10, 1], [0, -1, -1, 1]], dtype=float)
+    with patch.object(mi.BigFISH, "detect", return_value=(fake_spots, img_y0[0, :, :, 0], 50.0)):
+        sd_obj = mi.SpotDetection(
+            img_y0, channels_spots=[0], channels_cytosol=[0], channels_nucleus=None,
+            masks_complete_cells=None,
+            list_voxels=[300.0, 130.0], use_maximum_projection=False,
+            yx_spot_size_in_px=3, z_spot_size_in_px=1,
+            calculate_intensity=False, threshold_for_spot_detection=[50.0],
+            show_plot=False, save_files=False,
+        )
+        sd_obj._masks_complete_cells_2d = None
+        sd_obj.list_masks_complete_cells = []
+        sd_df, _, _ = sd_obj.get_dataframe()
+    assert any((sd_df["y"] == 0) & (sd_df["x"] == 10))
+    assert not any((sd_df["y"] == -1) & (sd_df["x"] == -1))
+
+    # BUG-11: ColocalizationDistance preserves float thresholds, subpixel coords, (image_id, cell_id), and 3D guard
+    df_cd = pd.DataFrame([
+        {"image_id": 0, "cell_id": 1, "spot_type": 0, "z": 0.4, "y": 10.6, "x": 10.6},
+        {"image_id": 0, "cell_id": 1, "spot_type": 1, "z": 0.4, "y": 10.6, "x": 12.9},
+        {"image_id": 1, "cell_id": 1, "spot_type": 0, "z": 0.4, "y": 20.6, "x": 20.6},
+    ])
+    df_cls, df_col, *_ = mi.ColocalizationDistance(
+        df_cd, threshold_distance=2.5, threshold_intensity_0=12.7, use_3d=False
+    ).extract_spot_classification_from_df()
+    assert len(df_cls) == 2
+    assert df_cls["ts_distance"].iloc[0] == pytest.approx(2.5)
+    assert df_cls["ts_intensity_0"].iloc[0] == pytest.approx(12.7)
+    assert df_col["y"].iloc[0] == pytest.approx(10.6)
+    assert df_col["x"].iloc[0] == pytest.approx(10.6)
+    with pytest.raises(ValueError, match="voxel_size_z"):
+        mi.ColocalizationDistance(df_cd, threshold_distance=2.5, use_3d=True, voxel_size_z=None)
+
+    # BUG-13: Photobleaching [0.0, 0.0] dark-channel round-trip & per-frame nonzero SEM
+    mov_pb = np.zeros((5, 1, 10, 10, 2), dtype=np.uint16)
+    for t in range(5):
+        mov_pb[t, 0, :5, :5, 0] = int(1000 * np.exp(-0.1 * t))  # only 25/100 nonzero pixels
+    mov_pb[0, 0, 0, 0, 0] = 1200  # non-zero std
+    pb1 = mi.Photobleaching(mov_pb, time_interval_seconds=1.0, show_plot=False)
+    rates = pb1.calculate_photobleaching()
+    assert rates[2:] == [0.0, 0.0]
+    assert pb1.sample_counts[0, 0] == 25.0
+    pb2 = mi.Photobleaching(mov_pb, time_interval_seconds=1.0, precalulated_list_decay_rates=rates, show_plot=False)
+    corr_out, _ = pb2.apply_photobleaching_correction()
+    assert corr_out.shape == mov_pb.shape
+
+    # BUG-07: ReadCzi._apply_apotome_filter reads distinct T and S planes
+    class _FakeCzi:
+        def get_dims_shape(self):
+            return [{"H": (0, 2), "Z": (0, 1), "C": (0, 1), "T": (0, 2), "S": (0, 2)}]
+
+        def read_image(self, H, Z, C, T=0, S=0):
+            return np.full((1, 4, 4), (S * 100) + (T * 10) + H, dtype=np.float32), []
+
+    reader = object.__new__(mi.ReadCzi)
+    reader.path = Path("fake.czi")
+    reader._apotome_info = {"is_raw_apotome": True, "num_phases": 2, "online_processing": False}
+    arr_in = np.zeros((2, 1, 4, 4, 1), dtype=np.uint16)
+    with patch.object(mi.aicspylibczi, "CziFile", return_value=_FakeCzi()):
+        out_s1 = reader._apply_apotome_filter(arr_in, None, scene_index=1)
+    assert out_s1[0, 0, 0, 0, 0] == 100  # mean(100, 101) -> 100
+    assert out_s1[1, 0, 0, 0, 0] == 110  # mean(110, 111) -> 110
+
+
+def test_wave3_croparray_memory_and_parity():
+    """Wave 3: CropArray(return_croparray=False) skips dense float64 canvas while matching mean_crop & first_snapshots."""
+    rng = np.random.default_rng(7)
+    img = rng.integers(10, 1000, size=(80, 1, 64, 64, 2), dtype=np.uint16)
+    rows = [
+        {"frame": f, "particle": p, "cell_id": 1, "spot_type": 0, "z": 0, "y": 20 + (p % 20), "x": 20 + ((p * 3) % 20)}
+        for p in range(40)
+        for f in (0, 20, 40, 79)
+    ]
+    df = pd.DataFrame(rows)
+
+    tracemalloc.start()
+    ca_full, mc_full, fs_full, cs_full, pids_full = mi.CropArray(
+        img, df, crop_size=13, remove_outliers=True, return_croparray=True
+    ).run()
+    _, peak_full = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    tracemalloc.start()
+    ca_slim, mc_slim, fs_slim, cs_slim, pids_slim = mi.CropArray(
+        img, df, crop_size=13, remove_outliers=True, return_croparray=False
+    ).run()
+    _, peak_slim = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert ca_full is not None and ca_slim is None
+    assert cs_full == cs_slim == 13
+    assert pids_full == pids_slim
+    np.testing.assert_allclose(mc_slim, mc_full, equal_nan=True)
+    np.testing.assert_allclose(fs_slim, fs_full, equal_nan=True)
+    assert peak_slim < peak_full * 0.25
+
+
+
+
+
 
 

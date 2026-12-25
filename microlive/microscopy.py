@@ -141,7 +141,6 @@ class PatchMPSFloat64:
 
 warnings.filterwarnings('ignore', category=FutureWarning)
 warnings.filterwarnings('ignore', category=DeprecationWarning)
-warnings.filterwarnings('ignore')
 mpl.rc('image', cmap='viridis')
 plt.style.use('ggplot')
 font_props = {'size': 16}
@@ -375,7 +374,7 @@ class _BioImageSceneReader:
             arr_tzyxc = (
                 arr
                 if self.format == 'TZYXC'
-                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).run()
+                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).convert()
             )
             arr_tczyx = np.transpose(arr_tzyxc, (0, 4, 1, 2, 3))
             ome_meta = {'axes': 'TCZYX'}
@@ -411,16 +410,16 @@ class _BioImageSceneReader:
             arr_tzyxc = (
                 arr
                 if self.format == 'TZYXC'
-                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).run()
+                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).convert()
             )
-            mp = np.moveaxis(np.max(arr_tzyxc, axis=0), 0, -1)
+            mp = np.max(arr_tzyxc, axis=0)
             Plots().plot_images(
                 image=mp,
                 figsize=(8, 4),
                 plot_name=pngpath,
                 save_plots=True,
                 show_plot=False,
-                use_maximum_projection=False,
+                use_maximum_projection=True,
                 use_gaussian_filter=True,
                 cmap='Greys',
                 min_max_percentile=[0.5, 99.5]
@@ -743,7 +742,7 @@ class ReadCzi(_BioImageSceneReader):
             else:
                 arr = images.get_image_data(self.format)
                 # Apply Apotome notch filter if raw SIM grid is detected
-                arr = self._apply_apotome_filter(arr, czi_meta)
+                arr = self._apply_apotome_filter(arr, czi_meta, scene_index=idx)
 
             try:
                 scene_ch_names = list(images.channel_names)
@@ -806,7 +805,7 @@ class ReadCzi(_BioImageSceneReader):
         arr = self._aics.get_image_data(self.format)
 
         # Apply Apotome notch filter if raw SIM grid is detected
-        arr = self._apply_apotome_filter(arr, self._aics.metadata)
+        arr = self._apply_apotome_filter(arr, self._aics.metadata, scene_index=image_index)
 
         return arr
 
@@ -969,14 +968,15 @@ class ReadCzi(_BioImageSceneReader):
         self._apotome_info = info
         return info
 
-    def _apply_apotome_filter(self, image_array, metadata_xml):
+    def _apply_apotome_filter(self, image_array, metadata_xml, scene_index=0):
         """Remove Apotome grid by averaging all H-phases from the raw CZI file.
 
         When the CZI contains raw Apotome data (multiple H-phases with
         IsOnlineProcessing=false), this method reads all H-phases using
-        aicspylibczi and averages them. Averaging phase-shifted grid images
-        mathematically cancels the grid pattern while preserving the sample
-        signal, producing a clean widefield-equivalent image.
+        aicspylibczi and averages them per timepoint/scene. Averaging
+        phase-shifted grid images mathematically cancels the grid pattern while
+        preserving the sample signal, producing a clean widefield-equivalent
+        image.
 
         For properly processed CZI files (or non-Apotome files), the original
         array is returned unchanged.
@@ -985,6 +985,7 @@ class ReadCzi(_BioImageSceneReader):
             image_array: Image array in self.format order (default TZYXC).
                 This is the array from BioImage (which only reads H=0).
             metadata_xml: XML Element tree from BioImage.metadata.
+            scene_index: Zero-based scene index for multi-scene CZI files.
 
         Returns:
             np.ndarray: Phase-averaged array (same shape/dtype as input), or
@@ -1006,41 +1007,56 @@ class ReadCzi(_BioImageSceneReader):
             n_c = dims['C'][1] - dims['C'][0] if 'C' in dims else 1
             z_start = dims['Z'][0] if 'Z' in dims else 0
             c_start = dims['C'][0] if 'C' in dims else 0
+            has_t = 'T' in dims
+            t_start = dims['T'][0] if has_t else 0
+            has_s = 'S' in dims
+            s_start = dims['S'][0] if has_s else 0
 
-            # Build the averaged volume: accumulate all H-phases
+            # Build the averaged volume per timepoint/scene across all H-phases
             original_dtype = image_array.dtype
             T, Z, Y, X, C = image_array.shape
-            accumulator = np.zeros((Z, Y, X, C), dtype=np.float64)
-
-            for h in range(num_phases):
-                for z in range(n_z):
-                    for c in range(n_c):
-                        try:
-                            data, _ = czi.read_image(
-                                H=h_start + h,
-                                Z=z_start + z,
-                                C=c_start + c
-                            )
-                            plane = data.squeeze().astype(np.float64)
-                            accumulator[z, :, :, c] += plane
-                        except Exception:
-                            # If a particular H/Z/C combo fails, skip it
-                            pass
-
-            accumulator /= num_phases
-
-            # Clip and cast back to original dtype
-            if np.issubdtype(original_dtype, np.integer):
-                iinfo = np.iinfo(original_dtype)
-                np.clip(accumulator, iinfo.min, iinfo.max, out=accumulator)
-
-            # Reconstruct the 5-D array (T=1 for typical Apotome Z-stacks)
             result = np.empty_like(image_array)
+            is_int = np.issubdtype(original_dtype, np.integer)
+            iinfo = np.iinfo(original_dtype) if is_int else None
+
             for t in range(T):
-                result[t] = accumulator.astype(original_dtype)
+                accumulator = np.zeros((Z, Y, X, C), dtype=np.float64)
+                valid_counts = np.zeros((Z, C), dtype=np.int32)
+                for h in range(num_phases):
+                    for z in range(n_z):
+                        for c in range(n_c):
+                            read_kwargs = {
+                                'H': h_start + h,
+                                'Z': z_start + z,
+                                'C': c_start + c,
+                            }
+                            if has_t:
+                                read_kwargs['T'] = t_start + t
+                            if has_s:
+                                read_kwargs['S'] = s_start + int(scene_index)
+                            try:
+                                data, _ = czi.read_image(**read_kwargs)
+                                plane = data.squeeze().astype(np.float64)
+                                accumulator[z, :, :, c] += plane
+                                valid_counts[z, c] += 1
+                            except Exception:
+                                # Skip unavailable phase planes and normalize by actual count
+                                pass
+
+                for z in range(min(Z, n_z)):
+                    for c in range(min(C, n_c)):
+                        cnt = valid_counts[z, c]
+                        if cnt > 0:
+                            plane_avg = accumulator[z, :, :, c] / cnt
+                            if is_int:
+                                plane_avg = np.clip(plane_avg, iinfo.min, iinfo.max)
+                            result[t, z, :, :, c] = plane_avg.astype(original_dtype)
+                        else:
+                            result[t, z, :, :, c] = image_array[t, z, :, :, c]
 
             logging.info(
-                f"CZI: Apotome grid removed by averaging {num_phases} H-phases."
+                f"CZI: Apotome grid removed by averaging up to {num_phases} H-phases "
+                f"across {T} timepoint(s) (scene {scene_index})."
             )
             return result
 
@@ -1631,14 +1647,14 @@ class ReadTif:
             outdir.mkdir(parents=True, exist_ok=True)
             pngpath = outdir / f"{scene}.png"
             arr_tzyxc = ConvertFormat(arr, list(self.format), ["T", "Z", "Y", "X", "C"]).convert()
-            mp = np.moveaxis(np.max(arr_tzyxc, axis=0), 0, -1)
+            mp = np.max(arr_tzyxc, axis=0)
             Plots().plot_images(
                 image=mp,
                 figsize=(8, 4),
                 plot_name=pngpath,
                 save_plots=True,
                 show_plot=False,
-                use_maximum_projection=False,
+                use_maximum_projection=True,
                 use_gaussian_filter=True,
                 cmap="Greys",
                 min_max_percentile=[0.5, 99.5],
@@ -2038,6 +2054,7 @@ class Photobleaching:
         T, Z, Y, X, C = self.image_TZYXC.shape
         mean_intensities = np.zeros((T, C), dtype=np.float64)
         err_intensities = np.zeros((T, C), dtype=np.float64)
+        sample_counts = np.zeros((T, C), dtype=np.float64)
         for i in range(T):
             for ch in range(C):
                 stack_ch = self.image_TZYXC[i, :, :, :, ch]
@@ -2047,10 +2064,16 @@ class Photobleaching:
                 if masked_pixels.size > 0:
                     mean_intensities[i, ch] = np.mean(masked_pixels)
                     err_intensities[i, ch] = np.std(masked_pixels)
+                    sample_counts[i, ch] = float(masked_pixels.size)
         self.mean_intensities = mean_intensities
-        # Standard error of the mean (guard against empty mask)
-        mask_sum = max(1, np.sum(mask))
-        self.err_intensities = err_intensities / np.sqrt(mask_sum)
+        self.sample_counts = sample_counts
+        # Standard error of the mean using actual retained nonzero sample counts per frame/channel
+        self.err_intensities = np.divide(
+            err_intensities,
+            np.sqrt(sample_counts),
+            out=np.zeros_like(err_intensities),
+            where=sample_counts > 0,
+        )
         time_array = np.arange(T, dtype=float) * self.time_interval_seconds
         params = []
         for ch in range(C):
@@ -2175,10 +2198,12 @@ class Photobleaching:
                     f"precalculated_list_decay_rates must contain only finite values, got {params_arr.tolist()}."
                 )
             for ch_idx in range(C):
-                if params_arr[2 * ch_idx] < 0 or params_arr[2 * ch_idx + 1] <= 0:
+                k_val = params_arr[2 * ch_idx]
+                i0_val = params_arr[2 * ch_idx + 1]
+                if k_val < 0 or i0_val < 0 or (k_val > 0 and i0_val <= 0):
                     raise ValueError(
-                        f"precalculated_list_decay_rates for ch={ch_idx} must satisfy k >= 0 and I0 > 0, "
-                        f"got k={params_arr[2 * ch_idx]}, I0={params_arr[2 * ch_idx + 1]}."
+                        f"precalculated_list_decay_rates for ch={ch_idx} must satisfy k >= 0 and I0 > 0 "
+                        f"(or k=0, I0=0 for a no-op channel), got k={k_val}, I0={i0_val}."
                     )
             params = params_arr.tolist()
         else:
@@ -3666,6 +3691,8 @@ class CellSegmentation():
             max_image = RemoveExtrema(max_image,min_percentile=1, max_percentile=98).remove_outliers() 
         # Function to find masks
         def function_to_find_masks (image, diameter_cytosol=None,diameter_nucleus=None): 
+            if (self.channels_cytosol in (None, [None])) and (self.channels_nucleus in (None, [None])):
+                raise ValueError("Error: No nucleus or cytosol channels were selected.")
             if diameter_cytosol is None:
                 diameter_cytosol = self.diameter_cytosol
             if diameter_nucleus is None:
@@ -3777,7 +3804,9 @@ class CellSegmentation():
                 num_slices_range = 3  # range to consider above and below a selected z-slice
             else:
                 num_slices_range = 1
-            list_idx = np.round(np.linspace(num_slices_range, self.number_z_slices-num_slices_range, self.NUMBER_OPTIMIZATION_VALUES), 0).astype(int)  
+            low_idx = min(num_slices_range, self.number_z_slices - 1)
+            high_idx = max(low_idx, self.number_z_slices - 1 - num_slices_range)
+            list_idx = np.round(np.linspace(low_idx, high_idx, self.NUMBER_OPTIMIZATION_VALUES), 0).astype(int)
             list_idx = np.unique(list_idx)  #list(set(list_idx))
             # Optimization based on slice
             if not (self.channels_cytosol in (None,[None])) or not(self.channels_nucleus in (None,[None])):
@@ -3786,7 +3815,10 @@ class CellSegmentation():
                 list_masks_cytosol_no_nuclei = []
                 array_number_paired_masks = np.zeros( len(list_idx) +1)
                 # performing the segmentation on a maximum projection
-                test_image_optimization = np.max(self.image[num_slices_range:-num_slices_range,:,:,:],axis=0) 
+                if self.number_z_slices > 2 * num_slices_range:
+                    test_image_optimization = np.max(self.image[num_slices_range:-num_slices_range,:,:,:],axis=0)
+                else:
+                    test_image_optimization = np.max(self.image[:,:,:,:],axis=0)
                 test_image_optimization = RemoveExtrema(test_image_optimization,min_percentile=self.MIN_PERCENTILE, max_percentile=self.MAX_PERCENTILE).remove_outliers()  
                 masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei = function_to_find_masks(test_image_optimization)     
                 list_masks_complete_cells.append(masks_complete_cells)
@@ -3796,7 +3828,9 @@ class CellSegmentation():
                 array_number_paired_masks[0] = metric
                 # performing segmentation for a subsection of z-slices
                 for idx, idx_value in enumerate(list_idx):
-                    test_image_optimization = np.max(self.image[idx_value-num_slices_range:idx_value+num_slices_range,:,:,:],axis=0)  
+                    z0 = max(0, idx_value - num_slices_range)
+                    z1 = min(self.number_z_slices, idx_value + num_slices_range + 1)
+                    test_image_optimization = np.max(self.image[z0:z1,:,:,:],axis=0)  
                     test_image_optimization = RemoveExtrema(test_image_optimization,min_percentile=self.MIN_PERCENTILE, max_percentile=self.MAX_PERCENTILE).remove_outliers()  
                     masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei = function_to_find_masks(test_image_optimization)
                     list_masks_complete_cells.append(masks_complete_cells)
@@ -4290,7 +4324,7 @@ class AutoThreshold:
             if len(f_cand) > 0:
                 iy = np.clip(np.round(f_cand['y'].values).astype(int), 0, fg_2d.shape[0] - 1)
                 ix = np.clip(np.round(f_cand['x'].values).astype(int), 0, fg_2d.shape[1] - 1)
-                keep = fg_2d[iy, ix] & (f_cand['x'].values != 0) & (f_cand['y'].values != 0)
+                keep = fg_2d[iy, ix] & (f_cand['x'].values >= 0) & (f_cand['y'].values >= 0)
                 if np.count_nonzero(keep) >= 5:
                     scores = f_cand.loc[keep, 'mass'].values.astype(np.float64)
                 else:
@@ -5075,12 +5109,18 @@ class SpotDetection():
             # reset counter for image and cell number
             reset_cell_counter = True
             list_images.append(image_filtered)
-            # ensure that no spots are detected in the origin of the image x and y = 0
-            df_detected_spots = df_detected_spots[(df_detected_spots['y']!=0) & (df_detected_spots['x']!=0)]
+            # exclude explicit -1 sentinel rows while preserving valid row-0/col-0 spots
+            sentinel_mask = ~((df_detected_spots['y'] == -1) & (df_detected_spots['x'] == -1))
+            if 'spot_id' in df_detected_spots.columns:
+                sentinel_mask &= df_detected_spots['spot_id'] != -1
+            df_detected_spots = df_detected_spots[sentinel_mask]
         if not self.calculate_intensity:
             if no_int_dfs:
                 df_detected_spots = pd.concat(no_int_dfs, ignore_index=True)
-                df_detected_spots = df_detected_spots[(df_detected_spots['y'] != 0) & (df_detected_spots['x'] != 0)]
+                sentinel_mask = ~((df_detected_spots['y'] == -1) & (df_detected_spots['x'] == -1))
+                if 'spot_id' in df_detected_spots.columns:
+                    sentinel_mask &= df_detected_spots['spot_id'] != -1
+                df_detected_spots = df_detected_spots[sentinel_mask]
             else:
                 df_detected_spots = pd.DataFrame(columns=['z', 'y', 'x', 'cluster_size', 'image_id', 'spot_type'])
         return df_detected_spots, list_images, list_thresholds_spot_detection
@@ -6918,13 +6958,32 @@ class ParticleTracking:
                                 )
                             else:
                                 if self.link_using_3d_coordinates:
-                                    linked_df = particle_linking(
-                                        df=df_particles,
-                                        search_range=np.linspace(3, self.maximum_range_search_pixels, 3),
-                                        min_length_trajectory=self.min_length_trajectory,
-                                        memory=self.memory,
-                                        pos_columns=['x', 'y', 'z']
-                                    )
+                                    z_scale = 1.0
+                                    if (
+                                        self.list_voxels is not None
+                                        and len(self.list_voxels) >= 2
+                                        and self.list_voxels[0] is not None
+                                        and self.list_voxels[1] is not None
+                                        and float(self.list_voxels[1]) > 0
+                                    ):
+                                        z_scale = float(self.list_voxels[0]) / float(self.list_voxels[1])
+                                    if not df_particles.empty and 'z' in df_particles.columns:
+                                        df_for_3d_link = df_particles.copy()
+                                        df_for_3d_link['_orig_z'] = df_for_3d_link['z']
+                                        df_for_3d_link['z'] = df_for_3d_link['z'].astype(float) * z_scale
+                                        linked_df = particle_linking(
+                                            df=df_for_3d_link,
+                                            search_range=np.linspace(3, self.maximum_range_search_pixels, 3),
+                                            min_length_trajectory=self.min_length_trajectory,
+                                            memory=self.memory,
+                                            pos_columns=['x', 'y', 'z']
+                                        )
+                                        if not linked_df.empty and '_orig_z' in linked_df.columns:
+                                            linked_df = linked_df.copy()
+                                            linked_df['z'] = linked_df['_orig_z']
+                                            linked_df = linked_df.drop(columns=['_orig_z'])
+                                    else:
+                                        linked_df = pd.DataFrame()
                                 else:
                                     linked_df = linking_2D(
                                         df=df_particles,
@@ -6955,6 +7014,15 @@ class ParticleTracking:
                                 linked_df = pd.DataFrame()
                         if not linked_df.empty:
                             linked_df['cell_id'] = cell_idx
+                            if 'spot_type' in linked_df.columns:
+                                spot_col = linked_df['spot_type'].astype(str)
+                            else:
+                                spot_col = str(int(self.channels_spots[0]) if self.channels_spots else 0)
+                            linked_df['unique_particle'] = (
+                                linked_df['cell_id'].astype(str) + '_' +
+                                spot_col + '_' +
+                                linked_df['particle'].astype(str)
+                            )
                             if 'spot_id' in linked_df.columns:
                                 linked_df = linked_df.drop(columns=['spot_id', 'In Mask'], errors='ignore')
                             mask_dfs.append(linked_df)
@@ -7654,7 +7722,7 @@ class ParticleMotion:
 # =============================================================================
 
 class CropArray():
-    def __init__(self, image, df_crops, crop_size, remove_outliers=True, max_percentile=99.5, selected_time_point=None,normalize_each_particle=False):
+    def __init__(self, image, df_crops, crop_size, remove_outliers=True, max_percentile=99.5, selected_time_point=None, normalize_each_particle=False, return_croparray=True):
         """
         Create a croparray and mean_crop from the given image and dataframe of crops.
         Additionally, extract the first appearance of each spot.
@@ -7713,18 +7781,24 @@ class CropArray():
         self.max_frame = int(self.df_crops['frame'].max()) if not self.df_crops.empty else -1
         self.number_particles = len(self.df_crops[self.particle_col].unique()) if not self.df_crops.empty else 0
         self.normalize_each_particle = normalize_each_particle
+        self.return_croparray = bool(return_croparray)
     
-    def run(self):
+    def run(self, return_croparray=None):
+        want_croparray = self.return_croparray if return_croparray is None else bool(return_croparray)
         if self.number_particles == 0 or self.max_frame < 0:
+            empty_ca = np.empty((0, 0, self.number_color_channels)) if want_croparray else None
             return (
-                np.empty((0, 0, self.number_color_channels)),
+                empty_ca,
                 np.empty((0, self.crop_size, self.number_color_channels)),
                 np.empty((0, self.crop_size, self.number_color_channels)),
                 self.crop_size,
                 [],
             )
 
-        croparray = np.full((self.number_particles * self.crop_size, (self.max_frame + 1) * self.crop_size, self.number_color_channels), np.nan)
+        croparray = (
+            np.full((self.number_particles * self.crop_size, (self.max_frame + 1) * self.crop_size, self.number_color_channels), np.nan)
+            if want_croparray else None
+        )
         mean_crop = np.full((self.crop_size * self.number_particles, self.crop_size, self.number_color_channels), np.nan)
         first_snapshots = np.full((self.crop_size * self.number_particles, self.crop_size, self.number_color_channels), np.nan)
 
@@ -7779,7 +7853,8 @@ class CropArray():
                             pct_val = np.nanpercentile(crop, self.max_percentile)
                             if pct_val > 0:
                                 crop = crop / pct_val * 255
-                        croparray[y_croparray_start:y_croparray_start + self.crop_size, x_croparray_start:x_croparray_start + self.crop_size, ch] = crop
+                        if croparray is not None:
+                            croparray[y_croparray_start:y_croparray_start + self.crop_size, x_croparray_start:x_croparray_start + self.crop_size, ch] = crop
                         list_crops[ch].append(crop)
 
                         if not found_first_appearance[ch]:
@@ -7793,7 +7868,8 @@ class CropArray():
                     mean_crop[particle_idx * self.crop_size:(particle_idx + 1) * self.crop_size, :, ch] = mean_array.T
 
         if self.remove_outliers:
-            for arr in (croparray, mean_crop, first_snapshots):
+            targets = (croparray, mean_crop, first_snapshots) if croparray is not None else (mean_crop, first_snapshots)
+            for arr in targets:
                 for ch in range(self.number_color_channels):
                     plane = arr[:, :, ch]
                     finite_mask = np.isfinite(plane)
@@ -7849,6 +7925,11 @@ class ColocalizationDistance():
         self.show_plot = show_plot
         self.list_spot_type_to_compare = list_spot_type_to_compare
         self.use_3d = (voxel_size_z is not None) if use_3d is None else bool(use_3d)
+        if self.use_3d and voxel_size_z is None:
+            raise ValueError(
+                "When use_3d=True, voxel_size_z, psf_z, voxel_size_yx, and psf_yx "
+                "must all be provided and > 0."
+            )
         if voxel_size_z is not None:
             cal_vals = (voxel_size_z, psf_z, voxel_size_yx, psf_yx)
             if any(v is None or not np.isfinite(float(v)) or float(v) <= 0 for v in cal_vals):
@@ -7887,15 +7968,23 @@ class ColocalizationDistance():
         list_labels = ['time', 'ts_intensity_0', 'ts_intensity_1', 'ts_distance', 'image_id', 'cell_id',
                        'num_0_only', 'num_1_only', 'num_0_1', 'num_0', 'num_1', 'num_0_total', 'num_1_total', 'total']
         list_labels_coordinates = ['z', 'y', 'x', 'cell_id']
-        new_dtypes = {'cell_id': int, 'z': int, 'y': int, 'x': int}
+        new_dtypes = {'cell_id': int, 'z': float, 'y': float, 'x': float}
 
         if self.df is None or self.df.empty:
             empty_class = pd.DataFrame(columns=list_labels)
             empty_coords = pd.DataFrame(columns=list_labels_coordinates).astype(new_dtypes)
             return empty_class, empty_coords.copy(), empty_coords.copy(), empty_coords.copy(), empty_coords.copy(), empty_coords.copy()
 
-        unique_cell_ids = sorted(self.df['cell_id'].dropna().unique())
-        array_spot_type_per_cell = np.zeros((len(unique_cell_ids), 14)).astype(int)
+        has_image_id = 'image_id' in self.df.columns
+        if has_image_id:
+            group_pairs = [
+                (img_id, cid)
+                for (img_id, cid), _ in self.df.dropna(subset=['cell_id']).groupby(['image_id', 'cell_id'], sort=True)
+            ]
+        else:
+            group_pairs = [(0, cid) for cid in sorted(self.df['cell_id'].dropna().unique())]
+
+        classification_records = []
         list_coordinates_colocalized_spots = []
         list_coordinates_spots_0_only = []
         list_coordinates_spots_1_only = []
@@ -7910,16 +7999,23 @@ class ColocalizationDistance():
             and self.df['frame'].dropna().nunique() > 1
         )
 
-        for row_idx, cell_id in enumerate(unique_cell_ids):
-            cell_data = self.df[self.df["cell_id"] == cell_id]
+        for image_id, cell_id in group_pairs:
+            if has_image_id:
+                cell_data = self.df[(self.df['image_id'] == image_id) & (self.df['cell_id'] == cell_id)]
+            else:
+                cell_data = self.df[self.df['cell_id'] == cell_id]
             if cell_data.empty:
-                array_spot_type_per_cell[row_idx, :] = np.array([
-                    self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
-                    self.threshold_distance, 0, cell_id, 0, 0, 0, 0, 0, 0, 0, 0
-                ])
+                classification_records.append({
+                    'time': int(self.time_point),
+                    'ts_intensity_0': float(self.threshold_intensity_0),
+                    'ts_intensity_1': float(self.threshold_intensity_1),
+                    'ts_distance': float(self.threshold_distance),
+                    'image_id': int(image_id),
+                    'cell_id': int(cell_id),
+                    'num_0_only': 0, 'num_1_only': 0, 'num_0_1': 0,
+                    'num_0': 0, 'num_1': 0, 'num_0_total': 0, 'num_1_total': 0, 'total': 0,
+                })
                 continue
-
-            image_id = cell_data['image_id'].values[0]
             if has_multi_frame and cell_data['frame'].notna().any():
                 sub_groups = [grp for _, grp in cell_data.groupby('frame', sort=True)]
                 nan_grp = cell_data[cell_data['frame'].isna()]
@@ -8011,16 +8107,25 @@ class ColocalizationDistance():
                 num_type_0_1 += g_0_1
                 total_spots += g_0_only + g_1_only + g_0_1
 
-            array_spot_type_per_cell[row_idx, :] = np.array([
-                self.time_point, self.threshold_intensity_0, self.threshold_intensity_1,
-                self.threshold_distance, image_id, cell_id,
-                num_type_0_only, num_type_1_only, num_type_0_1,
-                num_type_0_only + num_type_0_1, num_type_1_only + num_type_0_1,
-                total_spots0, total_spots1, total_spots
-            ])
+            classification_records.append({
+                'time': int(self.time_point),
+                'ts_intensity_0': float(self.threshold_intensity_0),
+                'ts_intensity_1': float(self.threshold_intensity_1),
+                'ts_distance': float(self.threshold_distance),
+                'image_id': int(image_id),
+                'cell_id': int(cell_id),
+                'num_0_only': int(num_type_0_only),
+                'num_1_only': int(num_type_1_only),
+                'num_0_1': int(num_type_0_1),
+                'num_0': int(num_type_0_only + num_type_0_1),
+                'num_1': int(num_type_1_only + num_type_0_1),
+                'num_0_total': int(total_spots0),
+                'num_1_total': int(total_spots1),
+                'total': int(total_spots),
+            })
         
-        # Create summary dataframe
-        df_spots_classification = pd.DataFrame(data=array_spot_type_per_cell, columns=list_labels)
+        # Create summary dataframe preserving float thresholds and int counts
+        df_spots_classification = pd.DataFrame.from_records(classification_records, columns=list_labels)
         
         # Helper to safely concatenate coordinate lists
         def safe_concat(coord_list, labels, dtypes):
@@ -9880,26 +9985,22 @@ class Plots:
         
         It accepts images in either of these formats:
         - [Z, Y, X, C]  (4D)
-        - [T, Z, X, Y, C]  (5D, with a time dimension)
+        - [T, Z, Y, X, C]  (5D, with a time dimension)
         
         If the image has a time dimension (5D), the `selected_time` parameter is used to select a
-        specific time slice. The selected time slice is then converted from [Z, X, Y, C] to 
-        [Z, Y, X, C] (swapping the X and Y axes) so that the rest of the plotting code works as before.
+        specific time slice in [Z, Y, X, C] order.
         '''
         # Determine if the image is 4D or 5D
         if image.ndim == 4:
             # Format: [Z, Y, X, C]
             image_ZYXC = image
         elif image.ndim == 5:
-            # Format: [T, Z, X, Y, C]
+            # Format: [T, Z, Y, X, C]
             if selected_time is None:
                 selected_time = 0
-            # Extract the time slice; result has shape [Z, X, Y, C]
-            image_slice = image[selected_time, ...]
-            # Reorder axes from [Z, X, Y, C] to [Z, Y, X, C]
-            image_ZYXC = np.transpose(image_slice, (0, 2, 1, 3))
+            image_ZYXC = image[selected_time, ...]
         else:
-            raise ValueError("Image must be either 4D ([Z, Y, X, C]) or 5D ([T, Z, X, Y, C]).")
+            raise ValueError("Image must be either 4D ([Z, Y, X, C]) or 5D ([T, Z, Y, X, C]).")
         
         if min_max_percentile is None:
             min_max_percentile = [0.5, 99.5]
@@ -9911,7 +10012,7 @@ class Plots:
             center_slice = image_ZYXC.shape[0] // 2
         
         # Create subplots: one subplot per channel
-        _, axes = plt.subplots(nrows=1, ncols=number_channels, figsize=figsize)
+        fig, axes = plt.subplots(nrows=1, ncols=number_channels, figsize=figsize)
         if number_channels == 1:
             axes = [axes]
         
@@ -9951,7 +10052,7 @@ class Plots:
                 else:
                     df_time = df
                 for particle, group in df_time.groupby('particle'):
-                    axis_index.scatter(group['x'] - 1, group['y'] - 1, s=20, marker='o',
+                    axis_index.scatter(group['x'], group['y'], s=20, marker='o',
                                     linewidth=0.5, edgecolors='r', facecolors='none')
             if masks is not None and np.any(masks):
                 border_width = 3  # Padding to avoid the mask outline appearing at the image edge.
@@ -9992,7 +10093,7 @@ class Plots:
         if show_plot:
             plt.show()
         else:
-            plt.close()
+            plt.close(fig)
         return None
 
     def plot_cell_zoom_with_timecourse(
@@ -10049,7 +10150,7 @@ class Plots:
                     if col in row.columns and not row.empty:
                         spot_int_values[col].append(row[col].iloc[0])
                     else:
-                        spot_int_values[col].append(0)
+                        spot_int_values[col].append(np.nan)
 
         # — Ensure per-channel percentiles —
         if len(list_max_percentile) == 1:
@@ -10372,16 +10473,18 @@ class Plots:
 
     def plot_trajectories_and_mask(self, df, masks=None, filtered_image=None, plot_type='both', figsize=(20, 6),x_range=None,y_range=None, z_range=None,show_legend=True,z_view=None,time_point=None,voxel_xy_um=None,max_percentile=99.7,save_plots=False,plot_name='temp_trajectories.png', show_plot=True):
         plt.rcdefaults()
-        if 'Cell_ID' in df.columns:
-            elements_to_group = ['Cell_ID','particle']
+        if 'cell_id' in df.columns:
+            elements_to_group = ['cell_id', 'particle']
+        elif 'Cell_ID' in df.columns:
+            elements_to_group = ['Cell_ID', 'particle']
         else:
             elements_to_group = 'particle'
         ###################################
         ########     For 3D plots    ######
         ###################################
         if masks is not None:
-            number_masks = np.max(masks)
             list_contours = Utilities().masks_to_contours(masks)
+            number_masks = len(list_contours)
         else:
             number_masks = 0
         max_z_val = df['z'].max()
@@ -10505,7 +10608,7 @@ class Plots:
             else:
                 filtered_df = df
             for particle, group in filtered_df.groupby(elements_to_group):
-                ax_img.scatter(group['x']-1, group['y']-1, label=f'Particle {particle}', s=30, marker='o', linewidths=1, edgecolors='r', facecolors='none')
+                ax_img.scatter(group['x'], group['y'], label=f'Particle {particle}', s=30, marker='o', linewidths=1, edgecolors='r', facecolors='none')
             if not x_range is None:
                 ax_img.set_xlim(x_range)
             if not y_range is None:

@@ -843,3 +843,41 @@ def test_audit_8917da0_scripts_and_tasep_regressions(tmp_path):
             sys.path.remove(repo_str)
 
 
+def test_wave4_notebook_helpers_and_packaging_regressions(tmp_path):
+    """Wave 4: frap_utilities 5D/channel_order fixes, montage None-metadata guard, and direct torch dep."""
+    import importlib.util
+
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"torch>=2.0"' in pyproject
+
+    spec_frap = importlib.util.spec_from_file_location(
+        "wave4_frap_utilities",
+        REPO_ROOT / "notebooks" / "FRAP_examples" / "frap_utilities.py",
+    )
+    frap_utils = importlib.util.module_from_spec(spec_frap)
+    spec_frap.loader.exec_module(frap_utils)
+
+    # Default list_selected_frames=None & selected_color_channel=None stays 5D and writes PNG
+    img_5d = np.full((15, 1, 20, 20, 2), 100, dtype=np.uint16)
+    img_5d[:, 0, 8:12, 8:12, 0] = 500
+    out_rep = frap_utils.plot_images_frap_all_channels_representative(
+        img_5d, plot_name="wave4_rep", results_folder=tmp_path
+    )
+    assert Path(out_rep).exists()
+
+    # 2-channel plot_merged_image with channel_order=[0, 1] succeeds cleanly
+    roi_pm = np.array([[10.0, 10.0], [10.0, 10.0]])
+    out_m = frap_utils.plot_merged_image(
+        img_5d, roi_pm, length_kymograph_line=6,
+        cmap_list_imagej=["Greens", "Reds"],
+        channel_order=[0, 1], frame=0, plot_name="wave4_merge", results_folder=tmp_path,
+    )
+    assert Path(out_m).exists()
+
+    # montage.py launch_viewer handles None metadata safely without TypeError
+    montage_src = (REPO_ROOT / "notebooks" / "export_data" / "montage.py").read_text(encoding="utf-8")
+    assert "voxel_yx_nm is not None else 'N/A'" in montage_src
+    assert "time_interval is not None else 'N/A'" in montage_src
+
+
+

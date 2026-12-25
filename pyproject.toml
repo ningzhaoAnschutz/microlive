@@ -75,7 +75,8 @@ dependencies = [
     "PyQt5>=5.15,<5.15.12",
     "PyQt5-sip>=12.15,<12.20",
     
-    # ML/Analysis - Cellpose pulls PyTorch automatically
+    # ML/Analysis
+    "torch>=2.0",
     "cellpose>=3.1.0,<4.0",
     "trackpy>=0.6",
     "big-fish>=0.6",

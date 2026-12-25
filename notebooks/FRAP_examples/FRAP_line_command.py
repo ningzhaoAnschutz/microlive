@@ -75,8 +75,8 @@ def main():
     list_combined_image_paths = []
     list_df_tracking = []
     for i in range(len(list_names_concatenated_images)):
-        name_frap_plot = list_names_concatenated_images[i].replace(' ', '_')+'.png'
-        name_frap_plot_quantification = list_names_concatenated_images[i].replace(' ', '_')+'quantification.png'
+        name_frap_plot = results_folder.joinpath(list_names_concatenated_images[i].replace(' ', '_')+'.png')
+        name_frap_plot_quantification = results_folder.joinpath(list_names_concatenated_images[i].replace(' ', '_')+'quantification.png')
         combined_image_path = results_folder.joinpath('results_quantification_frap_'+str(i)+'.png')
         # This function segments the nuclei and background of the image and return the image in the correct format for the FRAP analysis
         image_TZXYC, image_TZXYC_masked, image_TXY, masks_TXY, pseudo_cytosol_masks_TXY, background_mask,frame_values = create_image_arrays(list_concatenated_images, selected_image=i,FRAP_channel_to_quantify=FRAP_channel_to_quantify,pretrained_model_segmentation=pretrained_model_segmentation,frap_time=frap_time,starting_changing_frame=starting_changing_frame, step_size_increase=step_size_increase, min_diameter=radius_roi_size_px*2)
@@ -193,9 +193,10 @@ def main():
         })
         list_combined_image_paths_fits.append(plot_name)
     df_fit = pd.DataFrame(fit_results)
-    # save the dataframe
     plt.close('all')
-    # save the dataframe
+    if df_fit.empty:
+        print('WARNING: No FRAP fits were produced.')
+        return
     path_fit_df = results_folder.joinpath('df_FRAP_fit_'+data_folder_path.stem+'.csv')
     df_fit.to_csv(path_fit_df, index=False)
 

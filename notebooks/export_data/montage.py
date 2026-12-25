@@ -523,23 +523,46 @@ def export_montage_from_data(
     print()
 
     rendered = []
-    for t in range(T):
-        if t == 0 or t == T - 1 or (t + 1) % 10 == 0:
-            print(f"  Frame {t + 1:>4d} / {T}")
-        arr = _render_single_frame(
-            maxz, t, channel_order, colors,
-            panel_titles, n_panels, voxel_yx_nm,
-            time_interval, show_scalebar, show_timestamp,
-            min_pcts, max_pcts, sigma, low_sigma,
-            fig_w, fig_h, dpi, crop=crop)
-        rendered.append(arr)
+    writer = None
+    avi_path = out_dir / f"{base}.avi"
+    avi_h = avi_w = 0
+    stream_avi_only = bool(export_avi and not export_tif)
+    try:
+        for t in range(T):
+            if t == 0 or t == T - 1 or (t + 1) % 10 == 0:
+                print(f"  Frame {t + 1:>4d} / {T}")
+            arr = _render_single_frame(
+                maxz, t, channel_order, colors,
+                panel_titles, n_panels, voxel_yx_nm,
+                time_interval, show_scalebar, show_timestamp,
+                min_pcts, max_pcts, sigma, low_sigma,
+                fig_w, fig_h, dpi, crop=crop)
+            if stream_avi_only:
+                if writer is None:
+                    avi_h, avi_w = arr.shape[:2]
+                    fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+                    writer = cv2.VideoWriter(str(avi_path), fourcc, fps, (avi_w, avi_h), isColor=True)
+                    if not writer.isOpened():
+                        writer.release()
+                        writer = None
+                        raise RuntimeError(f"Could not open VideoWriter for {avi_path}")
+                writer.write(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+            else:
+                rendered.append(arr)
+        if stream_avi_only and writer is not None:
+            writer.release()
+            writer = None
+            print(f"\n✅ AVI → {avi_path}")
+            print(f"   {T} frames, {avi_w}×{avi_h}, {fps} fps")
+    finally:
+        if writer is not None:
+            writer.release()
 
-    if export_avi and rendered:
-        avi_path = out_dir / f"{base}.avi"
-        h, w = rendered[0].shape[:2]
+    if export_avi and not stream_avi_only and rendered:
+        avi_h, avi_w = rendered[0].shape[:2]
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
         writer = cv2.VideoWriter(str(avi_path), fourcc, fps,
-                                 (w, h), isColor=True)
+                                 (avi_w, avi_h), isColor=True)
         if not writer.isOpened():
             writer.release()
             raise RuntimeError(f"Could not open VideoWriter for {avi_path}")
@@ -547,7 +570,7 @@ def export_montage_from_data(
             writer.write(cv2.cvtColor(frm, cv2.COLOR_RGB2BGR))
         writer.release()
         print(f"\n✅ AVI → {avi_path}")
-        print(f"   {len(rendered)} frames, {w}×{h}, {fps} fps")
+        print(f"   {len(rendered)} frames, {avi_w}×{avi_h}, {fps} fps")
 
     if export_tif and rendered:
         tif_path = out_dir / f"{base}.tif"
@@ -828,8 +851,8 @@ def launch_viewer(data: dict, channel_order: list, panel_titles: list,
         w_scalebar, w_timestamp,
         widgets.HTML(
             f"<div style='color:#999; font-size:11px; margin-top:4px'>"
-            f"Pixel size: {voxel_yx_nm:.1f} nm/px<br>"
-            f"Time interval: {time_interval:.4f} s</div>")])
+            f"Pixel size: {f'{voxel_yx_nm:.1f} nm/px' if voxel_yx_nm is not None else 'N/A'}<br>"
+            f"Time interval: {f'{time_interval:.4f} s' if time_interval is not None else 'N/A'}</div>")])
     controls = widgets.VBox(
         [ctrl_display, ctrl_colors, ctrl_overlays],
         layout=widgets.Layout(width='440px', padding='8px'))

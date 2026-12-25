@@ -202,7 +202,7 @@ def find_frap_coordinates(image_TXY, frap_time, stable_FRAP_channel, min_diamete
         return None, None
 
 
-def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', frap_time=None, pixel_dilation_pseudo_cytosol=10,stable_FRAP_channel=0,min_diameter=10):
+def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', frap_time=None, pixel_dilation_pseudo_cytosol=10,stable_FRAP_channel=0,min_diameter=10, image_TXY_frap=None):
     """
     Segment nuclei in FRAP image stack using Cellpose.
     
@@ -321,9 +321,10 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         # Get unique mask labels (excluding background)
         mask_labels = np.unique(masks_frap)
         mask_labels = mask_labels[mask_labels != 0]
+        image_for_bleach = image_TXY_frap.astype(np.float32) if image_TXY_frap is not None else image_TXY
         for label in mask_labels:
             mask = masks_frap == label
-            image_TXY_masked = image_TXY * mask
+            image_TXY_masked = image_for_bleach * mask
             x_coord_frap_roi, y_coord_frap_roi = find_frap_coordinates(image_TXY_masked, frap_time, stable_FRAP_channel, min_diameter=min_diameter)
             if x_coord_frap_roi is not None:
                 selected_mask_frap = mask
@@ -333,7 +334,7 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
             selected_mask_frap = None
     else:
         selected_mask_frap = None
-    if selected_mask_frap is None:
+    if frap_time is not None and selected_mask_frap is None:
         return None, None, None
     
     for step in range(num_steps):
@@ -366,10 +367,15 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
             )
             list_masks_cyto.append(masks_cyto)
         if frap_time is None:
-            # Selecting the mask that is in the center of the image
+            # Selecting the mask that is in the center of the image (fallback to largest non-zero mask)
             selected_mask_id = masks[masks.shape[0] // 2, masks.shape[1] // 2]
-            if selected_mask_id == 0 and step > 0:
+            if selected_mask_id == 0 and step > 0 and list_selected_mask_id[step - 1] != 0:
                 selected_mask_id = list_selected_mask_id[step - 1]
+            if selected_mask_id == 0:
+                labels = np.unique(masks)
+                labels = labels[labels != 0]
+                if len(labels) > 0:
+                    selected_mask_id = max(labels, key=lambda lbl: int(np.sum(masks == lbl)))
             list_selected_mask_id.append(selected_mask_id)
             selected_masks = masks == selected_mask_id
         else:
@@ -464,7 +470,15 @@ def create_image_arrays(list_concatenated_images, selected_image=0, FRAP_channel
     image_TXY_stable_FRAP = image_TZXYC[:,0,:,:,stable_FRAP_channel] # shape (T X Y)
     image_TXY_stable_FRAP_8bit = _scale_to_255(image_TXY_stable_FRAP)
 
-    masks_TXY, background_mask, pseudo_cytosol_masks_TXY = segment_image(image_TXY_stable_FRAP_8bit, step_size=segmentation_step_size, pretrained_model_segmentation=pretrained_model_segmentation,frap_time=frap_time,stable_FRAP_channel=FRAP_channel_to_quantify,min_diameter=min_diameter)
+    masks_TXY, background_mask, pseudo_cytosol_masks_TXY = segment_image(
+        image_TXY_stable_FRAP_8bit,
+        step_size=segmentation_step_size,
+        pretrained_model_segmentation=pretrained_model_segmentation,
+        frap_time=frap_time,
+        stable_FRAP_channel=FRAP_channel_to_quantify,
+        min_diameter=min_diameter,
+        image_TXY_frap=_scale_to_255(image_TXY),
+    )
    
     if masks_TXY is None:
         return None, None, None, None, None, None, None
@@ -1288,7 +1302,7 @@ def _compute_r_squared_and_plot_frap(
     if suptitle is not None:
         fig.suptitle(suptitle, fontsize=16)
     plt.tight_layout()
-    if save_plot:
+    if save_plot and plot_name is not None:
         plt.savefig(plot_name, dpi=300)
     if show_plot:
         plt.show()
@@ -1297,18 +1311,38 @@ def _compute_r_squared_and_plot_frap(
     return r_squared_single, r_squared_double
 
 
+def _resolve_frap_index(time_arr, frap_time):
+    """Convert an integer frame index or float time value into a valid post-bleach start index."""
+    if isinstance(frap_time, (int, np.integer)):
+        idx = int(frap_time)
+    elif isinstance(frap_time, (float, np.floating)):
+        if float(frap_time).is_integer() and 0 <= int(frap_time) < len(time_arr):
+            idx = int(frap_time)
+        else:
+            idx = int(np.searchsorted(time_arr, float(frap_time)))
+    else:
+        raise TypeError(f"frap_time must be an int frame index or float time, got {type(frap_time).__name__}.")
+    if idx < 0 or idx >= len(time_arr):
+        raise ValueError(f"frap_time={frap_time!r} resolved to out-of-range index {idx} for length {len(time_arr)}.")
+    return idx
+
+
 def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True, save_plot=True, plot_name='temp.png', show_plot=True):
+    time_arr = np.asarray(time, dtype=float)
+    int_arr = np.asarray(intensity, dtype=float)
+    frap_idx = _resolve_frap_index(time_arr, frap_time)
     # time and intensity before the bleach
-    time_before = time[:frap_time]
-    intensity_before = intensity[:frap_time]
-    # time and intensity after the bleach
-    time = time[frap_time:]
-    intensity = intensity[frap_time:]
-    # Define the single and double exponential models
+    time_before = time_arr[:frap_idx]
+    intensity_before = int_arr[:frap_idx]
+    # time and intensity after the bleach (fit relative to t0 = time_post[0])
+    time_post = time_arr[frap_idx:]
+    intensity_post = int_arr[frap_idx:]
+    t0 = float(time_post[0])
+    # Define the single and double exponential models (evaluated on elapsed time t - t0)
     def frap_model_single_exp(t, I_0, a, b):
-        return I_0 - (a * np.exp(-b * t))
+        return I_0 - (a * np.exp(-b * (t - t0)))
     def frap_model_double_exp(t, I_0, a, b, g, d):
-        return I_0 - (a * np.exp(-b * t)) - (g * np.exp(-d * t))
+        return I_0 - (a * np.exp(-b * (t - t0))) - (g * np.exp(-d * (t - t0)))
     # Initial guesses for parameters
     p0_single = [1, 0.5, 0.005]
     p0_double = [1, 0.5, 0.005, 1, 0.5]
@@ -1316,23 +1350,33 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
     flag_single = False
     flag_double = False
     try:
-        params_single, _ = curve_fit(frap_model_single_exp, time, intensity, p0=p0_single)
-        flag_single = True
+        params_single, _ = curve_fit(frap_model_single_exp, time_post, intensity_post, p0=p0_single, maxfev=10000)
         t_half_single = np.log(2) / params_single[2]
+        flag_single = bool(np.isfinite(t_half_single) and t_half_single > 0)
+        if not flag_single:
+            params_single = [np.nan, np.nan, np.nan]
+            t_half_single = np.nan
     except Exception:
         params_single = [np.nan, np.nan, np.nan]
         t_half_single = np.nan
     try:
-        params_double, _ = curve_fit(frap_model_double_exp, time, intensity, p0=p0_double)
-        flag_double = True
+        params_double, _ = curve_fit(frap_model_double_exp, time_post, intensity_post, p0=p0_double, maxfev=10000)
         t_half_double_1st_process = np.log(2) / params_double[2]
         t_half_double_2nd_process = np.log(2) / params_double[4]
+        flag_double = bool(
+            np.isfinite(t_half_double_1st_process) and t_half_double_1st_process > 0
+            and np.isfinite(t_half_double_2nd_process) and t_half_double_2nd_process > 0
+        )
+        if not flag_double:
+            params_double = [np.nan, np.nan, np.nan, np.nan, np.nan]
+            t_half_double_1st_process = np.nan
+            t_half_double_2nd_process = np.nan
     except Exception:
         params_double = [np.nan, np.nan, np.nan, np.nan, np.nan]
         t_half_double_1st_process = np.nan
         t_half_double_2nd_process = np.nan
     r_squared_single, r_squared_double = _compute_r_squared_and_plot_frap(
-        time_before, intensity_before, time, intensity,
+        time_before, intensity_before, time_post, intensity_post,
         frap_model_single_exp, frap_model_double_exp,
         params_single, params_double, flag_single, flag_double,
         t_half_single, t_half_double_1st_process, t_half_double_2nd_process,
@@ -1343,46 +1387,61 @@ def fit_model_to_frap(time, intensity, frap_time,suptitle=None, show_time_before
 
 
 def fit_model_to_frap_immobile_fraction(time, intensity, frap_time,suptitle=None, show_time_before_bleaching=True,save_plot=True, plot_name='temp.png', show_plot=True):
+    time_arr = np.asarray(time, dtype=float)
+    int_arr = np.asarray(intensity, dtype=float)
+    frap_idx = _resolve_frap_index(time_arr, frap_time)
     # time and intensity before the bleach
-    time_before = time[:frap_time]
-    intensity_before = intensity[:frap_time]
-    # time and intensity after the bleach
-    time = time[frap_time:]
-    intensity = intensity[frap_time:]
-    # Define the single and double exponential models
+    time_before = time_arr[:frap_idx]
+    intensity_before = int_arr[:frap_idx]
+    # time and intensity after the bleach (fit relative to t0 = time_post[0])
+    time_post = time_arr[frap_idx:]
+    intensity_post = int_arr[frap_idx:]
+    t0 = float(time_post[0])
+    # Define the single and double exponential models (evaluated on elapsed time t - t0)
     def frap_model_single_exp(t, f_imm, tau, I_0):
-        return (1 - f_imm) * (1 - np.exp(-t / tau)) + I_0 * f_imm
+        return (1 - f_imm) * (1 - np.exp(-(t - t0) / tau)) + I_0
     def frap_model_double_exp(t, f_imm, tau1, tau2, I_0):
-        return (1 - f_imm) * (1 - np.exp(-t / tau1)) + f_imm * (1 - np.exp(-t / tau2)) + I_0
+        return (1 - f_imm) * (1 - np.exp(-(t - t0) / tau1)) + f_imm * (1 - np.exp(-(t - t0) / tau2)) + I_0
     # Initial guesses for parameters
-    p0_single = [1 - intensity.max(), 50, intensity.min()]
-    p0_double = [1 - intensity.max(), 50, 5, intensity.min()]
-    # Fit the models
+    p0_single = [1 - intensity_post.max(), 50, intensity_post.min()]
+    p0_double = [1 - intensity_post.max(), 50, 5, intensity_post.min()]
+    # Fit the models (Option A: convert exponential time constants tau to t_half = tau * ln(2))
+    ln2 = np.log(2.0)
     flag_single = False
     flag_double = False
     try:
-        params_single, _ = curve_fit(frap_model_single_exp, time, intensity, p0=p0_single)
-        flag_single = True
-        t_half_single = params_single[1]
-
-        if t_half_single < 0 or t_half_single > 2000:
-            flag_single = True
+        params_single, _ = curve_fit(frap_model_single_exp, time_post, intensity_post, p0=p0_single, maxfev=10000)
+        t_half_single = float(params_single[1] * ln2)
+        if not np.isfinite(t_half_single) or t_half_single <= 0 or t_half_single > 2000:
+            flag_single = False
             t_half_single = np.nan
             params_single = [np.nan, np.nan, np.nan]
+        else:
+            flag_single = True
     except Exception:
         params_single = [np.nan, np.nan, np.nan]
         t_half_single = np.nan
     try:
-        params_double, _ = curve_fit(frap_model_double_exp, time, intensity, p0=p0_double)
-        flag_double = True
-        t_half_double_1st_process = params_double[1]
-        t_half_double_2nd_process = params_double[2]
+        params_double, _ = curve_fit(frap_model_double_exp, time_post, intensity_post, p0=p0_double, maxfev=10000)
+        t_half_double_1st_process = float(params_double[1] * ln2)
+        t_half_double_2nd_process = float(params_double[2] * ln2)
+        if (
+            not np.isfinite(t_half_double_1st_process) or not np.isfinite(t_half_double_2nd_process)
+            or t_half_double_1st_process <= 0 or t_half_double_2nd_process <= 0
+            or t_half_double_1st_process > 2000 or t_half_double_2nd_process > 2000
+        ):
+            flag_double = False
+            t_half_double_1st_process = np.nan
+            t_half_double_2nd_process = np.nan
+            params_double = [np.nan, np.nan, np.nan, np.nan]
+        else:
+            flag_double = True
     except Exception:
         params_double = [np.nan, np.nan, np.nan, np.nan]
         t_half_double_1st_process = np.nan
         t_half_double_2nd_process = np.nan
     r_squared_single, r_squared_double = _compute_r_squared_and_plot_frap(
-        time_before, intensity_before, time, intensity,
+        time_before, intensity_before, time_post, intensity_post,
         frap_model_single_exp, frap_model_double_exp,
         params_single, params_double, flag_single, flag_double,
         t_half_single, t_half_double_1st_process, t_half_double_2nd_process,

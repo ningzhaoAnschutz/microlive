@@ -238,9 +238,10 @@ def plot_images_frap_all_channels_representative(
     if results_folder is None:
         results_folder = Path('.').resolve()
     if list_selected_frames is None:
-        list_selected_frames = [0, 11, 40, 100, 139]
-        image_TZXYC = image_TZXYC[..., selected_color_channel]
-        image_TZXYC = np.expand_dims(image_TZXYC, axis=-1)
+        n_t = image_TZXYC.shape[0]
+        list_selected_frames = [f for f in (0, 11, 40, 100, 139) if f < n_t] or [0]
+    if selected_color_channel is not None:
+        image_TZXYC = image_TZXYC[..., [selected_color_channel]]
 
     number_color_channels = image_TZXYC.shape[-1]
     num_frames = len(list_selected_frames)
@@ -354,7 +355,7 @@ def plot_images_frap_all_channels_representative(
     out_svg = results_folder.joinpath('time_courses_' + plot_name + '.svg')
     plt.savefig(out_svg, dpi=900, bbox_inches='tight', pad_inches=0.1)
 
-    plt.show()
+    plt.close(fig)
     
     return out_png
 
@@ -627,9 +628,18 @@ def plot_merged_image(
     C = img.shape[-1]
     if len(cmap_list_imagej) < C:
         raise ValueError("Not enough colormaps")
+    active_order = list(range(C))
+    rgb_order = [0, 1, 2]
+    if channel_order is not None:
+        if len(channel_order) == 3 and all(0 <= int(c) < 3 for c in channel_order):
+            rgb_order = [int(c) for c in channel_order]
+        elif all(0 <= int(c) < C for c in channel_order):
+            active_order = [int(c) for c in channel_order]
+        else:
+            raise ValueError(f"Invalid channel_order={channel_order!r} for {C}-channel image.")
     
     merged = np.zeros((H, W, 3), dtype=np.float32)
-    for i in range(C):
+    for i in active_order:
         ch = img[..., i]
         p1, p99 = np.percentile(ch, 0.1), np.percentile(ch, 99.9)
         ch = np.clip(ch, p1, p99)
@@ -641,13 +651,10 @@ def plot_merged_image(
         col = _get_colormap(cmap_list_imagej[i])(ch)[..., :3]
         merged += col
     
-    merged /= float(C)
+    merged /= float(max(len(active_order), 1))
     merged = np.clip(merged, 0, 1)
     merged = exposure.equalize_adapthist(merged, clip_limit=clip_limit)
-    
-    if channel_order is None:
-        channel_order = [0, 1, 2]
-    merged = merged[..., channel_order]
+    merged = merged[..., rgb_order]
     
     fig, ax = plt.subplots(figsize=(8, 8))
     ax.imshow(merged, interpolation='bicubic')
@@ -671,7 +678,7 @@ def plot_merged_image(
     out_png = results_folder.joinpath(f"{plot_name}.png")
     plt.savefig(out_png, dpi=1500, bbox_inches='tight', pad_inches=0.05,
                 facecolor='white', edgecolor='none', format='png')
-    plt.show()
+    plt.close(fig)
     
     return out_png
 

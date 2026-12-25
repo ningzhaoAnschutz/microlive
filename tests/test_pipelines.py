@@ -165,16 +165,16 @@ def test_pipeline_frap_exponential_fits_and_mask_interpolation(monkeypatch):
         assert t_half_single == pytest.approx(25.0, rel=1e-2)
         assert r2_single > 0.999
 
-        # Synthetic immobile-fraction recovery: f_imm = 0.2, tau = 30.0 s, I_0 = 0.0
+        # Synthetic immobile-fraction recovery: f_imm = 0.2, tau = 30.0 s -> t_half = 30.0 * ln(2)
         i_imm = np.concatenate([np.ones(frap_time), (1.0 - 0.2) * (1.0 - np.exp(-t_post / 30.0))])
-        tau_single, _, _, r2_imm, _ = pipeline_FRAP.fit_model_to_frap_immobile_fraction(
+        t_half_imm, _, _, r2_imm, _ = pipeline_FRAP.fit_model_to_frap_immobile_fraction(
             time=time,
             intensity=i_imm,
             frap_time=frap_time,
             suptitle="Synthetic FRAP immobile test",
             save_plot=False,
         )
-        assert tau_single == pytest.approx(30.0, rel=2e-2)
+        assert t_half_imm == pytest.approx(30.0 * np.log(2.0), rel=2e-2)
         assert r2_imm > 0.999
     finally:
         plt.close("all")
@@ -877,6 +877,54 @@ def test_audit_8917da0_pipeline_regressions(tmp_path):
     assert ": 130000\n" in txt_130
     with pytest.raises(ValueError, match="pixel_xy_um"):
         pfe.metadata_folding_efficiency(filename=tmp_path / "meta_bad.txt", pixel_xy_um=0.0, voxel_z_um=0.3, **_meta_base)
+
+
+def test_wave2_frap_unshifted_option_a_and_fallback(monkeypatch):
+    """Wave 2 BUG-05/06: unshifted t-t0 fit, Option A t_half=tau*ln(2), flag_single=False on NaN, frap_time=None."""
+    dt = np.linspace(0, 80, 41)
+    t_full = np.concatenate([np.linspace(0, 18, 10), 20.0 + dt])
+    pre = np.ones(10)
+    post = 0.8 * (1.0 - np.exp(-dt / 10.0))  # true tau=10.0, true t_half=6.9315
+    int_full = np.concatenate([pre, post])
+    t_half_s, _, _, r2_s, _ = pipeline_FRAP.fit_model_to_frap_immobile_fraction(
+        t_full, int_full, frap_time=10, save_plot=False, show_plot=False
+    )
+    assert t_half_s == pytest.approx(10.0 * np.log(2.0), rel=1e-2)
+    assert r2_s > 0.999
+
+    # Float frap_time in seconds works
+    t_half_f, _, _, r2_f, _ = pipeline_FRAP.fit_model_to_frap(
+        t_full, np.concatenate([pre, 0.2 + post]), frap_time=20.0, save_plot=False, show_plot=False
+    )
+    assert t_half_f == pytest.approx(10.0 * np.log(2.0), rel=1e-2)
+    assert r2_f > 0.999
+
+    # Flat/out-of-range immobile fit sets flag_single=False (r2_single is NaN, not crashing/plotting NaN)
+    flat_post = np.linspace(0.1, 0.1001, 41)
+    t_half_bad, _, _, r2_bad, _ = pipeline_FRAP.fit_model_to_frap_immobile_fraction(
+        t_full, np.concatenate([pre, flat_post]), frap_time=10, save_plot=False, show_plot=False
+    )
+    assert np.isnan(t_half_bad) and np.isnan(r2_bad)
+
+    # segment_image(frap_time=None) reaches center-cell fallback
+    mov_frap = np.ones((4, 32, 32), dtype=np.uint8) * 100
+    m_center = np.zeros((32, 32), dtype=np.int32)
+    m_center[10:22, 10:22] = 1
+
+    class _FakeCPCenter:
+        def __init__(self, **_kw):
+            pass
+
+        def eval(self, *_a, **_kw):
+            return (m_center.copy(), None, None)
+
+    with patch.object(pipeline_FRAP.models, "CellposeModel", _FakeCPCenter):
+        masks_txy, bg_mask, cyto_mask = pipeline_FRAP.segment_image(
+            mov_frap, step_size=2, pretrained_model_segmentation=None, frap_time=None
+        )
+    assert masks_txy is not None and masks_txy.shape == (4, 32, 32) and np.any(masks_txy > 0)
+    assert bg_mask.shape == (32, 32) and cyto_mask.shape == (4, 32, 32)
+
 
 
 

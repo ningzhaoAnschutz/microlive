@@ -561,6 +561,29 @@ def process_single_image(
         masks = masks.astype(np.uint8)
         tifffile.imwrite(str(mask_file_path), masks, dtype='uint8')
 
+    # Resolve and validate frame time interval before photobleaching and ParticleTracking so timestamps match MSD
+    if (
+        image_time_interval is not None
+        and np.isfinite(float(image_time_interval))
+        and float(image_time_interval) > 0
+    ):
+        effective_time_interval = float(image_time_interval)
+    elif (
+        step_size_in_sec is not None
+        and np.isfinite(float(step_size_in_sec))
+        and float(step_size_in_sec) > 0
+    ):
+        effective_time_interval = float(step_size_in_sec)
+        print(
+            f'Warning: image_time_interval missing or non-positive ({image_time_interval!r}). '
+            f'Using explicit step_size_in_sec: {step_size_in_sec} seconds.'
+        )
+    else:
+        raise ValueError(
+            f"Missing valid frame time interval: image_time_interval={image_time_interval!r}, "
+            f"step_size_in_sec={step_size_in_sec!r}. Provide a finite positive interval."
+        )
+
     # Apply photobleaching correction if requested
     if apply_photobleaching_correction:
         file_path_photobleaching = results_folder.joinpath('photobleaching.png')
@@ -569,7 +592,8 @@ def process_single_image(
             mask_YX=masks,
             show_plot=False,
             mode=photobleaching_mode,
-            plot_name=file_path_photobleaching
+            plot_name=file_path_photobleaching,
+            time_interval_seconds=effective_time_interval,
         ).apply_photobleaching_correction()
     else:
         corrected_image = tested_image
@@ -615,29 +639,6 @@ def process_single_image(
     else:
         starting_threshold = [particle_detection_threshold] * len(channels_spots)
         ref_thresholds = None
-
-    # Resolve and validate frame time interval before ParticleTracking so timestamps match MSD
-    if (
-        image_time_interval is not None
-        and np.isfinite(float(image_time_interval))
-        and float(image_time_interval) > 0
-    ):
-        effective_time_interval = float(image_time_interval)
-    elif (
-        step_size_in_sec is not None
-        and np.isfinite(float(step_size_in_sec))
-        and float(step_size_in_sec) > 0
-    ):
-        effective_time_interval = float(step_size_in_sec)
-        print(
-            f'Warning: image_time_interval missing or non-positive ({image_time_interval!r}). '
-            f'Using explicit step_size_in_sec: {step_size_in_sec} seconds.'
-        )
-    else:
-        raise ValueError(
-            f"Missing valid frame time interval: image_time_interval={image_time_interval!r}, "
-            f"step_size_in_sec={step_size_in_sec!r}. Provide a finite positive interval."
-        )
 
     # Run particle tracking (propagate errors loudly per AGENTS.md §1)
     list_dataframes_trajectories, _ = mi.ParticleTracking(
