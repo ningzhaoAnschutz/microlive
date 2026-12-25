@@ -524,3 +524,111 @@ def test_round2_audit_pipeline_regressions(tmp_path, monkeypatch):
     )
     assert res_pos["passed"] is False
 
+
+def test_wave_b_pipeline_regressions(tmp_path, monkeypatch):
+    """Regressions for Wave B fixes across FISH, particle tracking, folding efficiency, and FRAP."""
+    # 1. pipeline_FISH rejects invalid threshold_method loudly
+    vol_fish = np.zeros((1, 3, 32, 32, 1), dtype=np.uint16)
+    with pytest.raises(ValueError, match="Unsupported threshold_method"):
+        pipeline_FISH.resolve_thresholds(
+            vol_fish, [0], [None], 5, 2, [300.0, 130.0], 1000, threshold_method="invalid_typo"
+        )
+
+    # 2. pipeline_particle_tracking: default metric is 'max_area', propagates step_size_in_sec,
+    # keeps Ch1 when Ch0 is empty, tags image_id in CSV, and rejects missing watershed channel
+    import inspect
+    assert inspect.signature(pipeline_particle_tracking.process_single_image).parameters[
+        "segmentation_selection_metric"
+    ].default == "max_area"
+
+    captured_dt = {}
+
+    def _fake_pt_init(self, *args, **kwargs):
+        captured_dt["step_size_in_sec"] = kwargs.get("step_size_in_sec")
+        self._empty_return = False
+
+    df_ch1 = pd.DataFrame([
+        {"image_id": 0, "cell_id": 0, "spot_type": 1, "particle": 1, "frame": 0, "x": 10.0, "y": 10.0, "z": 0.0, "spot_int_ch_1": 100.0, "snr_ch_1": 4.0},
+        {"image_id": 0, "cell_id": 0, "spot_type": 1, "particle": 1, "frame": 1, "x": 10.5, "y": 10.5, "z": 0.0, "spot_int_ch_1": 105.0, "snr_ch_1": 4.2},
+    ])
+    mask = np.ones((32, 32), dtype=np.uint16)
+    vol_pt = np.zeros((2, 2, 32, 32, 2), dtype=np.uint16)
+    out_pt = tmp_path / "pt_wave_b"
+    with (
+        patch.object(mi.ParticleTracking, "__init__", _fake_pt_init),
+        patch.object(mi.ParticleTracking, "run", return_value=([pd.DataFrame(), df_ch1], None)),
+        patch.object(mi.CellSegmentation, "calculate_masks", return_value=(mask, None, None)),
+        patch.object(mi.Plots, "plot_histograms_from_df", return_value=[1.0]),
+        patch.object(mi.Plots, "plot_image_pixel_intensity_distribution", return_value=[1.0]),
+        patch.object(mi.Plots, "plot_images", return_value=None),
+        patch.object(mi.Plots, "plot_crops_properties", return_value=None),
+        patch.object(mi.Utilities, "get_metadata_folder", return_value=tmp_path),
+        patch.object(mi.Utilities, "combine_images_vertically", return_value=None),
+    ):
+        res_pt, _, _, _ = pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path, selected_image=3, channels_spots=[0, 1],
+            show_plot=False, list_images=[vol_pt] * 4, list_names=["s0", "s1", "s2", "s3"],
+            pixel_xy_um=0.13, voxel_z_um=0.30, image_time_interval=2.5,
+            particle_detection_threshold=100.0, calculate_MSD=False,
+            calculate_correlations=False, results_folder_path=out_pt,
+        )
+    assert captured_dt["step_size_in_sec"] == 2.5
+    assert set(res_pt["spot_type"].unique()) == {1}
+    assert set(res_pt["image_id"].unique()) == {3}
+    csv_matches = list(out_pt.rglob("tracking_results.csv"))
+    assert csv_matches and int(pd.read_csv(csv_matches[0])["image_id"].iloc[0]) == 3
+
+    with pytest.raises(ValueError, match="channels_cytosol"):
+        pipeline_particle_tracking.process_single_image(
+            data_folder_path=tmp_path, selected_image=0, channels_spots=[0],
+            channels_cytosol=None, use_watershed=True, recalculate_mask=True,
+            show_plot=False, list_images=[vol_pt], list_names=["ws"],
+            pixel_xy_um=0.13, voxel_z_um=0.30, results_folder_path=tmp_path / "ws_fail",
+        )
+
+    # 3. pipeline_folding_efficiency converts µm -> nm without truncating 0.13 to 0
+    meta_f = tmp_path / "fold_um_meta.txt"
+    metadata_folding_efficiency(
+        filename=meta_f, computer_user_name="u", original_lif_name="synth.lif",
+        SNR_SELECTION_FOR_CHANNEL_1=1.5, SNR_SELECTION_FOR_CHANNEL_0=1.2,
+        MIN_LEN_TRAJECTORY=5, MEMORY=1, SPOT_SIZE_PX=5, PLOT_FILTERED_IMAGES=False,
+        MIN_INTENSITY_FOR_BACKGROUND=10, MIN_SPOTS_FOR_BACKGROUND=5,
+        use_max_tem_projection_for_plotting=True, max_spots_for_threshold=1000,
+        channels_cytosol=[0], channels_nucleus=[1], pixel_xy_um=0.13, voxel_z_um=0.30,
+        channel_for_tracking=1, channel_folding=0, CROP_SIZE_PX=11, max_crops_to_display=10,
+        selected_time_point=0, list_quality_text=[], maximum_spots_cluster=4,
+        ml_threshold=0.5, use_ml_for_spot_clasification=True,
+    )
+    meta_txt = meta_f.read_text(encoding="utf-8")
+    assert "pixel_xy_nm" in meta_txt and "130" in meta_txt and "300" in meta_txt
+
+    # 4. pipeline_FRAP: binary mask interpolation, token-boundary Cell1 vs Cell10, frap_time == T - 1
+    m0 = np.zeros((16, 16), dtype=np.uint8)
+    m1 = np.zeros((16, 16), dtype=np.uint8)
+    m0[2:10, 2:10] = 1
+    m1[4:12, 4:12] = 1
+    interp = pipeline_FRAP.interpolate_masks(np.stack([m0, m1]), step_size=4, total_frames=5)
+    assert int(interp[2].sum()) > 0  # previously collapsed to intersection or zero
+
+    m_lbl0 = m0 * 2
+    m_lbl1 = m1 * 5
+    interp_lbl = pipeline_FRAP.interpolate_masks(np.stack([m_lbl0, m_lbl1]), step_size=4, total_frames=5)
+    assert set(np.unique(interp_lbl[1])) == {0, 2}
+    assert set(np.unique(interp_lbl[3])) == {0, 5}
+
+    img_a = np.zeros((2, 1, 8, 8, 1), dtype=np.uint16)
+    out_concat, out_names, _ = pipeline_FRAP.concatenate_images(
+        [img_a, img_a, img_a],
+        ["Cell10/Pre", "Cell10/Pb1", "Cell1/Pb1"],
+        convert_to_8bit=False,
+    )
+    assert len(out_concat) == 1 and out_names == ["Cell10"]
+
+    frap_vol = np.zeros((5, 1, 16, 16, 1), dtype=np.uint16)
+    frap_masks = np.ones((5, 16, 16), dtype=np.uint8)
+    roi_res = pipeline_FRAP.detect_roi_by_difference(
+        frap_vol, frap_vol, frap_masks, frap_time=4, min_diameter=4.0, stable_FRAP_channel=0
+    )
+    assert roi_res == (None, None)
+
+

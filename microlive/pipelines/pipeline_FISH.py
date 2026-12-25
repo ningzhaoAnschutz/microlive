@@ -764,6 +764,11 @@ def resolve_thresholds(
         ndim=3,
     )
 
+    if threshold_method not in ('kneedle', 'elbow'):
+        raise ValueError(
+            f"Unsupported threshold_method={threshold_method!r}; expected 'elbow' or 'kneedle'."
+        )
+
     if threshold_method == 'kneedle':
         resolved = []
         ref_thr = []
@@ -1689,7 +1694,7 @@ def _render_per_image_channel_boxplot(
                 if len(vals) == 0:
                     continue
                 mean = vals.mean()
-                sem = vals.std() / (len(vals) ** 0.5) if len(vals) > 1 else 0
+                sem = vals.std(ddof=1) / (len(vals) ** 0.5) if len(vals) > 1 else 0.0
                 print(f'    {name}: {mean:.1f} +/- {sem:.2f}  (n={len(vals)})')
 
         plt.tight_layout()
@@ -1872,6 +1877,8 @@ def build_pdf_report(pdf_path, per_image_png_paths, per_image_labels,
     if overview_pages is not None:
         for ov_label, ov_path in overview_pages:
             _add_full_page(pdf, f'Summary -- {ov_label}', ov_path)
+    elif summary_png_path is not None:
+        _add_full_page(pdf, 'Summary -- Spot Counts', summary_png_path)
 
     # Per-image sections
     n_images = len(per_image_png_paths)
@@ -2182,7 +2189,11 @@ def pipeline_multicell_spot_detection(
                     # Build mask_cyto as the primary mask (pipeline convention)
                     if mask_cyto is None:
                         mask_cyto = mask_nuc
-                    mask_cno = None
+                        mask_cno = None
+                    elif mask_nuc is not None:
+                        mask_cno = np.where((mask_cyto > 0) & (mask_nuc == 0), mask_cyto, 0).astype(mask_cyto.dtype)
+                    else:
+                        mask_cno = None
                     n_cells = int(np.max(mask_cyto)) if mask_cyto is not None else 0
                     print(f"    segmentation: loaded cached masks "
                           f"({n_cells} cells)")
@@ -2314,7 +2325,10 @@ def pipeline_multicell_spot_detection(
                 # (segmentation and FOV overview are excluded from PDF)
                 image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
                 # Gallery pages: each page contains up to 4 cell-rows
-                gallery_pages = sorted(tmp_image_dir.glob('gallery_page_*.png'))
+                gallery_pages = sorted(
+                    tmp_image_dir.glob('gallery_page_*.png'),
+                    key=lambda p: int(m.group(1)) if (m := re.search(r'(\d+)$', p.stem)) else 0,
+                )
                 for gp in gallery_pages:
                     page_num = gp.stem.replace('gallery_page_', '')
                     image_extra_pages.append(
@@ -2394,6 +2408,8 @@ def pipeline_multicell_spot_detection(
             max_spots_for_threshold=max_spots_for_threshold,
             threshold_sensitivity=threshold_sensitivity,
             threshold_method=threshold_method,
+            fast_gaussian_fit=fast_gaussian_fit,
+            snr_method=snr_method,
             decompose_dense_regions=decompose_dense_regions,
             decompose_alpha=decompose_alpha,
             decompose_beta=decompose_beta,
@@ -2415,11 +2431,17 @@ def pipeline_multicell_spot_detection(
 
         # --- PDF report ---
         if save_pdf_report and overlay_paths:
+            overview_pages = [
+                (lbl, p)
+                for lbl, p in [('Spot Counts', summary_png), ('Spots per Cell', boxplot_png)]
+                if p.exists()
+            ]
             build_pdf_report(
                 results_folder_path / 'summary_report.pdf',
                 overlay_paths, overlay_labels, summary_png,
                 per_image_extra_pages=extra_pages_per_image,
                 per_image_cell_dirs=cell_dirs_per_image,
+                overview_pages=overview_pages,
             )
 
         # Real spots have ``spot_id >= 0``; the engine injects rows with

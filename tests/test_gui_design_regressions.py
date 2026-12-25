@@ -2566,3 +2566,120 @@ def test_round2_audit_gui_registration_acf_slider_tree_and_masks(
         win._correlation_recompute_timer.stop()
 
 
+def test_wave_b_gui_regressions(design_window, monkeypatch):
+    """Regressions for Wave B GUI state, TYX mask, provenance, timer, and math fixes."""
+    win = design_window
+
+    # 1. _resolve_tracking_image_source prefers registered_image over raw image_stack
+    raw_arr = np.zeros((2, 1, 16, 16, 1), dtype=np.uint16)
+    reg_arr = np.ones((2, 1, 16, 16, 1), dtype=np.uint16)
+    win.image_stack = raw_arr
+    win.registered_image = reg_arr
+    win.corrected_image = None
+    win.image_source_combo.setCurrentText("Original Image")
+    src, actual, _ = win._resolve_tracking_image_source()
+    assert src is reg_arr and actual == "registered"
+
+    # 2. compute_merged_image handles 4D ZYXC arrays without shape[2] crash
+    stack_4d = np.zeros((2, 16, 16, 2), dtype=np.uint16)
+    stack_4d[..., 0] = 500
+    stack_4d[..., 1] = 800
+    win.image_stack = stack_4d
+    win.registered_image = None
+    win.number_color_channels = 2
+    merged_4d = win.compute_merged_image(use_brightness_slider=False)
+    assert merged_4d is not None and merged_4d.shape == (16, 16, 3)
+
+    # 3. on_remove_unpaired_cells_changed remaps cyto & nuc TYX with ONE shared ID map
+    cyto_tyx = np.zeros((2, 24, 24), dtype=np.uint16)
+    nuc_tyx = np.zeros((2, 24, 24), dtype=np.uint16)
+    cyto_tyx[:, 2:6, 2:6] = 1     # unpaired cyto
+    cyto_tyx[:, 10:18, 10:18] = 2 # paired cell 2
+    nuc_tyx[:, 12:16, 12:16] = 2  # paired nuc 2
+    win.use_tyx_masks = True
+    win.cellpose_masks_cyto_tyx = cyto_tyx.copy()
+    win.cellpose_masks_nuc_tyx = nuc_tyx.copy()
+    win.cellpose_masks_cyto = cyto_tyx[0].copy()
+    win.cellpose_masks_nuc = nuc_tyx[0].copy()
+    with patch.object(win, "plot_cellpose_results"):
+        win.on_remove_unpaired_cells_changed(Qt.Checked)
+    assert set(np.unique(win.cellpose_masks_cyto_tyx)) == {0, 1}
+    assert set(np.unique(win.cellpose_masks_nuc_tyx)) == {0, 1}
+
+    # 4. Edit sub-tab loads and saves back to *_tyx when use_tyx_masks is True
+    win._refresh_edit_mask_selector()
+    idx_cyto = win.edit_mask_selector.findData("cellpose_cyto")
+    assert idx_cyto > 0
+    with patch.object(win, "plot_edit_mode"):
+        win.on_edit_mask_selector_changed(idx_cyto)
+    assert win.edit_source_is_tyx is True
+    assert win.edit_original_mask.ndim == 3
+    win.edit_working_mask[0, 0] = 0
+    with patch.object(win, "plot_edit_mode"):
+        win.apply_and_save_edits()
+    assert win.cellpose_masks_cyto_tyx.ndim == 3
+    assert win.edit_original_mask.ndim == 3
+
+    # 5. update_multi_tau stores bool (not Qt.CheckState int 2)
+    win.update_multi_tau(Qt.Checked)
+    assert win.use_multi is True and type(win.use_multi) is bool
+    win.update_multi_tau(Qt.Unchecked)
+    assert win.use_multi is False and type(win.use_multi) is bool
+    if hasattr(win, "_correlation_recompute_timer") and win._correlation_recompute_timer is not None:
+        win._correlation_recompute_timer.stop()
+
+    # 6. Correlation hidden spinboxes accept negative slider values and reset cleanly
+    assert win.de_correlation_threshold_input.minimum() == pytest.approx(-0.5)
+    assert win.correlation_min_percentile_input.minimum() == pytest.approx(-5.0)
+    win.de_correlation_threshold_input.setValue(-0.2)
+    win.correlation_min_percentile_input.setValue(-2.0)
+    win.reset_correlation_tab()
+    assert win.de_correlation_threshold_input.value() == pytest.approx(0.01)
+    assert win.correlation_min_percentile_input.value() == pytest.approx(0.0)
+
+    # 7. reset_tracking_visualization_tab stops timer_tracking_vis & resets button label
+    win.timer_tracking_vis.start(100)
+    win.playing_tracking_vis = True
+    win.play_button_tracking_vis.setText("Pause")
+    win.reset_tracking_visualization_tab()
+    assert not win.timer_tracking_vis.isActive()
+    assert win.playing_tracking_vis is False
+    assert win.play_button_tracking_vis.text() == "Play"
+
+    # 8. plot_intensity_time_course handles float dt=0.3 with tf=7 (no np.arange overshoot)
+    win.image_stack = np.zeros((7, 1, 16, 16, 1), dtype=np.uint16)
+    win.time_interval_value = 0.3
+    win.df_tracking = pd.DataFrame({
+        "frame": [0, 1, 2, 3, 4, 5, 6],
+        "particle": [0] * 7,
+        "cell_id": [1] * 7,
+        "spot_type": [0] * 7,
+        "spot_int_ch_0": np.linspace(100, 160, 7),
+    })
+    win.plot_intensity_time_course()  # must not raise shape-mismatch ValueError
+
+    # 9. _update_trajectory_stats uses frame span (last - first) when tracks have gaps
+    win.time_interval_value = 2.0
+    win.voxel_yx_nm = 100.0
+    win.df_tracking = pd.DataFrame({
+        "unique_particle": [1, 1],
+        "particle": [1, 1],
+        "frame": [0, 5],  # 10 s elapsed, not 2 s
+        "x": [0.0, 10.0],  # 1.0 µm -> 0.100 µm/s
+        "y": [0.0, 0.0],
+    })
+    win.tracked_particles_list.blockSignals(True)
+    try:
+        win.tracked_particles_list.clear()
+        item_p1 = QListWidgetItem("Particle 1")
+        item_p1.setData(Qt.UserRole, 1)
+        win.tracked_particles_list.addItem(item_p1)
+        item_p1.setSelected(True)
+    finally:
+        win.tracked_particles_list.blockSignals(False)
+    win._update_trajectory_stats()
+    stats_text = win.trajectory_stats_label.text()
+    assert "0.100 µm/s" in stats_text
+
+
+

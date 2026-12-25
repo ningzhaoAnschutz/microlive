@@ -4107,6 +4107,9 @@ class MicroLiveGUI(QMainWindow):
             current_frame_image = display_stack[self.current_frame]  # shape: [Z, Y, X, C]
             max_proj = np.max(current_frame_image, axis=0)              # shape: [Y, X, C]
         elif display_stack.ndim == 4:
+            # [Z, Y, X, C] -> [Y, X, C]
+            max_proj = np.max(display_stack, axis=0)
+        elif display_stack.ndim == 3:
             max_proj = display_stack  # Already [Y, X, C]
         else:
             return None
@@ -5677,6 +5680,7 @@ class MicroLiveGUI(QMainWindow):
         # Set as active mask
         self.segmentation_mask = mask
         self._active_mask_source = 'segmentation'
+        self.segmentation_mode = 'manual'
         
         # Clear Cellpose/imported masks
         self.cellpose_masks_cyto = None
@@ -5693,8 +5697,11 @@ class MicroLiveGUI(QMainWindow):
             self.label_nuc_mask_status.setText("No nucleus mask loaded")
             self.label_nuc_mask_status.setStyleSheet("color: gray;")
         
-        # Clear photobleaching
+        # Clear dependent photobleaching/tracking state since masks changed
+        self.corrected_image = None
         self.photobleaching_calculated = False
+        self.reset_photobleaching_tab()
+        self.reset_tracking_tab()
         
         # Clear polygon points (mask created)
         n_pixels = np.sum(mask > 0)
@@ -6099,23 +6106,34 @@ class MicroLiveGUI(QMainWindow):
                 self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx
             )
             
-            # Update current 2D frame from synchronized TYX
-            if self.current_frame < len(self.cellpose_masks_cyto_tyx):
-                self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[self.current_frame]
-                nuc_frame = min(self.current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[nuc_frame]
+            # Update current 2D frame from synchronized TYX using the segmentation tab frame
+            seg_frame = int(getattr(self, 'segmentation_current_frame', 0))
+            if self.cellpose_masks_cyto_tyx is not None and len(self.cellpose_masks_cyto_tyx) > 0:
+                self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[
+                    min(max(seg_frame, 0), len(self.cellpose_masks_cyto_tyx) - 1)
+                ]
+            if self.cellpose_masks_nuc_tyx is not None and len(self.cellpose_masks_nuc_tyx) > 0:
+                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[
+                    min(max(seg_frame, 0), len(self.cellpose_masks_nuc_tyx) - 1)
+                ]
         elif (getattr(self, 'use_tyx_masks', False) and 
               getattr(self, 'cellpose_masks_cyto_tyx', None) is None and 
               getattr(self, 'cellpose_masks_nuc_tyx', None) is not None):
-            # Update current 2D frame from TYX nucleus masks
-            if self.current_frame < len(self.cellpose_masks_nuc_tyx):
-                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[self.current_frame]
+            # Update current 2D frame from TYX nucleus masks using the segmentation tab frame
+            seg_frame = int(getattr(self, 'segmentation_current_frame', 0))
+            if len(self.cellpose_masks_nuc_tyx) > 0:
+                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[
+                    min(max(seg_frame, 0), len(self.cellpose_masks_nuc_tyx) - 1)
+                ]
         elif (getattr(self, 'use_tyx_masks', False) and 
               getattr(self, 'cellpose_masks_cyto_tyx', None) is not None and 
               getattr(self, 'cellpose_masks_nuc_tyx', None) is None):
-            # Update current 2D frame from TYX cytosol masks
-            if self.current_frame < len(self.cellpose_masks_cyto_tyx):
-                self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[self.current_frame]
+            # Update current 2D frame from TYX cytosol masks using the segmentation tab frame
+            seg_frame = int(getattr(self, 'segmentation_current_frame', 0))
+            if len(self.cellpose_masks_cyto_tyx) > 0:
+                self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[
+                    min(max(seg_frame, 0), len(self.cellpose_masks_cyto_tyx) - 1)
+                ]
 
         self.plot_cellpose_results()
         # Reset dependent tabs since masks changed
@@ -6413,17 +6431,23 @@ class MicroLiveGUI(QMainWindow):
                     for t in range(self.cellpose_masks_nuc_tyx.shape[0]):
                         border_labels.update(self.get_border_touching_labels(self.cellpose_masks_nuc_tyx[t]))
                 
-                # Remove labels from ALL timepoints in TYX arrays
-                if self.cellpose_masks_cyto_tyx is not None and border_labels:
-                    self.cellpose_masks_cyto_tyx = self._remove_labels_from_tyx(self.cellpose_masks_cyto_tyx, border_labels)
-                    # Update current frame YX mask
-                    idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
-                    self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[idx]
-                if self.cellpose_masks_nuc_tyx is not None and border_labels:
-                    self.cellpose_masks_nuc_tyx = self._remove_labels_from_tyx(self.cellpose_masks_nuc_tyx, border_labels)
-                    # Update current frame YX mask
-                    idx = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                    self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
+                # Build ONE shared old_id -> new_id mapping so cyto and nuc stay aligned
+                if border_labels:
+                    all_ids = set()
+                    if self.cellpose_masks_cyto_tyx is not None:
+                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_cyto_tyx) if v > 0)
+                    if self.cellpose_masks_nuc_tyx is not None:
+                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_nuc_tyx) if v > 0)
+                    remaining = sorted(all_ids - border_labels)
+                    remap = {old_id: new_id for new_id, old_id in enumerate(remaining, start=1)}
+                    if self.cellpose_masks_cyto_tyx is not None:
+                        self.cellpose_masks_cyto_tyx = self._remap_labels_array(self.cellpose_masks_cyto_tyx, remap)
+                        idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
+                        self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[idx]
+                    if self.cellpose_masks_nuc_tyx is not None:
+                        self.cellpose_masks_nuc_tyx = self._remap_labels_array(self.cellpose_masks_nuc_tyx, remap)
+                        idx = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
+                        self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
             else:
                 # Standard YX mask handling (non-TYX mode)
                 if self.cellpose_masks_cyto is not None:
@@ -6431,12 +6455,30 @@ class MicroLiveGUI(QMainWindow):
                 if self.cellpose_masks_nuc is not None:
                     border_labels.update(self.get_border_touching_labels(self.cellpose_masks_nuc))
                 
-                # Remove those labels from BOTH masks
-                if self.cellpose_masks_cyto is not None:
-                    self.cellpose_masks_cyto = self.remove_labels_and_reindex(self.cellpose_masks_cyto, border_labels)
-                if self.cellpose_masks_nuc is not None:
-                    self.cellpose_masks_nuc = self.remove_labels_and_reindex(self.cellpose_masks_nuc, border_labels)
+                # Build ONE shared mapping so cytosol and nucleus IDs stay aligned
+                if border_labels:
+                    all_ids = set()
+                    if self.cellpose_masks_cyto is not None:
+                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_cyto) if v > 0)
+                    if self.cellpose_masks_nuc is not None:
+                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_nuc) if v > 0)
+                    remaining = sorted(all_ids - border_labels)
+                    remap = {old_id: new_id for new_id, old_id in enumerate(remaining, start=1)}
+                    if self.cellpose_masks_cyto is not None:
+                        self.cellpose_masks_cyto = self._remap_labels_array(self.cellpose_masks_cyto, remap)
+                    if self.cellpose_masks_nuc is not None:
+                        self.cellpose_masks_nuc = self._remap_labels_array(self.cellpose_masks_nuc, remap)
         self.plot_cellpose_results()
+
+    @staticmethod
+    def _remap_labels_array(masks, id_remap):
+        """Remap positive mask IDs using a shared {old_id: new_id} mapping (unlisted -> 0)."""
+        if masks is None:
+            return None
+        new_masks = np.zeros_like(masks)
+        for old_id, new_id in id_remap.items():
+            new_masks[masks == old_id] = new_id
+        return new_masks
 
     def _remove_labels_from_tyx(self, masks_tyx, labels_to_remove):
         """Remove specified labels from TYX mask array and reindex IDs."""
@@ -6482,38 +6524,15 @@ class MicroLiveGUI(QMainWindow):
                 nuc_ids_all.discard(0)
                 
                 # Paired IDs are those present in BOTH mask types (across all time)
-                paired_ids = cyto_ids_all & nuc_ids_all
-                
-                # Remove unpaired cytosols from ALL frames
-                unpaired_cyto_ids = cyto_ids_all - paired_ids
-                if unpaired_cyto_ids:
-                    self.cellpose_masks_cyto_tyx = self._remove_labels_from_tyx(
-                        self.cellpose_masks_cyto_tyx, unpaired_cyto_ids)
-                
-                # Remove unpaired nuclei from ALL frames
-                unpaired_nuc_ids = nuc_ids_all - paired_ids
-                if unpaired_nuc_ids:
-                    self.cellpose_masks_nuc_tyx = self._remove_labels_from_tyx(
-                        self.cellpose_masks_nuc_tyx, unpaired_nuc_ids)
-                
-                # Re-synchronize mask IDs across all timepoints
-                # Get final IDs after removal
-                final_cyto_ids = set(np.unique(self.cellpose_masks_cyto_tyx))
-                final_nuc_ids = set(np.unique(self.cellpose_masks_nuc_tyx))
-                final_cyto_ids.discard(0)
-                final_nuc_ids.discard(0)
-                
-                # Synchronize: ensure same IDs in both masks
-                common_ids = final_cyto_ids & final_nuc_ids
-                ids_to_remove_cyto = final_cyto_ids - common_ids
-                ids_to_remove_nuc = final_nuc_ids - common_ids
-                
-                if ids_to_remove_cyto:
-                    self.cellpose_masks_cyto_tyx = self._remove_labels_from_tyx(
-                        self.cellpose_masks_cyto_tyx, ids_to_remove_cyto)
-                if ids_to_remove_nuc:
-                    self.cellpose_masks_nuc_tyx = self._remove_labels_from_tyx(
-                        self.cellpose_masks_nuc_tyx, ids_to_remove_nuc)
+                paired_ids = sorted(cyto_ids_all & nuc_ids_all)
+                # Single shared remap keeps paired IDs aligned and prevents deleting higher paired cells
+                shared_remap = {int(old_id): new_id for new_id, old_id in enumerate(paired_ids, start=1)}
+                self.cellpose_masks_cyto_tyx = self._remap_labels_array(
+                    self.cellpose_masks_cyto_tyx, shared_remap
+                )
+                self.cellpose_masks_nuc_tyx = self._remap_labels_array(
+                    self.cellpose_masks_nuc_tyx, shared_remap
+                )
                 
                 # Update current frame YX masks
                 idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
@@ -8338,9 +8357,14 @@ class MicroLiveGUI(QMainWindow):
                 label = f"Watershed Mask ({n_cells} cells, {shape[1]}×{shape[0]})"
             self.edit_mask_selector.addItem(label, "watershed")
         
-        # Check for Cellpose cytosol mask
-        if self.cellpose_masks_cyto is not None:
-            mask = self.cellpose_masks_cyto
+        # Check for Cellpose cytosol mask (prefer full TYX stack when active)
+        cyto_edit_mask = (
+            self.cellpose_masks_cyto_tyx
+            if getattr(self, 'use_tyx_masks', False) and self.cellpose_masks_cyto_tyx is not None
+            else self.cellpose_masks_cyto
+        )
+        if cyto_edit_mask is not None:
+            mask = cyto_edit_mask
             n_cells = len(np.unique(mask)) - 1
             if mask.ndim == 3:
                 shape_str = f"TYX: {mask.shape[0]}×{mask.shape[2]}×{mask.shape[1]}"
@@ -8351,9 +8375,14 @@ class MicroLiveGUI(QMainWindow):
                 "cellpose_cyto"
             )
         
-        # Check for Cellpose nucleus mask
-        if self.cellpose_masks_nuc is not None:
-            mask = self.cellpose_masks_nuc
+        # Check for Cellpose nucleus mask (prefer full TYX stack when active)
+        nuc_edit_mask = (
+            self.cellpose_masks_nuc_tyx
+            if getattr(self, 'use_tyx_masks', False) and self.cellpose_masks_nuc_tyx is not None
+            else self.cellpose_masks_nuc
+        )
+        if nuc_edit_mask is not None:
+            mask = nuc_edit_mask
             n_cells = len(np.unique(mask)) - 1
             if mask.ndim == 3:
                 shape_str = f"TYX: {mask.shape[0]}×{mask.shape[2]}×{mask.shape[1]}"
@@ -8397,13 +8426,21 @@ class MicroLiveGUI(QMainWindow):
         # Get the mask key from the item data
         mask_key = self.edit_mask_selector.itemData(index)
         
-        # Load the selected mask
+        # Load the selected mask (use full TYX array when active)
         if mask_key == "watershed":
             source_mask = self.segmentation_mask
         elif mask_key == "cellpose_cyto":
-            source_mask = self.cellpose_masks_cyto
+            source_mask = (
+                self.cellpose_masks_cyto_tyx
+                if getattr(self, 'use_tyx_masks', False) and self.cellpose_masks_cyto_tyx is not None
+                else self.cellpose_masks_cyto
+            )
         elif mask_key == "cellpose_nuc":
-            source_mask = self.cellpose_masks_nuc
+            source_mask = (
+                self.cellpose_masks_nuc_tyx
+                if getattr(self, 'use_tyx_masks', False) and self.cellpose_masks_nuc_tyx is not None
+                else self.cellpose_masks_nuc
+            )
         else:
             return
         
@@ -8539,6 +8576,7 @@ class MicroLiveGUI(QMainWindow):
             return
         
         source_key = self.edit_current_mask_key
+        saved_orig_mask = self.edit_working_mask.copy()
         
         if source_key == 'watershed':
             # Watershed is always YX
@@ -8548,35 +8586,47 @@ class MicroLiveGUI(QMainWindow):
             
         elif source_key == 'cellpose_cyto':
             if self.edit_source_is_tyx:
-                # Apply 2D edits to all frames
-                self.cellpose_masks_cyto = self._apply_edits_to_tyx(
+                # Apply 2D edits to all frames and keep 3D TYX + 2D slice consistent
+                updated_tyx = self._apply_edits_to_tyx(
                     self.edit_original_mask,
                     self.edit_working_mask,
                     self.edit_original_2d
                 )
+                self.cellpose_masks_cyto_tyx = updated_tyx
+                seg_frame = min(max(int(getattr(self, 'segmentation_current_frame', 0)), 0), len(updated_tyx) - 1)
+                self.cellpose_masks_cyto = updated_tyx[seg_frame]
+                saved_orig_mask = updated_tyx.copy()
             else:
                 self.cellpose_masks_cyto = self.edit_working_mask.copy()
+                saved_orig_mask = self.edit_working_mask.copy()
             self._active_mask_source = 'cellpose'
             
         elif source_key == 'cellpose_nuc':
             if self.edit_source_is_tyx:
-                self.cellpose_masks_nuc = self._apply_edits_to_tyx(
+                updated_tyx = self._apply_edits_to_tyx(
                     self.edit_original_mask,
                     self.edit_working_mask,
                     self.edit_original_2d
                 )
+                self.cellpose_masks_nuc_tyx = updated_tyx
+                seg_frame = min(max(int(getattr(self, 'segmentation_current_frame', 0)), 0), len(updated_tyx) - 1)
+                self.cellpose_masks_nuc = updated_tyx[seg_frame]
+                saved_orig_mask = updated_tyx.copy()
             else:
                 self.cellpose_masks_nuc = self.edit_working_mask.copy()
+                saved_orig_mask = self.edit_working_mask.copy()
             self._active_mask_source = 'cellpose'
+        else:
+            saved_orig_mask = self.edit_working_mask.copy()
         
         # Invalidate downstream calculations
         self.corrected_image = None
         self.photobleaching_calculated = False
         self._clear_all_tracking_data()
         
-        # Clear edit state
+        # Clear edit state while preserving 3D shape when editing TYX masks
         self.edit_undo_stack = []
-        self.edit_original_mask = self.edit_working_mask.copy()
+        self.edit_original_mask = saved_orig_mask
         self.edit_original_2d = self.edit_working_mask.copy()
         
         # Provide prominent visual feedback on the button itself
@@ -8584,8 +8634,20 @@ class MicroLiveGUI(QMainWindow):
         original_style = self.btn_apply_edits.styleSheet()
         self.btn_apply_edits.setText("✓ Saved!")
         self.btn_apply_edits.setStyleSheet("background-color: #228B22; font-weight: bold; color: white;")
-        # Restore button after 2 seconds
-        QTimer.singleShot(2000, lambda: self._restore_apply_button(original_text, original_style))
+        # Restore button after 2 seconds (parented QTimer auto-cancels if window closes)
+        prev_timer = getattr(self, '_apply_btn_restore_timer', None)
+        if prev_timer is not None:
+            try:
+                prev_timer.stop()
+                prev_timer.deleteLater()
+            except RuntimeError:
+                pass
+        self._apply_btn_restore_timer = QTimer(self)
+        self._apply_btn_restore_timer.setSingleShot(True)
+        self._apply_btn_restore_timer.timeout.connect(
+            lambda: self._restore_apply_button(original_text, original_style)
+        )
+        self._apply_btn_restore_timer.start(2000)
         
         # Update mask selector to reflect changes
         self._refresh_edit_mask_selector()
@@ -8607,9 +8669,13 @@ class MicroLiveGUI(QMainWindow):
 
     def _restore_apply_button(self, original_text, original_style):
         """Restore the Apply & Save button to its original state."""
-        if hasattr(self, 'btn_apply_edits'):
-            self.btn_apply_edits.setText(original_text)
-            self.btn_apply_edits.setStyleSheet(original_style)
+        btn = getattr(self, 'btn_apply_edits', None)
+        if btn is not None:
+            try:
+                btn.setText(original_text)
+                btn.setStyleSheet(original_style)
+            except RuntimeError:
+                pass
 
     def _apply_edits_to_tyx(self, original_tyx, edited_2d, original_2d):
         """Apply 2D edits to all frames of a TYX mask.
@@ -9497,6 +9563,10 @@ class MicroLiveGUI(QMainWindow):
         self.photobleaching_data['err_intensities_corrected'] = raw_err_corrected
         
         self.photobleaching_calculated = True
+        self.photobleaching_applied_to_source = (
+            'registered' if self.registered_image is not None else 'original'
+        )
+        self.photobleaching_fit_parameters_source = 'original'
 
         # Existing tracking-derived intensities are now stale because the image source changed.
         had_tracking_like_data = (
@@ -9949,10 +10019,10 @@ class MicroLiveGUI(QMainWindow):
                 requested_source = getattr(self, 'image_source_combo_value', "Auto")
 
         if requested_source == "Original Image":
-            if self.image_stack is not None:
-                return self.image_stack, 'original', requested_source
             if self.registered_image is not None:
                 return self.registered_image, 'registered', requested_source
+            if self.image_stack is not None:
+                return self.image_stack, 'original', requested_source
             if self.corrected_image is not None:
                 return self.corrected_image, 'photobleaching_corrected', requested_source
             return None, 'none', requested_source
@@ -10887,6 +10957,7 @@ class MicroLiveGUI(QMainWindow):
                 maximum_range_search_pixels=self.maximum_range_search_pixels,
                 use_maximum_projection=self.use_maximum_projection,
                 use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
+                use_fixed_threshold=self.use_fixed_threshold,
                 link_particles=False,
                 generate_random_particles=True,
                 number_of_random_particles_trajectories=self.random_points_input.value(),
@@ -11644,6 +11715,7 @@ class MicroLiveGUI(QMainWindow):
             self.tracking_button.setText("Tracking")
             self.tracking_button.setEnabled(True)
             progress.close()
+            return
         if hasattr(self, 'random_mode_enabled') and self.random_mode_enabled:
             random_tracking = mi.ParticleTracking(
                 image=image_to_use,
@@ -11665,6 +11737,7 @@ class MicroLiveGUI(QMainWindow):
                 maximum_range_search_pixels=self.maximum_range_search_pixels,
                 use_maximum_projection=self.use_maximum_projection,
                 use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
+                use_fixed_threshold=self.use_fixed_threshold,
                 link_particles=True,
                 generate_random_particles=True,
                 number_of_random_particles_trajectories=self.random_points_input.value(),
@@ -11815,7 +11888,17 @@ class MicroLiveGUI(QMainWindow):
                 "Tracking Failed",
                 f"Tracking failed or no particles were detected:\n{str(e)}"
             )
-            self.df_tracking = pd.DataFrame()
+            failed_ch = getattr(self, '_last_tracking_run_channel', getattr(self, 'current_channel', None))
+            mc_data = getattr(self, 'multi_channel_tracking_data', None)
+            if isinstance(mc_data, dict) and failed_ch in mc_data:
+                del mc_data[failed_ch]
+            if isinstance(getattr(self, 'tracked_channels', None), set) and failed_ch in self.tracked_channels:
+                self.tracked_channels.discard(failed_ch)
+            if isinstance(mc_data, dict) and mc_data:
+                self._rebuild_combined_tracking_dataframe()
+            else:
+                self.df_tracking = pd.DataFrame()
+                self.has_tracked = False
             self.detected_spots_frame = None
             self.plot_tracking()
         finally:
@@ -14211,6 +14294,7 @@ class MicroLiveGUI(QMainWindow):
         # Determine field name
         field_name = "cluster_size" if selected_field == "cluster_size" else f'{selected_field}_ch_{selected_channel}'
         if field_name not in df_to_plot.columns:
+            self.figure_distribution.clear()
             ax = self.figure_distribution.add_subplot(111)
             ax.set_facecolor('black')
             ax.axis('off')
@@ -14254,7 +14338,10 @@ class MicroLiveGUI(QMainWindow):
         # Plot histogram for each cell
         stats_text = ""
         for idx, cell_id in enumerate(cell_ids):
-            cell_data = df_to_plot[df_to_plot['cell_id'] == cell_id][field_name].dropna().values
+            if 'cell_id' in df_to_plot.columns:
+                cell_data = df_to_plot[df_to_plot['cell_id'] == cell_id][field_name].dropna().values
+            else:
+                cell_data = df_to_plot[field_name].dropna().values
             if len(cell_data) == 0:
                 continue
             
@@ -14689,12 +14776,17 @@ class MicroLiveGUI(QMainWindow):
             return
 
         self.ax_time_course.clear()
-        time_interval = float(self.list_time_intervals[self.selected_image_index]) \
-            if self.list_time_intervals and len(self.list_time_intervals) > self.selected_image_index else 1.0
+        ti_attr = getattr(self, 'time_interval_value', None)
+        if ti_attr is not None and np.isfinite(float(ti_attr)) and float(ti_attr) > 0:
+            time_interval = float(ti_attr)
+        elif self.list_time_intervals and len(self.list_time_intervals) > self.selected_image_index and self.list_time_intervals[self.selected_image_index]:
+            time_interval = float(self.list_time_intervals[self.selected_image_index])
+        else:
+            time_interval = 1.0
         total_frames = self.image_stack.shape[0]
         
-        # Calculate time points
-        time_points = np.arange(0, total_frames * time_interval, time_interval)
+        # Calculate exact-length time points (avoid np.arange floating-point overshoot)
+        time_points = np.arange(total_frames, dtype=float) * time_interval
         
         # Check if minutes are requested
         show_minutes = self.show_time_in_minutes_checkbox.isChecked()
@@ -14727,13 +14819,20 @@ class MicroLiveGUI(QMainWindow):
         # Helper to plot one channel's data with per-cell coloring
         # Returns (min_val, max_val) for y-axis scaling
         def plot_channel_data(ch_idx, color_override=None):
+            df_src = self.df_tracking
+            if hasattr(self, 'time_course_tracking_channel_combo'):
+                sel_tr_ch = self.time_course_tracking_channel_combo.currentData()
+                if sel_tr_ch == -1:
+                    return None, None
+                if sel_tr_ch is not None and 'spot_type' in df_src.columns:
+                    df_src = df_src[df_src['spot_type'] == sel_tr_ch]
             field_name = f"{data_type}_ch_{ch_idx}"
-            if field_name not in self.df_tracking.columns:
+            if field_name not in df_src.columns or df_src.empty:
                 return None, None
 
             # Get unique cell IDs
-            if 'cell_id' in self.df_tracking.columns:
-                cell_ids = sorted(self.df_tracking['cell_id'].dropna().unique())
+            if 'cell_id' in df_src.columns:
+                cell_ids = sorted(df_src['cell_id'].dropna().unique())
             else:
                 cell_ids = [0]
             
@@ -14747,7 +14846,7 @@ class MicroLiveGUI(QMainWindow):
             
             for cell_idx, cell_id in enumerate(cell_ids):
                 # Filter data for this cell
-                cell_df = self.df_tracking[self.df_tracking['cell_id'] == cell_id]
+                cell_df = df_src[df_src['cell_id'] == cell_id] if 'cell_id' in df_src.columns else df_src
                 if cell_df.empty:
                     continue
                 
@@ -15036,8 +15135,7 @@ class MicroLiveGUI(QMainWindow):
         self.display_correlation_plot()
 
     def update_multi_tau(self, state):
-        self.multiTauCheck.setChecked(state)
-        self.use_multi = state
+        self.use_multi = (state == Qt.Checked)
         self.display_correlation_plot()
         # Auto-recompute
         self._trigger_correlation_recompute()
@@ -15651,7 +15749,7 @@ class MicroLiveGUI(QMainWindow):
         
         self.de_correlation_threshold_input = QDoubleSpinBox()
         self.de_correlation_threshold_input.setDecimals(3)
-        self.de_correlation_threshold_input.setMinimum(0.0)
+        self.de_correlation_threshold_input.setMinimum(-0.5)
         self.de_correlation_threshold_input.setMaximum(1.0)
         self.de_correlation_threshold_input.setValue(self.de_correlation_threshold)
         self.de_correlation_threshold_input.setVisible(False)
@@ -15659,6 +15757,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Hidden percentile spinboxes for backward compatibility
         self.correlation_min_percentile_input = QDoubleSpinBox()
+        self.correlation_min_percentile_input.setMinimum(-5.0)
         self.correlation_min_percentile_input.setValue(0.0)
         self.correlation_min_percentile_input.setVisible(False)
         self.correlation_min_percentile_input.valueChanged.connect(self.on_correlation_percentile_changed)
@@ -15982,7 +16081,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.compute_correlations()
         except Exception as e:
-            logging.debug(f"Auto-recompute failed: {e}")
+            logging.warning(f"Auto-recompute failed: {e}")
 
     def reset_correlation_tab(self):
         """Reset Correlation tab to default state (called when new image is loaded)."""
@@ -16004,17 +16103,23 @@ class MicroLiveGUI(QMainWindow):
         self.correlation_results = []
         self.current_total_plots = None
         
-        # Reset channel checkboxes
+        # Reset channel checkboxes (block signals to prevent spurious recomputes)
         for checkbox in self.channel_checkboxes:
+            checkbox.blockSignals(True)
             checkbox.setChecked(False)
+            checkbox.blockSignals(False)
         
-        # Reset decorrelation threshold slider
+        # Reset decorrelation threshold slider and hidden compatibility spinbox
         if hasattr(self, 'decorr_threshold_slider'):
             self.decorr_threshold_slider.blockSignals(True)
             self.decorr_threshold_slider.setValue(10)  # 0.010
             self.decorr_threshold_slider.blockSignals(False)
             self.decorr_value_label.setText("0.010")
             self.de_correlation_threshold = 0.01
+        if hasattr(self, 'de_correlation_threshold_input'):
+            self.de_correlation_threshold_input.blockSignals(True)
+            self.de_correlation_threshold_input.setValue(0.01)
+            self.de_correlation_threshold_input.blockSignals(False)
         
         # Reset X-axis (max lag) slider
         if hasattr(self, 'x_max_lag_slider'):
@@ -16023,17 +16128,25 @@ class MicroLiveGUI(QMainWindow):
             self.x_max_lag_slider.blockSignals(False)
             self.x_lag_label.setText("200 frames")
         
-        # Reset Y-axis percentile sliders
+        # Reset Y-axis percentile sliders and hidden compatibility spinboxes
         if hasattr(self, 'y_min_percentile_slider'):
             self.y_min_percentile_slider.blockSignals(True)
             self.y_min_percentile_slider.setValue(0)
             self.y_min_percentile_slider.blockSignals(False)
             self.y_min_label.setText("0%")
+        if hasattr(self, 'correlation_min_percentile_input'):
+            self.correlation_min_percentile_input.blockSignals(True)
+            self.correlation_min_percentile_input.setValue(0.0)
+            self.correlation_min_percentile_input.blockSignals(False)
         if hasattr(self, 'y_max_percentile_slider'):
             self.y_max_percentile_slider.blockSignals(True)
             self.y_max_percentile_slider.setValue(100)
             self.y_max_percentile_slider.blockSignals(False)
             self.y_max_label.setText("100%")
+        if hasattr(self, 'correlation_max_percentile_input'):
+            self.correlation_max_percentile_input.blockSignals(True)
+            self.correlation_max_percentile_input.setValue(100.0)
+            self.correlation_max_percentile_input.blockSignals(False)
         
         # Reset Min % Data slider
         if hasattr(self, 'min_pct_data_slider'):
@@ -16065,9 +16178,11 @@ class MicroLiveGUI(QMainWindow):
             self.snr_threshold_for_acf.setValue(0.1)
             self.snr_threshold_for_acf_value = 0.1
         
-        # Reset fit type radio
+        # Reset fit type radio (block signals to prevent spurious recomputes)
         if hasattr(self, 'linear_radio'):
+            self.linear_radio.blockSignals(True)
             self.linear_radio.setChecked(True)
+            self.linear_radio.blockSignals(False)
 
     def display_correlation_plot(self):
         """Render auto- and cross-correlation results in the Correlation tab."""
@@ -19193,8 +19308,10 @@ class MicroLiveGUI(QMainWindow):
             self._verify_distance_sort_indices = sorted_indices
             self._verify_distance_sorted = True
             
-            # Apply sort to particle/cell IDs
-            self._verify_distance_particle_ids = [unique_particles[i] for i in sorted_indices]
+            # Apply sort to particle/cell IDs (guard against padded indices past unique_particles)
+            self._verify_distance_particle_ids = [
+                unique_particles[i] for i in sorted_indices if i < len(unique_particles)
+            ]
             dist_cell_map = {}
             for pid in unique_particles:
                 cid = df_ch0_copy[df_ch0_copy[particle_col] == pid]['cell_id'].iloc[0] if 'cell_id' in df_ch0_copy.columns else 0
@@ -19661,7 +19778,8 @@ class MicroLiveGUI(QMainWindow):
             if time_interval and n_frames > 1:
                 # Convert to float to handle Decimal types from metadata
                 time_interval_f = float(time_interval)
-                total_time = (n_frames - 1) * time_interval_f
+                frame_span = last_frame - first_frame
+                total_time = (frame_span if frame_span > 0 else (n_frames - 1)) * time_interval_f
                 voxel_yx = getattr(self, 'voxel_yx_nm', None)
                 if voxel_yx:
                     voxel_yx_f = float(voxel_yx)
@@ -19793,10 +19911,11 @@ class MicroLiveGUI(QMainWindow):
     def display_tracking_visualization(self, selected_channelIndex=None, spot_coord=None):
         """Display the full image with the selected channel (or merged), marking the tracked spot."""
         if not getattr(self, 'has_tracked', False) or self.df_tracking.empty:
-            if hasattr(self, 'play_tracking_vis_timer') and self.play_tracking_vis_timer.isActive():
-                self.play_tracking_vis_timer.stop()
-            if hasattr(self, 'play_tracking_vis_button'):
-                self.play_tracking_vis_button.setChecked(False)
+            if hasattr(self, 'timer_tracking_vis') and self.timer_tracking_vis.isActive():
+                self.timer_tracking_vis.stop()
+            self.playing_tracking_vis = False
+            if hasattr(self, 'play_button_tracking_vis'):
+                self.play_button_tracking_vis.setText("Play")
             # Clear display without warnings
             self.reset_tracking_visualization_tab()
             return
@@ -20118,10 +20237,11 @@ class MicroLiveGUI(QMainWindow):
 
     def reset_tracking_visualization_tab(self):
         """Clear the Tracking Visualization tab when the image changes."""
-        if hasattr(self, 'play_tracking_vis_timer') and self.play_tracking_vis_timer.isActive():
-            self.play_tracking_vis_timer.stop()
-        if hasattr(self, 'play_tracking_vis_button'):
-            self.play_tracking_vis_button.setChecked(False)
+        if hasattr(self, 'timer_tracking_vis') and self.timer_tracking_vis.isActive():
+            self.timer_tracking_vis.stop()
+        self.playing_tracking_vis = False
+        if hasattr(self, 'play_button_tracking_vis'):
+            self.play_button_tracking_vis.setText("Play")
         if hasattr(self, 'tracked_particles_list'):
             self.tracked_particles_list.clear()
         self.has_tracked = False
@@ -20486,6 +20606,7 @@ class MicroLiveGUI(QMainWindow):
         results_folder = Path(parent_folder) / f"results_{default_subfolder_name}"
         results_folder.mkdir(parents=True, exist_ok=True)
         row_count = self.export_table.rowCount()
+        failed_exports = []
         for row in range(row_count):
             label_item = self.export_table.item(row, 0)
             if label_item is None:
@@ -20542,7 +20663,8 @@ class MicroLiveGUI(QMainWindow):
                         try:
                             self.msd_per_trajectory.to_csv(out_path, index=False)
                         except Exception as e:
-                            print(f"Error exporting MSD data: {e}")
+                            logging.error("Error exporting MSD data: %s", e)
+                            failed_exports.append(f"{label_text}: {e}")
                     else:
                         print("No MSD data to export. Run MSD calculation first.")
 
@@ -20553,7 +20675,8 @@ class MicroLiveGUI(QMainWindow):
                         try:
                             self.msd_fit_summary.to_csv(out_path, index=False)
                         except Exception as e:
-                            print(f"Error exporting MSD fit summary: {e}")
+                            logging.error("Error exporting MSD fit summary: %s", e)
+                            failed_exports.append(f"{label_text}: {e}")
                     else:
                         print("No MSD fit summary to export. Run MSD calculation first.")
 
@@ -20564,7 +20687,8 @@ class MicroLiveGUI(QMainWindow):
                         try:
                             self.figure_msd.savefig(out_path, dpi=300, bbox_inches='tight', facecolor='black')
                         except Exception as e:
-                            print(f"Error exporting MSD image: {e}")
+                            logging.error("Error exporting MSD image: %s", e)
+                            failed_exports.append(f"{label_text}: {e}")
                     else:
                         print("No MSD plot to export. Run MSD calculation first.")
 
@@ -20630,14 +20754,22 @@ class MicroLiveGUI(QMainWindow):
                         try:
                             self.df_random_spots.to_csv(out_path, index=False)
                         except Exception as e:
-                            print(f"Error exporting random spots data: {e}")
+                            logging.error("Error exporting random spots data: %s", e)
+                            failed_exports.append(f"{label_text}: {e}")
                     else:
-                        print("No random spots data to export.")
-        QMessageBox.information(
-            self,
-            "Export Complete",
-            f"Selected items have been exported to:\n{str(results_folder)}"
-        )
+                        logging.warning("No random spots data to export.")
+        if failed_exports:
+            QMessageBox.warning(
+                self,
+                "Export Completed With Errors",
+                f"Exported to:\n{str(results_folder)}\n\nFailed items:\n" + "\n".join(failed_exports),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Selected items have been exported to:\n{str(results_folder)}"
+            )
 
     def _export_user_comments(self, file_path):
         """
@@ -21543,13 +21675,14 @@ class MicroLiveGUI(QMainWindow):
         """Shared save-as-PNG dialog helper for analysis tab figures."""
         options = QFileDialog.Options()
         default_name = self.get_default_export_filename(prefix=prefix, extension='png')
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             dialog_title,
             default_name,
             "PNG Files (*.png);;All Files (*)",
             options=options
         )
+        file_path = _ensure_dialog_extension(file_path, selected_filter, "png")
         if not file_path:
             return
         try:
@@ -21659,8 +21792,11 @@ class MicroLiveGUI(QMainWindow):
         if file_path:
             if not file_path.lower().endswith('.png'):
                 file_path += '.png'
-            self.figure_segmentation.savefig(file_path, dpi=300)
-            QMessageBox.information(self, "Success", f"Segmentation image exported successfully to:\n{file_path}")
+            try:
+                self.figure_segmentation.savefig(file_path, dpi=300)
+                QMessageBox.information(self, "Success", f"Segmentation image exported successfully to:\n{file_path}")
+            except Exception as e:
+                QMessageBox.critical(self, "Export Failed", f"Error exporting segmentation image:\n{str(e)}")
 
     def export_mask_as_tiff(self):
         export_specs = self._collect_masks_for_export(source="active", context="single")
@@ -22040,7 +22176,7 @@ class MicroLiveGUI(QMainWindow):
                 self.stop_all_playback()
             except Exception:
                 pass
-        for timer_attr in ('reg_timer', '_correlation_recompute_timer', 'dist_play_timer'):
+        for timer_attr in ('reg_timer', '_correlation_recompute_timer', 'dist_play_timer', '_apply_btn_restore_timer'):
             timer = getattr(self, timer_attr, None)
             if timer is not None:
                 try:

@@ -14,6 +14,7 @@ Architecture:
   and all folds, returning calibrated probabilities in [0.0, 1.0] via a single sigmoid.
 """
 
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -129,10 +130,7 @@ def _augment_d4_numpy(x_all: np.ndarray, y_all: np.ndarray) -> tuple[np.ndarray,
 def load_model(model, path):
     """Load a pure-tensor state dict safely onto the best available device."""
     device = get_device()
-    try:
-        state_dict = torch.load(path, map_location=device, weights_only=True)
-    except Exception:
-        state_dict = torch.load(path, map_location="cpu", weights_only=True)
+    state_dict = torch.load(path, map_location="cpu", weights_only=True)
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
@@ -280,12 +278,18 @@ class ParticleDataset(Dataset):
             for p in Path(self.images_dir).iterdir()
             if p.is_file() and p.suffix.lower() == ".png"
         )
+        if not all_images:
+            raise FileNotFoundError(f"No PNG crops found in '{self.images_dir}'.")
         all_labels = [0 if "no_particle" in Path(p).name else 1 for p in all_images]
 
         if subset == "all":
             self.images = all_images
             self.labels = all_labels
         elif subset in {"train", "valid", "test"}:
+            if subset == "test":
+                logging.warning(
+                    "ParticleDataset subset='test' aliases the fold validation split ('valid')."
+                )
             skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
             splits = list(skf.split(all_images, all_labels))
             train_idx, valid_idx = splits[int(fold) % n_splits]
@@ -322,15 +326,23 @@ def validate(model, loader, criterion, device, fold_idx=None):
             for inputs, labels in loader:
                 inputs = inputs.float().to(device)
                 labels = labels.unsqueeze(1).float().to(device)
-                if fold_idx is not None and isinstance(criterion, nn.BCEWithLogitsLoss):
-                    outputs = model.forward_fold_logits(inputs, fold_idx, d4_average=True)
+                if isinstance(criterion, nn.BCEWithLogitsLoss):
+                    if fold_idx is not None:
+                        outputs = model.forward_fold_logits(inputs, fold_idx, d4_average=True)
+                    else:
+                        outputs = model.forward_logits(inputs)
                 else:
-                    outputs = model(inputs)
+                    if fold_idx is not None:
+                        outputs = torch.sigmoid(
+                            model.forward_fold_logits(inputs, fold_idx, d4_average=True)
+                        )
+                    else:
+                        outputs = model(inputs)
                 validation_loss += criterion(outputs, labels).item()
                 n_batches += 1
     finally:
         model.train(was_training)
-    return validation_loss / n_batches if n_batches > 0 else 0.0
+    return validation_loss / n_batches if n_batches > 0 else float("nan")
 
 
 def run_network(
@@ -368,7 +380,7 @@ def run_network(
 
     # Train tiny 11x11 tensors on CPU for fast (~3s) and cross-platform deterministic runs.
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(int(seed))
+        torch.default_generator.manual_seed(int(seed))
         model = ParticleDetectionCNN(num_folds=n_splits, in_channels=2)
         criterion = nn.BCEWithLogitsLoss()
         skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
@@ -378,26 +390,35 @@ def run_network(
         fold_val_histories = []
 
         for fold, (tr_full, te_idx) in enumerate(skf.split(x_all, labels)):
-            rng = np.random.default_rng(seed + fold)
-            pos_tr = tr_full[labels[tr_full] == 1].copy()
-            neg_tr = tr_full[labels[tr_full] == 0].copy()
-            rng.shuffle(pos_tr)
-            rng.shuffle(neg_tr)
+            if perform_validation:
+                rng = np.random.default_rng(seed + fold)
+                pos_tr = tr_full[labels[tr_full] == 1].copy()
+                neg_tr = tr_full[labels[tr_full] == 0].copy()
+                rng.shuffle(pos_tr)
+                rng.shuffle(neg_tr)
 
-            n_va_pos = max(2, len(pos_tr) // 6)
-            n_va_neg = max(2, len(neg_tr) // 6)
-            va_idx = np.concatenate([pos_tr[:n_va_pos], neg_tr[:n_va_neg]])
-            tr_idx = np.setdiff1d(tr_full, va_idx)
+                n_va_pos = min(max(1, len(pos_tr) // 6), len(pos_tr) - 1) if len(pos_tr) > 1 else 0
+                n_va_neg = min(max(1, len(neg_tr) // 6), len(neg_tr) - 1) if len(neg_tr) > 1 else 0
+                va_idx = np.concatenate([pos_tr[:n_va_pos], neg_tr[:n_va_neg]])
+                tr_idx = np.setdiff1d(tr_full, va_idx) if va_idx.size > 0 else tr_full
+                x_va_t = torch.from_numpy(x_all[va_idx]) if va_idx.size > 0 else None
+                y_va_t = (
+                    torch.from_numpy(labels[va_idx, None].astype(np.float32))
+                    if va_idx.size > 0
+                    else None
+                )
+            else:
+                tr_idx = tr_full
+                x_va_t = None
+                y_va_t = None
 
             x_tr_aug, y_tr_aug = _augment_d4_numpy(x_all[tr_idx], labels[tr_idx])
             x_tr_t = torch.from_numpy(x_tr_aug)
             y_tr_t = torch.from_numpy(y_tr_aug[:, None])
-            x_va_t = torch.from_numpy(x_all[va_idx])
-            y_va_t = torch.from_numpy(labels[va_idx, None].astype(np.float32))
             x_te_t = torch.from_numpy(x_all[te_idx])
 
             fold_seed = 100 + int(seed) + fold
-            torch.manual_seed(fold_seed)
+            torch.default_generator.manual_seed(fold_seed)
             torch_gen = torch.Generator().manual_seed(fold_seed)
             fold_net = _SpotFoldNet(in_channels=2)
             model.folds[fold] = fold_net
@@ -424,7 +445,7 @@ def run_network(
                     n_batches += 1
                 train_hist.append(running_loss / max(1, n_batches))
 
-                if perform_validation:
+                if perform_validation and x_va_t is not None:
                     fold_net.eval()
                     with torch.no_grad():
                         val_logits = model.forward_fold_logits(x_va_t, fold, d4_average=True)
@@ -434,7 +455,7 @@ def run_network(
                         best_val_loss = val_loss
                         best_state = {k: v.detach().clone() for k, v in fold_net.state_dict().items()}
                 else:
-                    val_hist.append(0.0)
+                    val_hist.append(float("nan"))
 
             if perform_validation and best_state is not None:
                 fold_net.load_state_dict(best_state)
@@ -447,8 +468,13 @@ def run_network(
             fold_train_histories.append(train_hist)
             fold_val_histories.append(val_hist)
             fold_acc = float(np.mean((oof_probs[te_idx] > 0.5) == labels[te_idx]))
+            val_label = (
+                f"{np.nanmin(val_hist):.4f}"
+                if perform_validation and np.isfinite(val_hist).any()
+                else "N/A"
+            )
             print(
-                f"Fold {fold + 1}/{n_splits} | Best Val Loss: {min(val_hist):.4f} "
+                f"Fold {fold + 1}/{n_splits} | Best Val Loss: {val_label} "
                 f"| Held-Out Acc@0.50: {fold_acc:.1%}"
             )
 

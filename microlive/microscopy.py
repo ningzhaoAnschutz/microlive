@@ -371,8 +371,13 @@ class _BioImageSceneReader:
         outdir = self.path.parent / "images_reformatted"
         if self.save_tif:
             outdir.mkdir(parents=True, exist_ok=True)
-            # Transpose from TZYXC (internal format) to TCZYX (OME-TIFF standard)
-            arr_tczyx = np.transpose(arr, (0, 4, 1, 2, 3))
+            # Ensure TZYXC internal layout before converting to TCZYX (OME-TIFF standard)
+            arr_tzyxc = (
+                arr
+                if self.format == 'TZYXC'
+                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).run()
+            )
+            arr_tczyx = np.transpose(arr_tzyxc, (0, 4, 1, 2, 3))
             ome_meta = {'axes': 'TCZYX'}
             if pixel_XY is not None and np.isfinite(pixel_XY) and pixel_XY > 0:
                 ome_meta['PhysicalSizeX'] = float(pixel_XY)
@@ -403,7 +408,12 @@ class _BioImageSceneReader:
         if self.save_png:
             outdir.mkdir(parents=True, exist_ok=True)
             pngpath = outdir / f"{stem}.png"
-            mp = np.moveaxis(np.max(arr, axis=0), 0, -1)
+            arr_tzyxc = (
+                arr
+                if self.format == 'TZYXC'
+                else ConvertFormat(arr, list(self.format), ['T', 'Z', 'Y', 'X', 'C']).run()
+            )
+            mp = np.moveaxis(np.max(arr_tzyxc, axis=0), 0, -1)
             Plots().plot_images(
                 image=mp,
                 figsize=(8, 4),
@@ -2167,7 +2177,6 @@ class Photobleaching:
             # Get mean intensities (already calculated or need to calculate)
             if hasattr(self, 'mean_intensities'):
                 raw_intensities = self.mean_intensities[:, ch]
-                final_intensity = self.mean_intensities[-1, ch]
             else:
                 # Calculate if not available
                 raw_intensities = np.zeros(T)
@@ -2323,10 +2332,19 @@ class Photobleaching:
             else:
                 plt.close()
         
+        mean_intensities_out = (
+            self.mean_intensities
+            if hasattr(self, 'mean_intensities')
+            else (
+                np.column_stack([raw_intensities_per_ch[c] for c in range(C)])
+                if len(raw_intensities_per_ch) == C
+                else np.zeros((T, C))
+            )
+        )
         photobleaching_data = {
             'decay_rates': applied_params,
             'time_array': time_array,
-            'mean_intensities': self.mean_intensities if hasattr(self, 'mean_intensities') else np.zeros((T, C)),
+            'mean_intensities': mean_intensities_out,
             'err_intensities': self.err_intensities if hasattr(self, 'err_intensities') else np.zeros((T, C)),
             'mean_intensities_corrected': mean_intensities_corr,
             'err_intensities_corrected': err_intensities_corr,
@@ -2547,7 +2565,7 @@ class Cellpose():
                 logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
                 # Removing artifacts
                 masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
-            except (RuntimeError, Exception) as e:
+            except Exception as e:
                 err_msg = str(e)
                 is_mps_error = is_mps_available() and (
                     "sparse" in err_msg or "out of bounds" in err_msg
@@ -2557,16 +2575,17 @@ class Cellpose():
                     logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
                     try:
                         # Retry on GPU with resample=False
-                        masks = model.eval(
-                            image_input,
-                            batch_size=self.BATCH_SIZE,
-                            normalize=True,
-                            flow_threshold=flow_threshold,
-                            diameter=diameter,
-                            min_size=self.MINIMUM_CELL_AREA,
-                            channels=self.channels,
-                            resample=False
-                        )[0]
+                        with PatchMPSFloat64():
+                            masks = model.eval(
+                                image_input,
+                                batch_size=self.BATCH_SIZE,
+                                normalize=True,
+                                flow_threshold=flow_threshold,
+                                diameter=diameter,
+                                min_size=self.MINIMUM_CELL_AREA,
+                                channels=self.channels,
+                                resample=False
+                            )[0]
                         logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
                         masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
                     except Exception as e2:
@@ -2588,7 +2607,7 @@ class Cellpose():
                 else:
                     logging.error(f"Error during cellpose_max_cells evaluation: {e}")
                     logging.error(traceback.format_exc())
-                    masks = np.zeros_like(image_input[:, :, 0])
+                    masks = np.zeros(image_input.shape[:2], dtype=np.int32)
             if np.max(masks):
                 metric = Utilities().metric_max_cells_and_area(masks, mode=self.selection_method)
             else:
@@ -2614,7 +2633,7 @@ class Cellpose():
                         channels=self.channels,
                     )[0]
                 logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
-            except (RuntimeError, Exception) as e:
+            except Exception as e:
                 err_msg = str(e)
                 is_mps_error = is_mps_available() and (
                     "sparse" in err_msg or "out of bounds" in err_msg
@@ -2624,16 +2643,17 @@ class Cellpose():
                     logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
                     try:
                         # Retry on GPU with resample=False
-                        selected_masks = model.eval(
-                            image_input,
-                            batch_size=self.BATCH_SIZE,
-                            normalize=True,
-                            flow_threshold=self.default_flow_threshold,
-                            diameter=self.diameter,
-                            min_size=self.MINIMUM_CELL_AREA,
-                            channels=self.channels,
-                            resample=False
-                        )[0]
+                        with PatchMPSFloat64():
+                            selected_masks = model.eval(
+                                image_input,
+                                batch_size=self.BATCH_SIZE,
+                                normalize=True,
+                                flow_threshold=self.default_flow_threshold,
+                                diameter=self.diameter,
+                                min_size=self.MINIMUM_CELL_AREA,
+                                channels=self.channels,
+                                resample=False
+                            )[0]
                         logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
                     except Exception as e2:
                         logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
@@ -2891,12 +2911,18 @@ class CellposeTimeSeries:
                     next_new_id += 1
                 linked_masks.append(new_mask)
                 
-                # Update disappeared cells
+                # Update disappeared cells (advance both previously disappeared and newly lost IDs)
+                for pid in list(disappeared_cells.keys()):
+                    disappeared_cells[pid] = (disappeared_cells[pid][0], disappeared_cells[pid][1] + 1)
                 for pid in prev_ids:
                     if pid not in disappeared_cells:
-                        disappeared_cells[pid] = (t-1, 1)
-                    else:
-                        disappeared_cells[pid] = (disappeared_cells[pid][0], disappeared_cells[pid][1] + 1)
+                        disappeared_cells[pid] = (t - 1, 1)
+                to_remove = [
+                    pid for pid, (_, frames) in disappeared_cells.items()
+                    if frames >= self.linking_memory
+                ]
+                for pid in to_remove:
+                    del disappeared_cells[pid]
                 continue
             
             # Build IoU cost matrix
@@ -2948,12 +2974,12 @@ class CellposeTimeSeries:
                 if -cost_matrix[r, c] >= self.min_iou_threshold:
                     matched_prev_ids.add(active_prev_ids[r])
             
-            for pid in prev_ids:
+            for pid in list(disappeared_cells.keys()):
                 if pid not in matched_prev_ids:
-                    if pid not in disappeared_cells:
-                        disappeared_cells[pid] = (t-1, 1)
-                    else:
-                        disappeared_cells[pid] = (disappeared_cells[pid][0], disappeared_cells[pid][1] + 1)
+                    disappeared_cells[pid] = (disappeared_cells[pid][0], disappeared_cells[pid][1] + 1)
+            for pid in prev_ids:
+                if pid not in matched_prev_ids and pid not in disappeared_cells:
+                    disappeared_cells[pid] = (t - 1, 1)
             
             # Remove cells that exceeded memory
             to_remove = [pid for pid, (_, frames) in disappeared_cells.items() 
@@ -3931,7 +3957,6 @@ class ManualSegmentation():
             # close the figure and disconnect the click
             self.figure_to_draw_points.canvas.mpl_disconnect(self.click)
             plt.close(self.figure_to_draw_points)
-            plt.close()
             self.switch_to_inline()  # Switch back to inline when closing the plot
             return mask.astype(bool)
         else:
@@ -4743,8 +4768,8 @@ class BigFISH():
                                         rescale=True,
                                         show=show_figure_in_cli,
                                         path_output = path_output)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logging.debug("BigFISH plot_detection failed: %s", exc)
                     if self.show_plot ==True:
                         plt.show()
                     else:
@@ -4960,6 +4985,9 @@ class SpotDetection():
             return empty_df, [], [None] * len(self.list_channels_spots)
         list_images = []
         list_thresholds_spot_detection = []
+        no_int_dfs = []
+        if not self.calculate_intensity and self.dataframe is not None and not self.dataframe.empty:
+            no_int_dfs.append(self.dataframe)
         for i in range(0,len(self.list_channels_spots)):
             if (i ==0):
                 df_detected_spots = self.dataframe 
@@ -5082,11 +5110,18 @@ class SpotDetection():
                         )
                         keep_any |= df_cell['In Mask'].to_numpy(dtype=bool)
                     df_detected_spots = df_detected_spots[keep_any].copy()
+                no_int_dfs.append(df_detected_spots)
             # reset counter for image and cell number
             reset_cell_counter = True
             list_images.append(image_filtered)
             # ensure that no spots are detected in the origin of the image x and y = 0
             df_detected_spots = df_detected_spots[(df_detected_spots['y']!=0) & (df_detected_spots['x']!=0)]
+        if not self.calculate_intensity:
+            if no_int_dfs:
+                df_detected_spots = pd.concat(no_int_dfs, ignore_index=True)
+                df_detected_spots = df_detected_spots[(df_detected_spots['y'] != 0) & (df_detected_spots['x'] != 0)]
+            else:
+                df_detected_spots = pd.DataFrame(columns=['z', 'y', 'x', 'cluster_size', 'image_id', 'spot_type'])
         return df_detected_spots, list_images, list_thresholds_spot_detection
 
 
@@ -5536,6 +5571,8 @@ class DataProcessing():
         if len(image.shape)<4:
             image= np.expand_dims(image,axis =0)
         self.image = image
+        if self.number_color_channels is None:
+            self.number_color_channels = int(self.image.shape[-1])
         
         # Helper to ensure masks are 2D [Y, X] before separation
         def _ensure_2d_mask(mask, name="mask"):
@@ -6081,11 +6118,15 @@ class DataProcessing():
         if (self.dataframe is not None) and (self.reset_cell_counter == False):
             if not self.dataframe.empty:
                 cell_dfs.append(self.dataframe)
-            counter_total_cells = np.max(self.dataframe['cell_id'].values) + 1
+                counter_total_cells = np.max(self.dataframe['cell_id'].values) + 1
+            else:
+                counter_total_cells = 0
         elif (self.dataframe is not None) and (self.reset_cell_counter == True):
             if not self.dataframe.empty:
                 cell_dfs.append(self.dataframe)
-            counter_total_cells = np.max(self.dataframe['cell_id'].values) - n_masks + 1
+                counter_total_cells = np.max(self.dataframe['cell_id'].values) - n_masks + 1
+            else:
+                counter_total_cells = 0
         else:
             counter_total_cells = 0
 
@@ -8237,12 +8278,10 @@ class Correlation:
             self.baseline_offset = int(primary_data.shape[1] // 2)
         else:
             self.baseline_offset = baseline_offset
-        if correct_baseline:
-            self.plot_individual_trajectories = False
         self.use_global_mean = use_global_mean
         self.remove_outliers = remove_outliers
         self.MAD_THRESHOLD_FACTOR = MAD_THRESHOLD_FACTOR
-        self.plot_individual_trajectories = plot_individual_trajectories
+        self.plot_individual_trajectories = False if correct_baseline else plot_individual_trajectories
         self.y_axes_min_max_list_values = y_axes_min_max_list_values
         self.x_axes_min_max_list_values = x_axes_min_max_list_values
         self.multi_tau = multi_tau
@@ -8753,7 +8792,8 @@ class Correlation:
                         t_fit = tt[mask]
                         # guard initial guesses
                         B_guess = np.nanpercentile(y_fit, 10)
-                        A_guess = (c[0] if np.isfinite(c[0]) else np.nanmax(y_fit)) - B_guess
+                        c_lag0 = c[len(c) // 2] if symmetric else c[0]
+                        A_guess = (c_lag0 if np.isfinite(c_lag0) else np.nanmax(y_fit)) - B_guess
                         tau_guess = (t_fit[-1] - t_fit[0]) / 2.0 if len(t_fit) > 1 else 1.0
                         popt, _ = curve_fit(lambda t, A, tau, B: A*np.exp(-t/tau) + B,
                                             t_fit, y_fit, p0=[A_guess, tau_guess, B_guess],
@@ -8762,7 +8802,11 @@ class Correlation:
                     except Exception:
                         B = np.nanpercentile(y_fit, self.baseline_percentile) if np.any(np.isfinite(y_fit)) else 0.0
                 return c - B, B
-            elif self.baseline_method in ('auto_plateau', 'percentile'):
+            elif self.baseline_method == 'percentile':
+                finite_c = c[np.isfinite(c)]
+                B = float(np.nanpercentile(finite_c, self.baseline_percentile)) if finite_c.size else 0.0
+                return c - B, B
+            elif self.baseline_method == 'auto_plateau':
                 w = (lag_weights if self.baseline_weight_by_pairs else None)
                 B = self._estimate_baseline(c, lags, weights=w, symmetric=symmetric, lag_range=(0, self.max_lag * self.time_interval_between_frames_in_seconds))
                 return c - B, B
@@ -9184,24 +9228,24 @@ class Utilities():
         particles = sorted((pa & pb) if require_both_non_nan else (pa | pb))
         n = len(particles)
 
-        arr_a = np.full((n, total_frames), np.nan, float)
-        arr_b = np.full((n, total_frames), np.nan, float)
+        arr_a = np.full((n, total_frames), fill_value, float)
+        arr_b = np.full((n, total_frames), fill_value, float)
         p2i  = {p: i for i, p in enumerate(particles)}
 
         # Fill arrays in the SAME row order
         for p, sub in df[df['unique_particle'].isin(particles)].groupby('unique_particle'):
             i = p2i[p]
             frames = sub['frame'].to_numpy(dtype=int)
-            keep   = frames < total_frames
+            keep = (frames >= 0) & (frames < total_frames)
             frames = frames[keep]
 
             if selected_field_a in sub.columns:
                 vals = sub[selected_field_a].to_numpy()
-                arr_a[i, frames] = vals[:len(frames)]
+                arr_a[i, frames] = vals[keep]
 
             if selected_field_b in sub.columns:
                 vals = sub[selected_field_b].to_numpy()
-                arr_b[i, frames] = vals[:len(frames)]
+                arr_b[i, frames] = vals[keep]
 
         return arr_a, arr_b, particles
 
@@ -9609,13 +9653,20 @@ class Utilities():
         for index_mask in range(1, number_masks + 1):
             binary_mask = np.where(masks == index_mask, 1, 0)
             contours = find_contours(binary_mask, 0.5)
+            if not contours:
+                continue
             largest_contour = max(contours, key=len)
             downsampled_contour = largest_contour[::downsample_factor]
             list_contours.append(downsampled_contour)
         return list_contours
 
     def erode_mask(self,img,px_to_remove = 1):
-        img[0:px_to_remove, :] = 0;img[:, 0:px_to_remove] = 0;img[img.shape[0]-px_to_remove:img.shape[0]-1, :] = 0; img[:, img.shape[1]-px_to_remove: img.shape[1]-1 ] = 0#This line of code ensures that the corners are zeros.
+        img = np.array(img, copy=True)
+        if px_to_remove > 0:
+            img[:px_to_remove, :] = 0
+            img[:, :px_to_remove] = 0
+            img[-px_to_remove:, :] = 0
+            img[:, -px_to_remove:] = 0
         return erosion(img)
 
     def separate_masks(self, masks):
@@ -9692,21 +9743,12 @@ class Utilities():
         df['In Mask'] = in_mask
         return df
 
-    def reorder_mask_image(self,mask_image_tested):
-        number_masks = np.max(mask_image_tested)
-        mask_new =np.zeros_like(mask_image_tested)
-        if number_masks>0:
-            counter = 0
-            for index_mask in range(1,number_masks+1):
-                if index_mask in mask_image_tested:
-                    counter = counter + 1
-                    if counter ==1:
-                        mask_new = np.where(mask_image_tested == index_mask, -counter, mask_image_tested)
-                    else:
-                        mask_new = np.where(mask_new == index_mask, -counter, mask_new)
-            reordered_mask = np.absolute(mask_new)
-        else:
-            reordered_mask = mask_new
+    def reorder_mask_image(self, mask_image_tested):
+        arr = np.asarray(mask_image_tested)
+        reordered_mask = np.zeros_like(arr)
+        unique_ids = np.unique(arr)
+        for counter, index_mask in enumerate(unique_ids[unique_ids > 0], start=1):
+            reordered_mask[arr == index_mask] = counter
         return reordered_mask  
 
     def remove_artifacts_from_mask_image(self,mask_image_tested, minimal_mask_area_size = 2000):
@@ -10002,10 +10044,12 @@ class Plots:
                                     linewidth=0.5, edgecolors='r', facecolors='none')
             if masks is not None and np.any(masks):
                 border_width = 3  # Padding to avoid the mask outline appearing at the image edge.
-                masks[-border_width:, :] = 0
-                masks[:, :border_width] = 0
-                masks[:, -border_width:] = 0
-                list_contours = Utilities().masks_to_contours(masks)
+                masks_work = np.array(masks, copy=True)
+                masks_work[:border_width, :] = 0
+                masks_work[-border_width:, :] = 0
+                masks_work[:, :border_width] = 0
+                masks_work[:, -border_width:] = 0
+                list_contours = Utilities().masks_to_contours(masks_work)
                 for contour in list_contours:
                     axis_index.plot(contour[:, 1], contour[:, 0], color='r', linewidth=1, linestyle='-')
         
@@ -10108,9 +10152,10 @@ class Plots:
             img = image_TZYXC[time_point, ...]
             df_t = df[df['frame'] == time_point]
 
-        # — Max-project + optional Gaussian —
+        # — Max-project + optional Gaussian (do not blur across channel axis C) —
         if use_gaussian_filter:
-            filtered = gaussian_filter(img, sigma=1)
+            sigma = (1, 1, 1, 0) if img.ndim == 4 else (1, 1, 1)
+            filtered = gaussian_filter(img, sigma=sigma)
             max_proj = np.max(filtered, axis=0)
         else:
             max_proj = np.max(img, axis=0)
@@ -10535,6 +10580,8 @@ class Plots:
 
         # Ploting the original image
         if plot_type == 'both':
+            if filtered_image is None:
+                raise ValueError("filtered_image must be provided when plot_type='both'.")
             ax_img = fig.add_subplot(133)
             t_idx = 0 if time_point is None else time_point
             max_filtered_image = np.max(filtered_image[t_idx], axis=0)
@@ -10664,7 +10711,7 @@ class Plots:
                 for ax in axes:
                     ax.text(-5, y, str(i), color=color, fontsize=5, va='center', ha='right')
         if save_plots and plot_name:
-            plt.savefig(plot_name, dpi=300, bbox_inches='tight')
+            axes[0].figure.savefig(plot_name, dpi=300, bbox_inches='tight')
         if created_fig:
             if show_plot:
                 plt.show()
@@ -10730,7 +10777,8 @@ class Plots:
             max_crops_to_display = num_particles
         num_crops = min(num_particles, max_crops_to_display)
         num_rows = int(np.ceil(num_crops / number_columns))
-        single_crop_width = crop_size * 2 + spacer_size
+        n_sel = max(1, len(selected_channels))
+        single_crop_width = crop_size * n_sel + spacer_size * (n_sel - 1)
         single_crop_height = crop_size
         total_crop_width = single_crop_width + crop_spacing * 2
         total_crop_height = single_crop_height + crop_spacing * 2
@@ -10777,9 +10825,10 @@ class Plots:
                     combined_img = resize_image_to_target(combined_img, target_size)
                     combined_img_rgb = np.stack([combined_img, combined_img, combined_img], axis=-1)
                     if flag_vector is not None and flag_vector[idx]:
-                        combined_img_rgb[0:2, :, 0] = 255
-                        combined_img_rgb[0:2, :, 1] = 0
-                        combined_img_rgb[0:2, :, 2] = 0
+                        fr, fg, fb = (int(round(v * 255)) for v in mpl.colors.to_rgb(flag_color))
+                        combined_img_rgb[0:2, :, 0] = fr
+                        combined_img_rgb[0:2, :, 1] = fg
+                        combined_img_rgb[0:2, :, 2] = fb
                     start_y = row * total_crop_height + crop_spacing
                     end_y = start_y + single_crop_height
                     start_x = col * total_crop_width + crop_spacing
@@ -10820,11 +10869,13 @@ class Plots:
             list_colors = ['r', 'g', 'b', 'm', 'c']
         plt.rcdefaults()
         fig, ax = plt.subplots(figsize=figsize)
+        mean_value = np.array([])
         for idx, intensity_array in enumerate(list_particles_arrays):
-            # Compute statistics
+            # Compute statistics using finite sample count per row
             mean_value = np.nanmean(intensity_array, axis=1)
             std_value = np.nanstd(intensity_array, axis=1)
-            sem_value = std_value / np.sqrt(intensity_array.shape[1])
+            n_valid = np.maximum(np.sum(np.isfinite(intensity_array), axis=1), 1)
+            sem_value = std_value / np.sqrt(n_valid)
             ax.errorbar(range(len(mean_value)), mean_value, yerr=sem_value,
                         fmt='o', color=list_colors[idx % len(list_colors)], linewidth=1,
                         label=f'Channel {idx}',alpha=0.5)
@@ -10835,7 +10886,8 @@ class Plots:
         ax.set_xlabel('Particle')
         ax.set_ylabel( label)
         ax.legend(loc = 'upper right')
-        ax.set_xlim(-0.5, len(mean_value) - 0.5)  # Assumes all channels have the same number of spots
+        if len(mean_value) > 0:
+            ax.set_xlim(-0.5, len(mean_value) - 0.5)  # Assumes all channels have the same number of spots
         if log_scale:
             ax.set_yscale('log')
         plt.tight_layout()        
@@ -10884,6 +10936,8 @@ class Plots:
         fig, ax = plt.subplots(1, 1, figsize=figsize)
         fig.patch.set_facecolor('white')
         ax.set_facecolor('white')
+        if plot_title:
+            ax.set_title(plot_title)
         # Normalize correlation if requested (scale errors by |G(start_lag)|)
         norm_val = mean_correlation[start_lag] if len(mean_correlation) > start_lag else np.nan
         if normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0:
@@ -10916,12 +10970,11 @@ class Plots:
                 index_max_lag_for_fit = normalized_correlation.shape[0]
             else: 
                 index_max_lag_for_fit = int(index_max_lag_for_fit)
-            try:
+            if start_lag < len(normalized_correlation):
                 decorrelation_successful = True
-                #de_correlation_threshold_value = normalized_correlation[index_max_lag_for_fit + start_lag]
                 de_correlation_threshold_value = normalized_correlation[start_lag] * de_correlation_threshold
-            except Exception:
-                print('Could not find the decorrelation point automatically. Please provide the index_max_lag_for_fit')
+            else:
+                logging.debug('Could not find the decorrelation point automatically. Please provide the index_max_lag_for_fit')
                 index_max_lag_for_fit = normalized_correlation.shape[0]
                 decorrelation_successful = False
             if decorrelation_successful:
@@ -10969,8 +11022,8 @@ class Plots:
                                     text_str = f"Dwell Time: {dwell_time:.1f}"
                                     props = dict(boxstyle='round', facecolor='white', alpha=0.9)
                                     ax.text(text_x, max_value, s=text_str, color='black', bbox=props, fontsize=10)
-                    except Exception:
-                        pass
+                    except (ValueError, RuntimeError) as exc:
+                        logging.debug("Autocorrelation linear fit failed: %s", exc)
                 ax.axvline(x=start_lag_time, color='r', linestyle='--', linewidth=1)
                 if np.isfinite(de_correlation_threshold_value):
                     ax.axhline(y=de_correlation_threshold_value, color='r', linestyle='--', linewidth=1, label='Decor. Threshold')
@@ -10981,9 +11034,11 @@ class Plots:
             else:
                 G_tau = normalized_correlation[start_lag:]
                 taus = lags[start_lag:]
-            G_tau = np.nan_to_num(G_tau)  # Ensure no NaNs
+            finite_mask = np.isfinite(G_tau) & np.isfinite(taus)
+            G_tau = G_tau[finite_mask]
+            taus = taus[finite_mask]
             if len(G_tau) < 3:
-                print("Not enough data points for fitting.")
+                logging.debug("Not enough finite data points for exponential fitting.")
             else:
                 tail_length = max(1, len(G_tau)//10)
                 C_guess = np.mean(G_tau[-tail_length:])
@@ -11238,12 +11293,17 @@ class Plots:
                 axes = [axes]
         for i, data in enumerate(array_list):
             # Process data
-            flat_data = data[~np.isnan(data)]
+            flat_data = data[np.isfinite(data)]
+            if flat_data.size == 0:
+                list_mean_values.append(np.nan)
+                axes[i].set_title(titles[i], fontsize=12)
+                axes[i].set_xlabel(x_labels[i], fontsize=12)
+                axes[i].set_ylabel(y_labels[i], fontsize=12)
+                continue
             if remove_outliers:
-                # remove large outliers
-                flat_data = flat_data[flat_data < np.percentile(flat_data, 99.9)]
-                # remove small outliers
-                flat_data = flat_data[flat_data > np.percentile(flat_data, 0.1)]
+                hi_p = np.percentile(flat_data, 99.9)
+                lo_p = np.percentile(flat_data, 0.1)
+                flat_data = flat_data[(flat_data >= lo_p) & (flat_data <= hi_p)]
             sorted_data = np.sort(flat_data)
             # Plotting
             axes[i].hist(sorted_data, bins=bin_count, color=list_colors[i % len(list_colors)], alpha=0.7, rwidth=0.85)
@@ -11264,7 +11324,7 @@ class Plots:
             del sorted_data, flat_data
         plt.tight_layout()
         if save_plot:
-            plt.savefig(plot_name, dpi=96)
+            axes[0].figure.savefig(plot_name, dpi=96)
         if created_fig:
             if show_plot:
                 plt.show()
@@ -11347,7 +11407,7 @@ class Plots:
         else:
             fig, axs = plt.subplots(2, 1, figsize=(10, 4))
             # Plot the first array
-            axs[0].matshow(array1, aspect='auto', cmap='hot')
+            axs[0].matshow(array1, aspect='auto', cmap=cmap)
             axs[0].set_title('First Signal',fontsize=10)
             axs[0].grid(False)
             # Plot the second array

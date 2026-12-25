@@ -10,6 +10,12 @@ def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, S
                     CROP_SIZE_PX, max_crops_to_display, selected_time_point, list_quality_text,maximum_spots_cluster,ml_threshold,use_ml_for_spot_clasification,
                     list_psfs=None):
     
+    def _to_nm(val):
+        fval = float(val)
+        return int(round(fval * 1000)) if 0 < fval < 10 else int(round(fval))
+
+    pixel_xy_nm = _to_nm(pixel_xy_um)
+    voxel_z_nm = _to_nm(voxel_z_um)
     metadata = {
         "computer_user_name": computer_user_name,
         "Date and Time": pd.Timestamp.now().round('min'),
@@ -26,10 +32,10 @@ def metadata_folding_efficiency(filename,computer_user_name,original_lif_name, S
         "max_spots_for_threshold": max_spots_for_threshold,
         "channels_cytosol": channels_cytosol,
         "channels_nucleus": channels_nucleus,
-        "pixel_xy_nm": int(pixel_xy_um ),
-        "voxel_z_nm": int(voxel_z_um ),
-        "list_voxels": [int(voxel_z_um ), int(pixel_xy_um )],
-        "list_psfs": list(list_psfs) if list_psfs is not None else [int(voxel_z_um ), int(SPOT_SIZE_PX)],
+        "pixel_xy_nm": pixel_xy_nm,
+        "voxel_z_nm": voxel_z_nm,
+        "list_voxels": [voxel_z_nm, pixel_xy_nm],
+        "list_psfs": list(list_psfs) if list_psfs is not None else [voxel_z_nm, int(SPOT_SIZE_PX)],
         "channel_for_tracking": channel_for_tracking,
         "channel_folding": channel_folding,
         "CROP_SIZE_PX": CROP_SIZE_PX,
@@ -215,6 +221,15 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=filtered_image, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
                 else:
                     croparray_filtered, mean_crop_filtered, first_appearance, crop_size, particle_ids = mi.CropArray(image=image_TZYXC, df_crops=df_tracking, crop_size=crop_size, remove_outliers=False, max_percentile=99.9,selected_time_point=selected_time_point,normalize_each_particle=normalize_each_particle).run()
+                # Guard empty crop arrays (e.g., no particles present at selected_time_point)
+                if len(particle_ids) == 0 or mean_crop_filtered.size == 0:
+                    scene_caption = (
+                        list_images_names[selected_image]
+                        + f'    Rejected : 0 spots at time point {selected_time_point}'
+                    )
+                    list_quality_text.append(scene_caption)
+                    list_tracking_success.append(False)
+                    continue
                 # detect spots in folding channel
                 if use_ml_for_spot_clasification:
                     list_crops_nomalized = mi.Utilities().normalize_crop_return_list(array_crops_YXC=mean_crop_filtered,crop_size=crop_size,selected_color_channel=channel_folding,normalize_to_255=True)
@@ -223,9 +238,24 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     number_crops = mean_crop_filtered.shape[0]//crop_size
                     flag_vector = np.zeros(number_crops, dtype=bool)
                     for crop_id in range(number_crops):
-                        flag_vector[crop_id], _ = mi.Utilities().is_spot_in_crop(crop_id, crop_size=crop_size, selected_color_channel=channel_folding, array_crops_YXC=mean_crop_filtered,show_plot=False)
+                        flag_vector[crop_id], _ = mi.Utilities().is_spot_in_crop(
+                            crop_id,
+                            crop_size=crop_size,
+                            selected_color_channel=channel_folding,
+                            array_crops_YXC=mean_crop_filtered,
+                            snr_threshold=SNR_SELECTION_FOR_CHANNEL_0,
+                            show_plot=False,
+                        )
                 plot_name_crops_filter = results_folder.joinpath('crops.png')
-                mi.Plots().plot_matrix_pair_crops (mean_crop_filtered, crop_size,save_plots=True,plot_name=plot_name_crops_filter,flag_vector=flag_vector)
+                mi.Plots().plot_matrix_pair_crops(
+                    mean_crop_filtered,
+                    crop_size,
+                    save_plots=True,
+                    plot_name=plot_name_crops_filter,
+                    max_crops_to_display=max_crops_to_display,
+                    flag_vector=flag_vector,
+                    selected_channels=(channel_folding, channel_for_tracking),
+                )
                 # Calculating folding efficiency using the evaluated CropArray particle population
                 number_of_detected_particles_ch1 = len(particle_ids)
                 if len(flag_vector) != number_of_detected_particles_ch1:
@@ -270,37 +300,39 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                 list_image_paths_for_pdf.append(path_quantification_image)
                 pdf_page_entries.append((scene_caption, path_quantification_image))
     #  concatenate the final dataframes with the results
-    if not list_results_df:
-        return pd.DataFrame()
-    df_quantification = pd.concat(list_results_df)
-    df_quantification = df_quantification.reset_index(drop=True)
-    df_quantification = df_quantification[df_quantification.columns[-2:].tolist() + df_quantification.columns[:-2].tolist()]
-    df_quantification.to_csv(path_summary_df, index=False)
-    # create wisker plot
-    fig, ax = plt.subplots(figsize=(8, 5))
-    df_quantification['location'] = 1
-    boxplot = df_quantification.boxplot(column='efficiency', by='location', ax=ax, grid=False, showfliers=False,
-                        boxprops=dict(color="k", linewidth=2),
-                        whiskerprops=dict(color="k", linewidth=2),
-                        medianprops=dict(color="orangered", linewidth=2))
-    jitter = 0.02
-    df_quantification['jitter'] = np.random.uniform(-jitter, jitter, df_quantification.shape[0])
-    df_quantification['lif_name_jitter'] = df_quantification['location'] + df_quantification['jitter']
-    scatter = ax.scatter(df_quantification['lif_name_jitter'], df_quantification['efficiency'], color='red', marker='o', edgecolor='black', s=50, alpha=0.7)
-    # Customize plot aesthetics
-    plt.title('Efficiency of Folding')
-    plt.suptitle('')  # Remove the default suptitle
-    plt.xticks([1], [original_lif_name], fontsize=14)  # Set tick labels (enclose original_lif_name in a list if it's a single string)
-    plt.yticks(fontsize=14)  # Set y-tick labels
-    plt.ylabel('Efficiency', fontsize=14)
-    plt.xlabel('Dataset', fontsize=14)
-    plt.ylim(0, 1)
-    plt.grid(axis='y', linestyle='--', alpha=0.7)
-    plt.savefig(path_summary_wisker_plot, dpi=300, bbox_inches='tight')
-    if show_plot:
-        plt.show()
+    if list_results_df:
+        df_quantification = pd.concat(list_results_df).reset_index(drop=True)
+        df_quantification = df_quantification[df_quantification.columns[-2:].tolist() + df_quantification.columns[:-2].tolist()]
+        df_quantification.to_csv(path_summary_df, index=False)
+        # create wisker plot on a local copy so returned df_quantification matches the CSV schema
+        df_plot = df_quantification.copy()
+        fig, ax = plt.subplots(figsize=(8, 5))
+        df_plot['location'] = 1
+        boxplot = df_plot.boxplot(column='efficiency', by='location', ax=ax, grid=False, showfliers=False,
+                            boxprops=dict(color="k", linewidth=2),
+                            whiskerprops=dict(color="k", linewidth=2),
+                            medianprops=dict(color="orangered", linewidth=2))
+        jitter = 0.02
+        rng_jitter = np.random.default_rng(0)
+        df_plot['jitter'] = rng_jitter.uniform(-jitter, jitter, df_plot.shape[0])
+        df_plot['lif_name_jitter'] = df_plot['location'] + df_plot['jitter']
+        scatter = ax.scatter(df_plot['lif_name_jitter'], df_plot['efficiency'], color='red', marker='o', edgecolor='black', s=50, alpha=0.7)
+        # Customize plot aesthetics
+        plt.title('Efficiency of Folding')
+        plt.suptitle('')  # Remove the default suptitle
+        plt.xticks([1], [original_lif_name], fontsize=14)  # Set tick labels (enclose original_lif_name in a list if it's a single string)
+        plt.yticks(fontsize=14)  # Set y-tick labels
+        plt.ylabel('Efficiency', fontsize=14)
+        plt.xlabel('Dataset', fontsize=14)
+        plt.ylim(0, 1)
+        plt.grid(axis='y', linestyle='--', alpha=0.7)
+        plt.savefig(path_summary_wisker_plot, dpi=300, bbox_inches='tight')
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
     else:
-        plt.close(fig)
+        df_quantification = pd.DataFrame()
     # Create PDF with images and quality text (optional - requires fpdf)
     if FPDF is not None:
         pdf = FPDF()
@@ -351,8 +383,8 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
         max_spots_for_threshold=max_spots_for_threshold,
         channels_cytosol=channels_cytosol,
         channels_nucleus=channels_nucleus,
-        pixel_xy_um=pixel_xy_um, 
-        voxel_z_um=voxel_z_nm, 
+        pixel_xy_um=list_voxels[1],
+        voxel_z_um=list_voxels[0], 
         channel_for_tracking=channel_for_tracking, 
         channel_folding=channel_folding, 
         CROP_SIZE_PX=crop_size,    

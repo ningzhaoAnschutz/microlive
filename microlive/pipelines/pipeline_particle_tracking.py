@@ -185,6 +185,13 @@ def pipeline_particle_tracking(
         results_folder_path = pathlib.Path(results_folder_path).expanduser()
 
     # Read images and metadata from LIF file
+    reader = mi.ReadLif(
+        data_folder_path,
+        show_metadata=False,
+        save_tif=False,
+        save_png=False,
+        format='TZYXC'
+    )
     (
         list_images,
         list_names,
@@ -195,13 +202,15 @@ def pipeline_particle_tracking(
         list_time_intervals,
         bit_depth,
         *_,
-    ) = mi.ReadLif(
-        data_folder_path,
-        show_metadata=False,
-        save_tif=False,
-        save_png=False,
-        format='TZYXC'
-    ).read()
+    ) = reader.read()
+
+    def _scene_voxels_um(scene_idx):
+        if hasattr(reader, 'get_scene_pixel_sizes_um'):
+            sc_xy, sc_z = reader.get_scene_pixel_sizes_um(scene_idx)
+            eff_xy = sc_xy if (sc_xy is not None and sc_xy > 0) else pixel_xy_um
+            eff_z = sc_z if (sc_z is not None and sc_z > 0) else voxel_z_um
+            return eff_xy, eff_z
+        return pixel_xy_um, voxel_z_um
 
     # Keep a complete copy for reference
     list_images_complete = list_images.copy()
@@ -226,6 +235,7 @@ def pipeline_particle_tracking(
         for idx in range(len(list_images_complete)):
             if idx not in selected_indices:
                 continue
+            scene_pixel_xy_um, scene_voxel_z_um = _scene_voxels_um(idx)
 
             df, masks, image, diffusion_coefficient = process_single_image(
                 data_folder_path=data_folder_path,
@@ -246,8 +256,8 @@ def pipeline_particle_tracking(
                 segmentation_selection_metric=segmentation_selection_metric,
                 list_images=list_images_complete,
                 list_names=list_names,
-                pixel_xy_um=pixel_xy_um,
-                voxel_z_um=voxel_z_um,
+                pixel_xy_um=scene_pixel_xy_um,
+                voxel_z_um=scene_voxel_z_um,
                 channel_names=channel_names,
                 image_time_interval=list_time_intervals[idx],
                 recalculate_mask=recalculate_mask,
@@ -296,6 +306,7 @@ def pipeline_particle_tracking(
 
     else:
         # Single image processing
+        scene_pixel_xy_um, scene_voxel_z_um = _scene_voxels_um(selected_image)
         df, masks, image, diffusion_coefficient = process_single_image(
             data_folder_path=data_folder_path,
             selected_image=selected_image,
@@ -315,8 +326,8 @@ def pipeline_particle_tracking(
             segmentation_selection_metric=segmentation_selection_metric,
             list_images=list_images_complete,
             list_names=list_names,
-            pixel_xy_um=pixel_xy_um,
-            voxel_z_um=voxel_z_um,
+            pixel_xy_um=scene_pixel_xy_um,
+            voxel_z_um=scene_voxel_z_um,
             channel_names=channel_names,
             image_time_interval=list_time_intervals[selected_image],
             recalculate_mask=recalculate_mask,
@@ -366,7 +377,7 @@ def process_single_image(
     MINIMAL_SNR=0.5,
     diameter_cytosol=300,
     diameter_nucleus=200,
-    segmentation_selection_metric='area',
+    segmentation_selection_metric='max_area',
     list_images=None,
     list_names=None,
     pixel_xy_um=None,
@@ -465,9 +476,22 @@ def process_single_image(
     channels_cytosol = [channels_cytosol] if not isinstance(channels_cytosol, list) else channels_cytosol
     channels_nucleus = [channels_nucleus] if not isinstance(channels_nucleus, list) else channels_nucleus
 
-    # Convert pixel and voxel sizes to nm (guard missing/zero Z on 2D acquisitions)
-    pixel_xy_nm = int(pixel_xy_um * 1000) if (pixel_xy_um and pixel_xy_um > 0) else 160
-    voxel_z_nm = int(voxel_z_um * 1000) if (voxel_z_um and voxel_z_um > 0) else 500
+    # Validate and convert pixel and voxel sizes to nm (fail loudly on missing calibration)
+    if pixel_xy_um is None or not np.isfinite(float(pixel_xy_um)) or float(pixel_xy_um) <= 0:
+        raise ValueError(
+            f"pixel_xy_um must be a finite positive number (got {pixel_xy_um!r})."
+        )
+    pixel_xy_um = float(pixel_xy_um)
+    if voxel_z_um is None or not np.isfinite(float(voxel_z_um)) or float(voxel_z_um) <= 0:
+        if not use_maximum_projection:
+            raise ValueError(
+                f"voxel_z_um must be a finite positive number for 3D tracking (got {voxel_z_um!r})."
+            )
+        voxel_z_um = pixel_xy_um
+    else:
+        voxel_z_um = float(voxel_z_um)
+    pixel_xy_nm = int(round(pixel_xy_um * 1000))
+    voxel_z_nm = int(round(voxel_z_um * 1000))
     list_voxels = [voxel_z_nm, pixel_xy_nm]
     list_spot_size_px = [z_spot_size_in_px, yx_spot_size_in_px]
 
@@ -523,6 +547,10 @@ def process_single_image(
     else:
         # Use Cellpose or watershed to create masks
         if use_watershed:
+            if not channels_cytosol or channels_cytosol[0] is None:
+                raise ValueError(
+                    "channels_cytosol must specify a valid integer channel index when use_watershed=True."
+                )
             masks_complete_cells = mi.CellSegmentationWatershed(
                 np.max(tested_image[:, :, :, :, channels_cytosol[0]], axis=(0, 1)),
                 footprint_size=2
@@ -622,6 +650,29 @@ def process_single_image(
         starting_threshold = [particle_detection_threshold] * len(channels_spots)
         ref_thresholds = None
 
+    # Resolve and validate frame time interval before ParticleTracking so timestamps match MSD
+    if (
+        image_time_interval is not None
+        and np.isfinite(float(image_time_interval))
+        and float(image_time_interval) > 0
+    ):
+        effective_time_interval = float(image_time_interval)
+    else:
+        effective_time_interval = step_size_in_sec
+        print(
+            f'Warning: image_time_interval missing or non-positive ({image_time_interval!r}). '
+            f'Using step_size_in_sec: {step_size_in_sec} seconds.'
+        )
+    if (
+        effective_time_interval is None
+        or not np.isfinite(float(effective_time_interval))
+        or float(effective_time_interval) <= 0
+    ):
+        raise ValueError(
+            f"Effective frame time interval must be finite and > 0 (got {effective_time_interval!r})."
+        )
+    effective_time_interval = float(effective_time_interval)
+
     # Run particle tracking (propagate errors loudly per AGENTS.md §1)
     list_dataframes_trajectories, _ = mi.ParticleTracking(
         image=corrected_image,
@@ -644,21 +695,21 @@ def process_single_image(
         fast_gaussian_fit=fast_gaussian_fit,
         snr_method=snr_method,
         link_particles=link_particles,
+        step_size_in_sec=effective_time_interval,
     ).run()
 
-    df_tracking = list_dataframes_trajectories[0]
-
-    if len(df_tracking) == 0:
+    non_empty_trajectories = [
+        df_ch for df_ch in list_dataframes_trajectories
+        if df_ch is not None and not df_ch.empty
+    ]
+    if not non_empty_trajectories:
         return pd.DataFrame(), masks, original_tested_image, None
 
-    # Combine trajectories from multiple channels if present
-    if len(list_dataframes_trajectories) > 1:
-        for i in range(1, len(list_dataframes_trajectories)):
-            df_tracking = pd.concat(
-                [df_tracking, list_dataframes_trajectories[i]],
-                ignore_index=True
-            )
-    df_tracking = df_tracking.reset_index(drop=True)
+    df_tracking = (
+        pd.concat(non_empty_trajectories, ignore_index=True)
+        if len(non_empty_trajectories) > 1
+        else non_empty_trajectories[0].reset_index(drop=True)
+    )
 
     # Plot histograms for SNR
     selected_field = 'snr'
@@ -772,6 +823,8 @@ def process_single_image(
         delete_originals=True
     )
 
+    # Tag with image index before persisting so CSV matches batch and single-image returns
+    df_tracking['image_id'] = selected_image
     # Save the DataFrame
     df_tracking.to_csv(results_folder.joinpath('tracking_results.csv'), index=False)
 
@@ -821,15 +874,7 @@ def process_single_image(
 
     # Calculate the Mean Squared Displacement
     plot_name_MSD = results_folder.joinpath('MSD_plot.png')
-
-    if image_time_interval is None:
-        image_time_interval = step_size_in_sec
-        print(
-            f'Warning: image_time_interval not provided. '
-            f'Using step_size_in_sec: {step_size_in_sec} seconds.'
-        )
-    else:
-        image_time_interval = float(image_time_interval)
+    image_time_interval = effective_time_interval
 
     # MSD and correlations require linked trajectories
     if not link_particles:

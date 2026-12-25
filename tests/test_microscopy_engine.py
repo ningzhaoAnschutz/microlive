@@ -1361,3 +1361,131 @@ def test_round2_audit_engine_regressions():
     )
     assert pt_mip.list_voxels == [130.0, 130.0]
 
+
+def test_wave_b_engine_and_ml_regressions(tmp_path):
+    """Regressions for Wave B core engine and ML spot detection fixes."""
+    # 1. ml_spot_detection.validate dispatches logits vs probabilities independently of fold_idx & empty -> NaN
+    model = ML.ParticleDetectionCNN(num_folds=2, in_channels=2)
+    x_dummy = torch.zeros((4, 2, 11, 11), dtype=torch.float32)
+    y_dummy = torch.tensor([0.0, 1.0, 0.0, 1.0], dtype=torch.float32)
+    loader = [(x_dummy, y_dummy)]
+    bce_logits = torch.nn.BCEWithLogitsLoss()
+    bce_prob = torch.nn.BCELoss()
+    loss_ens_logits = ML.validate(model, loader, bce_logits, "cpu", fold_idx=None)
+    loss_ens_prob = ML.validate(model, loader, bce_prob, "cpu", fold_idx=None)
+    assert loss_ens_logits == pytest.approx(loss_ens_prob, rel=1e-4, abs=1e-4)
+    loss_fold_logits = ML.validate(model, loader, bce_logits, "cpu", fold_idx=0)
+    loss_fold_prob = ML.validate(model, loader, bce_prob, "cpu", fold_idx=0)
+    assert loss_fold_logits == pytest.approx(loss_fold_prob, rel=1e-4, abs=1e-4)
+    assert np.isnan(ML.validate(model, [], bce_logits, "cpu"))
+
+    # 2. ParticleDataset raises FileNotFoundError on empty directory
+    empty_dir = tmp_path / "empty_crops"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="No PNG crops"):
+        ML.ParticleDataset(empty_dir)
+
+    # 3. Plots.plot_images does not mutate caller's masks array
+    img_p = np.zeros((1, 32, 32, 2), dtype=np.uint16)
+    mask_orig = np.ones((32, 32), dtype=np.uint16)
+    mask_copy = mask_orig.copy()
+    mi.Plots().plot_images(img_p, masks=mask_orig, save_plots=False, show_plot=False)
+    plt.close("all")
+    assert np.array_equal(mask_orig, mask_copy)
+
+    # 4. Utilities.reorder_mask_image works cleanly on uint16 with gaps (no negative overflow)
+    m_gap = np.zeros((16, 16), dtype=np.uint16)
+    m_gap[2:6, 2:6] = 5
+    m_gap[8:12, 8:12] = 12
+    reord = mi.Utilities().reorder_mask_image(m_gap)
+    assert reord.dtype == np.uint16
+    assert set(np.unique(reord)) == {0, 1, 2}
+
+    # 5. Utilities.erode_mask does not mutate input & zeroes all 4 borders
+    m_e = np.ones((12, 12), dtype=np.uint8)
+    m_e_before = m_e.copy()
+    eroded = mi.Utilities().erode_mask(m_e, px_to_remove=1)
+    assert np.array_equal(m_e, m_e_before)
+    assert eroded[0, :].sum() == 0 and eroded[-1, :].sum() == 0
+    assert eroded[:, 0].sum() == 0 and eroded[:, -1].sum() == 0
+
+    # 6. Utilities.df_fields_to_arrays_aligned preserves alignment with vals[keep] and honors fill_value
+    df_al = pd.DataFrame({
+        "cell_id": [1, 1, 1],
+        "particle": [0, 0, 0],
+        "frame": [5, 1, 0],
+        "a": [50.0, 10.0, 2.0],
+        "b": [500.0, 100.0, 20.0],
+    })
+    arr_a, arr_b, _ = mi.Utilities().df_fields_to_arrays_aligned(
+        df_al, "a", "b", total_frames=4, fill_value=-1.0
+    )
+    assert arr_a[0, 0] == 2.0 and arr_a[0, 1] == 10.0 and arr_a[0, 2] == -1.0
+    assert arr_b[0, 0] == 20.0 and arr_b[0, 1] == 100.0 and arr_b[0, 2] == -1.0
+
+    # 7. CellposeTimeSeries._link_cells_across_time expires disappeared cells across empty frames
+    m_cell = np.zeros((16, 16), dtype=np.int32)
+    m_cell[4:10, 4:10] = 1
+    m_empty = np.zeros((16, 16), dtype=np.int32)
+    cts = mi.CellposeTimeSeries(np.zeros((5, 1, 16, 16, 1), dtype=np.uint16), linking_memory=2)
+    linked = cts._link_cells_across_time([m_cell, m_empty, m_empty, m_empty, m_cell])
+    assert int(np.max(linked[0])) == 1
+    assert int(np.max(linked[-1])) == 2  # original cell 1 expired after >=2 empty frames
+
+    # 8. SpotDetection(calculate_intensity=False) retains all channels
+    mov_2ch = np.zeros((1, 32, 32, 2), dtype=np.uint16)
+    mov_2ch[0, 12:15, 12:15, 0] = 2000
+    mov_2ch[0, 20:23, 20:23, 1] = 2000
+    m_full = np.ones((32, 32), dtype=np.uint16)
+    sd_df, _, _ = mi.SpotDetection(
+        mov_2ch, channels_spots=[0, 1], channels_cytosol=[0], channels_nucleus=None,
+        masks_complete_cells=m_full,
+        list_voxels=[300.0, 130.0], use_maximum_projection=True,
+        calculate_intensity=False, threshold_for_spot_detection=[100.0, 100.0],
+        show_plot=False, save_files=False,
+    ).get_dataframe()
+    assert set(sd_df["spot_type"].unique()) == {0, 1}
+
+    # 9. DataProcessing infers number_color_channels=None from image.shape[-1] and guards empty self.dataframe
+    dp = mi.DataProcessing(
+        np.empty((0, 4)), mov_2ch, m_full, None, None, [0], None,
+        yx_spot_size_in_px=5,
+        dataframe=pd.DataFrame(columns=["cell_id"]),
+        number_color_channels=None,
+    )
+    assert dp.number_color_channels == 2
+    dp_df = dp.get_dataframe()
+    assert len(dp_df) == 1 and int(dp_df["cell_id"].iloc[0]) == 0
+    assert "spot_size_ch_0" in dp_df.columns and "spot_size_ch_1" in dp_df.columns
+
+    # 10. Correlation respects plot_individual_trajectories=False when correct_baseline=True
+    t_arr = np.tile(np.sin(np.linspace(0, 4 * np.pi, 30)) + 10.0, (4, 1))
+    corr_obj = mi.Correlation(
+        t_arr, correct_baseline=True, baseline_method="percentile",
+        baseline_percentile=10.0, plot_individual_trajectories=True, show_plot=False,
+    )
+    assert corr_obj.plot_individual_trajectories is False
+    c_mean, _, _, _, _ = corr_obj.run()
+    assert np.any(np.isfinite(c_mean))
+
+    # 11. Plots.plot_cell_zoom_with_timecourse does not blur across channel axis C
+    img_cb = np.zeros((1, 2, 24, 24, 2), dtype=np.float32)
+    img_cb[0, :, 8:16, 8:16, 0] = 1000.0  # signal ONLY in channel 0
+    df_cb = pd.DataFrame([{"frame": 0, "particle": 1, "cell_id": 1, "y": 12.0, "x": 12.0, "spot_int_ch_0": 1000.0, "spot_int_ch_1": 0.0}])
+    captured_rgb = []
+    orig_imshow = matplotlib.axes.Axes.imshow
+
+    def _spy_imshow(self, X, *args, **kwargs):
+        if isinstance(X, np.ndarray) and X.ndim == 3 and X.shape[-1] == 3:
+            captured_rgb.append(X.copy())
+        return orig_imshow(self, X, *args, **kwargs)
+
+    with patch.object(matplotlib.axes.Axes, "imshow", _spy_imshow):
+        mi.Plots().plot_cell_zoom_with_timecourse(
+            img_cb, df_cb, selected_spot=1, time_point=0,
+            use_gaussian_filter=True, use_standard_color_map=True, show_plot=False,
+        )
+    plt.close("all")
+    assert captured_rgb and float(np.max(captured_rgb[0][..., 0])) == 0.0 and float(np.max(captured_rgb[0][..., 1])) > 0.0  # red (Ch1) stays 0, green (Ch0) nonzero
+
+

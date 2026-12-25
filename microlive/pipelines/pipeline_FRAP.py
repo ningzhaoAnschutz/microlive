@@ -122,13 +122,17 @@ def remove_border_masks(array,min_size=50):
 
 def interpolate_masks(masks, step_size, total_frames):
     interpolated_masks = np.zeros((total_frames, masks.shape[1], masks.shape[2]), dtype=masks.dtype)
+    is_binary = bool(np.max(masks) <= 1) if masks.size else True
     for i in range(0, total_frames, step_size):
         start_mask = masks[i // step_size]
         end_mask = masks[min((i // step_size) + 1, masks.shape[0] - 1)]
         for j in range(step_size):
             if i + j < total_frames:
                 t = j / step_size
-                interpolated_masks[i + j] = (1 - t) * start_mask + t * end_mask
+                if is_binary:
+                    interpolated_masks[i + j] = (((1 - t) * start_mask + t * end_mask) >= 0.5).astype(masks.dtype)
+                else:
+                    interpolated_masks[i + j] = start_mask if t < 0.5 else end_mask
     return interpolated_masks
 
 def find_frap_coordinates(image_TXY, frap_time, stable_FRAP_channel, min_diameter):
@@ -192,7 +196,6 @@ def find_frap_coordinates(image_TXY, frap_time, stable_FRAP_channel, min_diamete
         if area_difference <= area_tolerance and circularity > best_circularity:
             best_region = prop
             best_circularity = circularity
-            break
 
     # Return the coordinates and radius if a suitable region was found
     if best_region:
@@ -496,20 +499,23 @@ def concatenate_images(list_images, list_names, convert_to_8bit=False, list_time
     list_names_concatenated_images = []
     list_time_concatenated = []
     for i, cell_id in enumerate(list_unique_scenes):
-        # find the index of list_names that contain the cell_id and string 'Pre'
+        cell_pat = re.compile(rf'(?:^|[/_ -]){re.escape(str(cell_id))}(?:$|[/_ -])')
+        # find the index of list_names that match cell_id on a token boundary and contain 'Pre'
         try:
-            index_pre = [i for i, name in enumerate(list_names) if cell_id in name and 'Pre' in name][0]
-        except Exception:
+            index_pre = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pre' in name][0]
+        except IndexError:
+            logger.debug("Skipping cell_id=%s: missing 'Pre' scene", cell_id)
             continue
-        # find the index of list_names that contain the cell_id and string 'Pb1'
+        # find the index of list_names that match cell_id on a token boundary and contain 'Pb1'
         try:
-            index_pb1 = [i for i, name in enumerate(list_names) if cell_id in name and 'Pb1' in name][0]
-        except Exception:
+            index_pb1 = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pb1' in name][0]
+        except IndexError:
+            logger.debug("Skipping cell_id=%s: missing 'Pb1' scene", cell_id)
             continue
 
         # attempt to find second post-bleach ("Pb2"), but allow if missing
         try:
-            index_pb2 = [i for i, name in enumerate(list_names) if cell_id in name and 'Pb2' in name][0]
+            index_pb2 = [k for k, name in enumerate(list_names) if cell_pat.search(name) and 'Pb2' in name][0]
         except IndexError:
             index_pb2 = None
 
@@ -658,8 +664,13 @@ def find_roi_centroids(image_TXY,masks_TXY, min_diameter=10):
                         'perimeter': prop.perimeter,
                         'extent': prop.extent,
                         'area':prop.area,
-                        # calculate the intensity of a crop around the centroid
-                        'mean_intensity': np.mean(image[int(centroid[0])-10:int(centroid[0])+10,int(centroid[1])-10:int(centroid[1])+10])
+                        # calculate the intensity of a crop around the centroid (clamped to image bounds)
+                        'mean_intensity': np.mean(
+                            image[
+                                max(0, int(centroid[0]) - 10):min(image.shape[0], int(centroid[0]) + 10),
+                                max(0, int(centroid[1]) - 10):min(image.shape[1], int(centroid[1]) + 10),
+                            ]
+                        )
                     })
     # Create DataFrame
     centroids_df = pd.DataFrame(all_centroids)
@@ -690,8 +701,8 @@ def detect_roi_by_difference(
     z = 0
     ch = min(stable_FRAP_channel, num_channels - 1)  # clamp to valid channel range
 
-    # sanity check
-    if frap_time <= 0 or frap_time >= T:
+    # sanity check (roi_int[frap_time + 1] requires frap_time < T - 1)
+    if frap_time <= 0 or frap_time >= T - 1:
         return None, None
 
     # compute difference image
@@ -832,13 +843,12 @@ def detect_roi_by_tracking(
                     else:
                         list_particles = df_roi['particle'].unique()
                         for particle_id in list_particles:
-                            df_selected_trajectory = df_roi[df_roi['particle'] == particle_id]
+                            df_selected_trajectory = df_roi[df_roi['particle'] == particle_id].copy()
                             df_selected_trajectory.reset_index(drop=True, inplace=True)
                             number_frames_after_frap = image_TXY_binarized.shape[0] - frap_time
                             all_frames = pd.DataFrame({'frame': range(number_frames_after_frap)})
-                            df_full = pd.merge(all_frames,df_selected_trajectory,on='frame', how='left')
-                            df_full.fillna(method='ffill', inplace=True)
-                            df_full.fillna(method='bfill', inplace=True)
+                            df_full = pd.merge(all_frames, df_selected_trajectory, on='frame', how='left')
+                            df_full = df_full.ffill().bfill()
                             df_selected_trajectory = df_full
                             num_new_rows = frap_time
                             new_rows = pd.DataFrame([df_selected_trajectory.iloc[0]] * num_new_rows)
@@ -865,10 +875,12 @@ def detect_roi_by_tracking(
                             if np.mean(mask_hits) < 0.8:
                                 continue
                             return coordinates_roi, df_selected_trajectory
-                except Exception:
+                except Exception as exc:
+                    logger.warning("ROI tracking failed for trackpy candidate: %s", exc)
                     continue
         return None, None
-    except Exception:
+    except Exception as exc:
+        logger.warning("detect_roi_by_tracking failed: %s", exc)
         return None, None
 
 
@@ -993,14 +1005,16 @@ def plot_images_frap(image_TZXYC, list_selected_frames=None, subtitle= None, sho
         ax = np.array([ax]).reshape(1, -1)  # Ensure ax is always a 2D array for consistency
     else:
         fig, ax = plt.subplots(number_color_channels, len(list_selected_frames), figsize=(14, 5))
+        ax = np.atleast_2d(ax)
+        if ax.shape != (number_color_channels, len(list_selected_frames)):
+            ax = ax.reshape(number_color_channels, len(list_selected_frames))
     for ch in range(number_color_channels):
         for i, frame in enumerate(list_selected_frames):
             current_ax = ax[ch, i] if number_color_channels > 1 else ax[0, i]
             current_ax.imshow(image_TZXYC[frame, 0, :, :, ch], vmax=np.percentile(image_TZXYC[frame, 0, :, :, ch], 99.8), cmap=cmap)
-            #if masks_TXY is not None:
-            #    current_ax.contour(masks_TXY[i], colors='r', linewidths=1 , linestyles='solid')
             if pseudo_cytosol_masks_TXY is not None:
-                current_ax.contour(pseudo_cytosol_masks_TXY[i], colors='w', linewidths=0.5, linestyles='solid')
+                mask_idx = min(max(int(frame), 0), pseudo_cytosol_masks_TXY.shape[0] - 1)
+                current_ax.contour(pseudo_cytosol_masks_TXY[mask_idx], colors='w', linewidths=0.5, linestyles='solid')
             
             if list_selected_frame_values_real_time is not None:
                 current_ax.set_title(f'{int(list_selected_frame_values_real_time[i])} s', fontsize=10)

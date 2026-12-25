@@ -96,9 +96,9 @@ class FrameRange:
 
 
 def is_full_selection(frame_range) -> bool:
-    """Return True when there is no meaningful crop.
+    """Return True when frame_range is a non-None FrameRange spanning the entire movie (0..T-1).
 
-    A ``None`` range (no image loaded) is treated as *not cropped*.
+    Returns False when ``frame_range`` is ``None`` (no movie loaded).
     """
     if frame_range is None:
         return False
