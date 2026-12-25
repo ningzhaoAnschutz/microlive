@@ -1914,6 +1914,134 @@ def test_wave3_croparray_memory_and_parity():
     assert peak_slim < peak_full * 0.25
 
 
+def test_wave_a_random_controls_stable_movie_wide_cell_id_tyx():
+    """FLOW-16: synthetic TYX random controls keep movie-wide cell_id when transient cell appears."""
+    T, Z, Y, X, C = 3, 1, 64, 64, 1
+    rng = np.random.default_rng(123)
+    img = rng.integers(10, 50, size=(T, Z, Y, X, C), dtype=np.uint16)
+    masks_tyx = np.zeros((T, Y, X), dtype=np.uint16)
+    # Persistent cell labeled 5 across all frames
+    masks_tyx[:, 10:50, 35:55] = 5
+    # Transient cell labeled 1 appearing ONLY in frame 1
+    masks_tyx[1, 10:30, 5:25] = 1
+
+    pt = mi.ParticleTracking(
+        image=img,
+        channels_spots=[0],
+        list_voxels=[300, 100],
+        channels_cytosol=[0],
+        channels_nucleus=None,
+        masks=masks_tyx,
+        use_maximum_projection=True,
+        generate_random_particles=True,
+        number_of_random_particles_trajectories=20,
+        random_seed=123,
+        number_cores=1,
+    )
+    dfs, _ = pt.run()
+    df_rand = dfs[0]
+    assert not df_rand.empty
+    # Sorted movie-wide positive labels are [1, 5] -> {1: 0, 5: 1}.
+    # Any random control located in persistent cell 5 MUST have cell_id == 1 on ALL frames.
+    in_cell5 = df_rand[df_rand["x"] >= 35]
+    assert not in_cell5.empty
+    assert (in_cell5["cell_id"] == 1).all(), (
+        f"Expected constant cell_id=1 for persistent label 5, got:\n"
+        f"{in_cell5.groupby('spot_id')['cell_id'].unique().head()}"
+    )
+    for _, grp in df_rand.groupby("particle"):
+        assert grp["cell_id"].nunique() == 1
+
+
+def test_wave_a_nucleus_only_particle_tracking_sets_is_nuc():
+    """FLOW-01 (engine): synthetic nucleus-only ParticleTracking sets is_nuc=1 and nuc_area_px>0."""
+    T, Z, Y, X, C = 3, 1, 64, 64, 2
+    img = np.full((T, Z, Y, X, C), 20, dtype=np.uint16)
+    nuc_mask = np.zeros((Y, X), dtype=np.uint16)
+    nuc_mask[20:44, 20:44] = 1
+    # Synthetic bright spot inside nucleus across all frames
+    for t in range(T):
+        img[t, 0, 31:34, 31:34, 0] = 2000
+
+    pt = mi.ParticleTracking(
+        image=img,
+        channels_spots=[0],
+        list_voxels=[300, 100],
+        channels_cytosol=None,
+        channels_nucleus=[1],
+        masks=None,
+        masks_nuclei=nuc_mask,
+        use_maximum_projection=True,
+        link_particles=False,
+        threshold_for_spot_detection=500.0,
+        number_cores=1,
+    )
+    dfs, _ = pt.run()
+    df_out = dfs[0]
+    assert not df_out.empty
+    assert (df_out["is_nuc"] == 1).all()
+    assert (df_out["nuc_area_px"] > 0).all()
+    assert (df_out["cyto_area_px"] == 0).all()
+
+
+def test_wave_b_flow04_cellpose_min_frames_sampled_and_flow07_unique_particle():
+    """Wave B engine tests (synthetic): FLOW-04 sampled min_frames & FLOW-07 random unique_particle."""
+    # FLOW-04: CellposeTimeSeries(min_frames=3) filters BEFORE _expand_to_full_time
+    T, Z, Y, X, C = 12, 1, 32, 32, 1
+    img = np.zeros((T, Z, Y, X, C), dtype=np.uint16)
+    sampled_masks = []
+    for i in range(4):
+        m = np.zeros((Y, X), dtype=np.uint16)
+        m[4:12, 4:12] = 1  # persistent cell in all 4 sampled frames
+        if i == 0:
+            m[20:28, 20:28] = 2  # spurious cell in ONLY 1 sampled frame (would expand to ~3-4 movie frames!)
+        sampled_masks.append(m)
+
+    cts = mi.CellposeTimeSeries(
+        image=img,
+        channels_cytosol=0,
+        max_timepoints=4,
+        min_frames=3,
+    )
+    with patch.object(cts, "_calculate_masks_at_timepoints", return_value=sampled_masks):
+        cyto_tyx, _ = cts.calculate_tyx_masks()
+    assert cyto_tyx is not None and cyto_tyx.shape == (T, Y, X)
+    assert set(np.unique(cyto_tyx)) == {0, 1}, (
+        f"Expected spurious 1-sampled-frame cell removed before expansion, got {np.unique(cyto_tyx)}"
+    )
+
+    # FLOW-07: random controls carry unique_particle = '{cell_id}_{spot_type}_{particle}'
+    masks_2d = np.zeros((Y, X), dtype=np.uint16)
+    masks_2d[4:24, 4:24] = 5
+    pt = mi.ParticleTracking(
+        image=img[:3],
+        channels_spots=[0],
+        list_voxels=[300, 100],
+        channels_cytosol=[0],
+        channels_nucleus=None,
+        masks=masks_2d,
+        use_maximum_projection=True,
+        generate_random_particles=True,
+        number_of_random_particles_trajectories=5,
+        random_seed=42,
+        number_cores=1,
+    )
+    dfs, _ = pt.run()
+    df_rand = dfs[0]
+    assert not df_rand.empty
+    assert "unique_particle" in df_rand.columns
+    expected = (
+        df_rand["cell_id"].astype(int).astype(str)
+        + "_"
+        + df_rand["spot_type"].astype(int).astype(str)
+        + "_"
+        + df_rand["particle"].astype(int).astype(str)
+    )
+    assert (df_rand["unique_particle"] == expected).all()
+
+
+
+
 
 
 

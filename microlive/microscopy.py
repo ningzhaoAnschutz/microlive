@@ -2803,7 +2803,8 @@ class CellposeTimeSeries:
         use_memmap: bool = False,
         progress_callback=None,
         selection_metric_cyto: str = None,
-        selection_metric_nuc: str = None
+        selection_metric_nuc: str = None,
+        min_frames: int = 1
     ):
         if image.ndim != 5:
             raise ValueError("Image must be 5D with shape [T, Z, Y, X, C]")
@@ -2823,6 +2824,7 @@ class CellposeTimeSeries:
         self.progress_callback = progress_callback
         self.selection_metric_cyto = selection_metric_cyto
         self.selection_metric_nuc = selection_metric_nuc
+        self.min_frames = max(1, int(min_frames))
     
     def calculate_tyx_masks(self):
         """
@@ -2844,6 +2846,24 @@ class CellposeTimeSeries:
         masks_cyto_tyx = None
         masks_nuc_tyx = None
         
+        def _filter_sampled_short_lived(masks_list):
+            if self.min_frames <= 1 or not masks_list:
+                return masks_list
+            counts = {}
+            for m in masks_list:
+                for lbl in np.unique(m):
+                    if lbl > 0:
+                        counts[int(lbl)] = counts.get(int(lbl), 0) + 1
+            keep = {lbl for lbl, cnt in counts.items() if cnt >= self.min_frames}
+            filtered = []
+            for m in masks_list:
+                out = m.copy()
+                for lbl in np.unique(out):
+                    if lbl > 0 and int(lbl) not in keep:
+                        out[out == lbl] = 0
+                filtered.append(out)
+            return filtered
+
         # Calculate cytosol masks
         if self.channels_cytosol is not None:
             sampled_masks = self._calculate_masks_at_timepoints(
@@ -2854,6 +2874,7 @@ class CellposeTimeSeries:
                 "cytosol"
             )
             linked_masks = self._link_cells_across_time(sampled_masks)
+            linked_masks = _filter_sampled_short_lived(linked_masks)
             masks_cyto_tyx = self._expand_to_full_time(linked_masks, sampled_indices)
         
         # Calculate nucleus masks
@@ -2866,6 +2887,7 @@ class CellposeTimeSeries:
                 "nucleus"
             )
             linked_masks = self._link_cells_across_time(sampled_masks)
+            linked_masks = _filter_sampled_short_lived(linked_masks)
             masks_nuc_tyx = self._expand_to_full_time(linked_masks, sampled_indices)
         
         return masks_cyto_tyx, masks_nuc_tyx
@@ -6617,6 +6639,14 @@ class ParticleTracking:
             return mask
 
     def run(self):
+        use_nuc_only_mask = (
+            self.channels_cytosol in (None, [None])
+            and self.channels_nucleus not in (None, [None])
+            and self.masks_nuclei is not None
+        )
+        mask_for_assign = self.masks_nuclei if use_nuc_only_mask else self.masks
+        mask_tyx_for_assign = self.masks_nuclei_tyx if use_nuc_only_mask else self.masks_tyx
+
         # --- RANDOM MODE: Process frame-by-frame for random spot trajectories ---
         if self.generate_random_particles:
             T = self.number_time_points
@@ -6627,18 +6657,34 @@ class ParticleTracking:
             expected_columns = ['image_id', 'cell_id', 'spot_id', 'nuc_loc_y', 'nuc_loc_x',
                                 'cyto_loc_y', 'cyto_loc_x', 'nuc_area_px', 'cyto_area_px', 'cell_area_px',
                                 'z', 'y', 'x', 'cluster_size', 'spot_type', 'is_cell_fragmented', 'frame']
-            if self.masks.ndim == 2:
-                mask_spatial = self.masks
-            elif self.masks_tyx is not None:
+            if mask_for_assign.ndim == 2:
+                mask_spatial = mask_for_assign
+            elif mask_tyx_for_assign is not None:
                 mask_spatial = (
-                    self.masks_tyx[0]
-                    if (hasattr(self.masks_tyx, 'strides') and self.masks_tyx.strides[0] == 0)
-                    else np.max(self.masks_tyx, axis=0)
+                    mask_tyx_for_assign[0]
+                    if (hasattr(mask_tyx_for_assign, 'strides') and mask_tyx_for_assign.strides[0] == 0)
+                    else np.max(mask_tyx_for_assign, axis=0)
                 )
-            elif self.masks.ndim >= 3:
-                mask_spatial = np.max(self.masks, axis=0)
+            elif mask_for_assign.ndim >= 3:
+                mask_spatial = np.max(mask_for_assign, axis=0)
             else:
                 raise ValueError("Invalid mask dimensions.")
+
+            # Build movie-wide sorted positive-label -> cell_id map matching ordinary tracking
+            mask_is_static_rand = (
+                mask_tyx_for_assign is None
+                or (hasattr(mask_tyx_for_assign, 'strides') and mask_tyx_for_assign.strides[0] == 0)
+            )
+            if mask_is_static_rand:
+                rand_active_labels = sorted(int(v) for v in np.unique(mask_spatial) if v > 0)
+            else:
+                rand_lbl_set = set()
+                for t in range(T):
+                    for v in np.unique(mask_tyx_for_assign[t]):
+                        if v > 0:
+                            rand_lbl_set.add(int(v))
+                rand_active_labels = sorted(rand_lbl_set)
+            rand_label_to_cell_id = {lbl: idx for idx, lbl in enumerate(rand_active_labels)}
 
             indices = np.argwhere(mask_spatial > 0)  # Only non-zero (inside mask)
             n_rand = self.number_of_random_particles_trajectories
@@ -6655,8 +6701,8 @@ class ParticleTracking:
             for i in range(n_rand):
                 y, x = int(chosen[i, 0]), int(chosen[i, 1])
                 z = int(z_vals[i])
-                mask_value = mask_spatial[y, x]
-                cell_id = int(mask_value) - 1 if mask_value > 0 else 0
+                mask_value = int(mask_spatial[y, x])
+                cell_id = rand_label_to_cell_id.get(mask_value, 0)
                 for t in range(T):
                     rows.append({
                         'image_id': 0,
@@ -6736,6 +6782,29 @@ class ParticleTracking:
                 if df_complete.empty:
                     return [pd.DataFrame()], self.image
                 df_complete['particle'] = df_complete['spot_id'].astype(int)
+            # Overwrite DataProcessing's frame-local cell_id with the movie-wide mapping
+            if rand_label_to_cell_id and not df_complete.empty and {'frame', 'y', 'x'}.issubset(df_complete.columns):
+                mh, mw = mask_spatial.shape[-2], mask_spatial.shape[-1]
+                rf = df_complete['frame'].astype(int).to_numpy()
+                ry = np.round(df_complete['y'].astype(float).to_numpy()).astype(int)
+                rx = np.round(df_complete['x'].astype(float).to_numpy()).astype(int)
+                in_b = (ry >= 0) & (ry < mh) & (rx >= 0) & (rx < mw)
+                raw_lbls = np.zeros(len(df_complete), dtype=int)
+                if mask_tyx_for_assign is not None:
+                    raw_lbls[in_b] = mask_tyx_for_assign[rf[in_b], ry[in_b], rx[in_b]].astype(int)
+                else:
+                    raw_lbls[in_b] = mask_for_assign[ry[in_b], rx[in_b]].astype(int)
+                mapped_cids = [
+                    rand_label_to_cell_id[int(l)] if int(l) in rand_label_to_cell_id else int(c)
+                    for l, c in zip(raw_lbls, df_complete['cell_id'].fillna(0).astype(int).to_numpy())
+                ]
+                df_complete['cell_id'] = pd.array(mapped_cids, dtype='Int64')
+            if not df_complete.empty and {'cell_id', 'spot_type', 'particle'}.issubset(df_complete.columns):
+                df_complete['unique_particle'] = (
+                    df_complete['cell_id'].astype(int).astype(str) + '_' +
+                    df_complete['spot_type'].astype(int).astype(str) + '_' +
+                    df_complete['particle'].astype(int).astype(str)
+                )
             df_complete['time'] = df_complete['frame'] * self.step_size_in_sec
             return [df_complete], self.image
         else:
@@ -6865,16 +6934,16 @@ class ParticleTracking:
             counter = 0
             # Detect static masks once (broadcast_to produces stride=0 on time axis)
             mask_is_static = (
-                self.masks_tyx is None
-                or (hasattr(self.masks_tyx, 'strides') and self.masks_tyx.strides[0] == 0)
+                mask_tyx_for_assign is None
+                or (hasattr(mask_tyx_for_assign, 'strides') and mask_tyx_for_assign.strides[0] == 0)
             )
-            reference_mask = self.masks_tyx[0] if self.masks_tyx is not None else self.masks
+            reference_mask = mask_tyx_for_assign[0] if mask_tyx_for_assign is not None else mask_for_assign
             if mask_is_static:
                 active_mask_labels = np.unique(reference_mask[reference_mask > 0])
             else:
                 lbl_set = set()
                 for t in range(self.number_time_points):
-                    mt = self.masks_tyx[t]
+                    mt = mask_tyx_for_assign[t]
                     for v in np.unique(mt):
                         if v > 0:
                             lbl_set.add(int(v))
@@ -6898,12 +6967,12 @@ class ParticleTracking:
                         in_bounds = ((spot_ys >= 0) & (spot_ys < mask_h) &
                                      (spot_xs >= 0) & (spot_xs < mask_w))
                         raw_cell_ids = np.zeros(len(df_spot), dtype=int)
-                        if self.masks_tyx is not None:
-                            raw_cell_ids[in_bounds] = self.masks_tyx[
+                        if mask_tyx_for_assign is not None:
+                            raw_cell_ids[in_bounds] = mask_tyx_for_assign[
                                 spot_frames[in_bounds], spot_ys[in_bounds], spot_xs[in_bounds]
                             ].astype(int)
                         else:
-                            raw_cell_ids[in_bounds] = self.masks[
+                            raw_cell_ids[in_bounds] = mask_for_assign[
                                 spot_ys[in_bounds], spot_xs[in_bounds]
                             ].astype(int)
 
@@ -6927,7 +6996,7 @@ class ParticleTracking:
                                 cell_frames = spot_frames[in_cell]
                                 dists = np.zeros(np.sum(in_cell), dtype=float)
                                 for fidx in np.unique(cell_frames):
-                                    mf = self.masks_tyx[fidx] if self.masks_tyx is not None else self.masks
+                                    mf = mask_tyx_for_assign[fidx] if mask_tyx_for_assign is not None else mask_for_assign
                                     dist_map = distance_transform_edt((mf == cid).astype(np.uint8))
                                     fsel = cell_frames == fidx
                                     dists[fsel] = dist_map[cell_ys[fsel], cell_xs[fsel]]

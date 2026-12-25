@@ -2888,6 +2888,588 @@ def test_wave3_gui_cellpose_cache_invalidation_export_and_flag_color(design_wind
         assert "Export Completed With Errors" in warnings_seen
 
 
+def test_wave_a_gui_flow01_paired(design_window, tmp_path):
+    """FLOW-01 (paired): synthetic imported cyto+nuc masks enable nuclear classification."""
+    win = design_window
+    msgs = []
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: msgs.append(("info", a[1:3]))),
+        patch.object(QMessageBox, "warning", lambda *a, **k: msgs.append(("warn", a[1:3]))),
+        patch.object(QMessageBox, "critical", lambda *a, **k: msgs.append(("crit", a[1:3]))),
+    ):
+        # Synthetic 3-frame, 2-channel movie with a Gaussian-like bright spot inside nucleus
+        T, Z, Y, X, C = 3, 1, 64, 64, 2
+        yy, xx = np.mgrid[0:Y, 0:X]
+        spot = 2500.0 * np.exp(-((yy - 31.0) ** 2 + (xx - 31.0) ** 2) / (2.0 * 1.3 ** 2))
+        img = np.full((T, Z, Y, X, C), 50, dtype=np.uint16)
+        for t in range(T):
+            img[t, 0, :, :, 0] = np.clip(50 + spot, 0, 65535).astype(np.uint16)
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = T
+        win.source_total_frames = T
+        win.current_frame = 0
+        win.segmentation_current_frame = 0
+        win.current_channel = 0
+        win.number_color_channels = C
+        win.voxel_yx_nm = 100.0
+        win.voxel_z_nm = 300.0
+        win.use_maximum_projection = True
+        win.registered_image = None
+        win.corrected_image = None
+
+        cyto_mask = np.zeros((Y, X), dtype=np.uint16)
+        cyto_mask[10:54, 10:54] = 1
+        nuc_mask = np.zeros((Y, X), dtype=np.uint16)
+        nuc_mask[20:44, 20:44] = 1
+        cyto_path = tmp_path / "synthetic_cyto.tif"
+        nuc_path = tmp_path / "synthetic_nuc.tif"
+        tifffile.imwrite(cyto_path, cyto_mask)
+        tifffile.imwrite(nuc_path, nuc_mask)
+
+        # FLOW-01: Paired imported masks enable nuclear compartment classification
+        win.clear_cellpose_masks()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(cyto_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(nuc_path), "")):
+            win.import_mask_from_tiff("nucleus")
+        win.user_selected_threshold = 400.0
+        win.detect_spots_all_frames()
+        assert not win.df_tracking.empty, f"df_tracking empty, msgs={msgs}"
+        assert (win.df_tracking["nuc_area_px"] > 0).all()
+        assert (win.df_tracking["cyto_area_px"] > 0).all()
+        assert (win.df_tracking["is_nuc"] == 1).any()
+
+
+def test_wave_a_gui_flow01_nuc_only(design_window, tmp_path):
+    """FLOW-01 (nucleus-only): synthetic imported nucleus mask sets is_nuc=1, cyto_area_px=0."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        T, Z, Y, X, C = 3, 1, 64, 64, 2
+        yy, xx = np.mgrid[0:Y, 0:X]
+        spot = 2500.0 * np.exp(-((yy - 31.0) ** 2 + (xx - 31.0) ** 2) / (2.0 * 1.3 ** 2))
+        img = np.full((T, Z, Y, X, C), 50, dtype=np.uint16)
+        for t in range(T):
+            img[t, 0, :, :, 0] = np.clip(50 + spot, 0, 65535).astype(np.uint16)
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = T
+        win.source_total_frames = T
+        win.current_frame = 0
+        win.segmentation_current_frame = 0
+        win.current_channel = 0
+        win.number_color_channels = C
+        win.voxel_yx_nm = 100.0
+        win.voxel_z_nm = 300.0
+        win.use_maximum_projection = True
+        win.registered_image = None
+        win.corrected_image = None
+        nuc_mask = np.zeros((Y, X), dtype=np.uint16)
+        nuc_mask[20:44, 20:44] = 1
+        nuc_path = tmp_path / "synthetic_nuc_only.tif"
+        tifffile.imwrite(nuc_path, nuc_mask)
+
+        win.clear_cellpose_masks()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(nuc_path), "")):
+            win.import_mask_from_tiff("nucleus")
+        win.user_selected_threshold = 400.0
+        ch_cyto, ch_nuc = win._get_active_compartment_channels()
+        assert ch_cyto is None and ch_nuc is not None
+        masks_c, masks_n, _ = win._get_tracking_masks()
+        assert masks_c is None and masks_n is not None
+        win.detect_spots_all_frames()
+        assert not win.df_tracking.empty
+        assert (win.df_tracking["is_nuc"] == 1).all()
+        assert (win.df_tracking["nuc_area_px"] > 0).all()
+        assert (win.df_tracking["cyto_area_px"] == 0).all()
+
+
+def test_wave_a_gui_flow03_flow06_flow15_flow17(design_window, tmp_path):
+    """Wave A GUI regressions (synthetic data): FLOW-03, FLOW-06, FLOW-15, FLOW-17."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        T, Z, Y, X, C = 3, 1, 64, 64, 2
+        yy, xx = np.mgrid[0:Y, 0:X]
+        spot = 2500.0 * np.exp(-((yy - 31.0) ** 2 + (xx - 31.0) ** 2) / (2.0 * 1.3 ** 2))
+        img = np.full((T, Z, Y, X, C), 50, dtype=np.uint16)
+        for t in range(T):
+            img[t, 0, :, :, 0] = np.clip(50 + spot, 0, 65535).astype(np.uint16)
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = T
+        win.source_total_frames = T
+        win.current_frame = 0
+        win.segmentation_current_frame = 0
+        win.current_channel = 0
+        win.number_color_channels = C
+        win.voxel_yx_nm = 100.0
+        win.voxel_z_nm = 300.0
+        win.use_maximum_projection = True
+        win.user_selected_threshold = 400.0
+        win.registered_image = None
+        win.corrected_image = None
+
+        cyto_mask = np.zeros((Y, X), dtype=np.uint16)
+        cyto_mask[10:54, 10:54] = 1
+        cyto_path = tmp_path / "synthetic_cyto_a.tif"
+        tifffile.imwrite(cyto_path, cyto_mask)
+
+        # FLOW-15: Replacing a SINGLE compartment mask MUST invalidate stale tracking
+        win.clear_cellpose_masks()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(cyto_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame([{"frame": 0, "spot_type": 0, "particle": 0, "cell_id": 0}])
+        win.photobleaching_calculated = True
+        small_cyto = np.zeros((Y, X), dtype=np.uint16)
+        small_cyto[15:45, 15:45] = 1
+        small_cyto_path = tmp_path / "synthetic_cyto_small.tif"
+        tifffile.imwrite(small_cyto_path, small_cyto)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(small_cyto_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        assert not win.has_tracked
+        assert win.df_tracking.empty
+        assert not win.photobleaching_calculated
+
+        # FLOW-15: Clearing imported/cellpose masks & manual mask MUST invalidate stale tracking
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame([{"frame": 0, "spot_type": 0, "particle": 0, "cell_id": 0}])
+        win.clear_imported_masks()
+        assert not win.has_tracked and win.df_tracking.empty
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame([{"frame": 0, "spot_type": 0, "particle": 0, "cell_id": 0}])
+        win.clear_cellpose_masks()
+        assert not win.has_tracked and win.df_tracking.empty
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame([{"frame": 0, "spot_type": 0, "particle": 0, "cell_id": 0}])
+        win.clear_manual_mask()
+        assert not win.has_tracked and win.df_tracking.empty
+
+        # FLOW-03: Unchecking Improve Segmentation restores original mask & invalidates tracking
+        border_cyto = np.zeros((Y, X), dtype=np.uint16)
+        border_cyto[0:12, 0:12] = 1  # touches border
+        border_cyto[24:40, 24:40] = 2  # interior
+        border_path = tmp_path / "synthetic_border_cyto.tif"
+        tifffile.imwrite(border_path, border_cyto)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(border_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame([{"frame": 0, "spot_type": 0, "particle": 0, "cell_id": 0}])
+        with patch.object(win, "plot_cellpose_results"):
+            win.chk_remove_border_cells.setChecked(True)
+        assert not win.has_tracked and win.df_tracking.empty
+        assert len([v for v in np.unique(win.cellpose_masks_cyto) if v > 0]) == 1
+        with patch.object(win, "plot_cellpose_results"):
+            win.chk_remove_border_cells.setChecked(False)
+        assert len([v for v in np.unique(win.cellpose_masks_cyto) if v > 0]) == 2
+
+        # FLOW-03: Edit -> Save commits baseline & resets edited compartment size slider to 0
+        if hasattr(win, "cyto_size_slider"):
+            win.cyto_size_slider.blockSignals(True)
+            win.cyto_size_slider.setValue(3)
+            win.cyto_size_slider.blockSignals(False)
+            win.edit_current_mask_key = "cellpose_cyto"
+            win.edit_source_is_tyx = False
+            win.edit_working_mask = win.cellpose_masks_cyto.copy()
+            win.edit_original_mask = win.cellpose_masks_cyto.copy()
+            win.edit_original_2d = win.cellpose_masks_cyto.copy()
+            with patch.object(win, "plot_edit_mode"):
+                win.apply_and_save_edits()
+            assert win.cyto_size_slider.value() == 0
+
+        # FLOW-06: detect_spots_in_current_frame() must NOT pollute df_tracking or export
+        win.multi_channel_tracking_data = {}
+        win.df_tracking = pd.DataFrame()
+        win.has_tracked = False
+        win.user_selected_threshold = 400.0
+        win.detect_spots_in_current_frame()
+        assert win.detected_spots_frame is not None and not win.detected_spots_frame.empty
+        assert win.df_tracking.empty
+        assert not win.has_tracked
+        out_csv = tmp_path / "should_not_exist.csv"
+        win._export_tracking_data(out_csv)
+        assert not out_csv.exists()
+
+        # FLOW-17: Distance rerun clears verify_distance_checkboxes & invalid rerun leaves no stale results
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame(
+            [
+                {"frame": 0, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "z": 0.0, "y": 20.0, "x": 20.0},
+                {"frame": 0, "particle": 0, "unique_particle": "0_1_0", "cell_id": 0, "spot_type": 1, "z": 0.0, "y": 21.0, "x": 20.0},
+            ]
+        )
+        win.dist_channel_0_combo.clear()
+        win.dist_channel_0_combo.addItem("Ch0", 0)
+        win.dist_channel_0_combo.addItem("Ch1", 1)
+        win.dist_channel_1_combo.clear()
+        win.dist_channel_1_combo.addItem("Ch0", 0)
+        win.dist_channel_1_combo.addItem("Ch1", 1)
+        win.dist_channel_0_combo.setCurrentIndex(0)
+        win.dist_channel_1_combo.setCurrentIndex(1)
+        win.dist_use_3d_checkbox.setChecked(False)
+        win.dist_threshold_spinbox.setValue(2.0)
+        win.run_distance_colocalization()
+        assert win.distance_coloc_results is not None
+        win.verify_distance_checkboxes = [QCheckBox("dummy0"), QCheckBox("dummy1")]
+        win.dist_threshold_spinbox.setValue(3.0)
+        win.run_distance_colocalization()
+        assert win.verify_distance_checkboxes == []
+        # Invalid rerun (same channel twice) must clear BOTH distance_coloc_results and column
+        win.dist_channel_1_combo.setCurrentIndex(0)
+        win.run_distance_colocalization()
+        assert win.distance_coloc_results is None
+        assert "is_colocalized_distance" not in win.df_tracking.columns
+        assert win._build_distance_colocalization_export_df() is None
+
+
+def test_wave_b_gui_flow02_flow04_flow05_flow07_flow18(design_window, tmp_path):
+    """Wave B GUI regressions (synthetic): FLOW-02, FLOW-04, FLOW-05, FLOW-07, FLOW-18."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        T, Z, Y, X, C = 4, 1, 64, 64, 2
+        img = np.full((T, Z, Y, X, C), 50, dtype=np.uint16)
+        for t in range(T):
+            img[t, 0, :, :, 0] = int(500 * np.exp(-0.1 * t))
+            img[t, 0, :, :, 1] = int(400 * np.exp(-0.05 * t))
+        # Make moving cell region brighter in frame 0 vs frame 3 for FLOW-18
+        img[0, 0, 5:20, 5:20, 0] = 1500
+        img[3, 0, 40:55, 40:55, 0] = 800
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = T
+        win.source_total_frames = T
+        win.number_color_channels = C
+        win.time_interval_value = 1.0
+        win.current_frame = 0
+        win.segmentation_current_frame = 0
+
+        # FLOW-02: Non-contiguous Fiji mask {0, 2, 5} preserves raw labels & maps {2: 0, 5: 1}
+        noncontig = np.zeros((Y, X), dtype=np.uint16)
+        noncontig[8:24, 8:24] = 2
+        noncontig[36:52, 36:52] = 5
+        nc_path = tmp_path / "synthetic_noncontig.tif"
+        tifffile.imwrite(nc_path, noncontig)
+        win.clear_cellpose_masks()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(nc_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        assert set(np.unique(win.cellpose_masks_cyto)) == {0, 2, 5}
+        label_map = win._get_active_mask_label_to_cell_id_map()
+        assert label_map == {2: 0, 5: 1}
+        meta_path = tmp_path / "meta_noncontig.txt"
+        win._export_metadata(meta_path)
+        meta_text = meta_path.read_text(encoding="utf-8")
+        assert "Mask Label Mapping" in meta_text
+
+        # FLOW-04: Mixed dynamic TYX cytosol + static 2D nucleus broadcasts nucleus & keeps use_tyx_masks
+        cyto_tyx = np.zeros((T, Y, X), dtype=np.uint16)
+        cyto_tyx[0, 5:20, 5:20] = 1
+        cyto_tyx[1, 10:25, 10:25] = 1
+        cyto_tyx[2, 25:40, 25:40] = 1
+        cyto_tyx[3, 40:55, 40:55] = 1
+        nuc_2d = np.zeros((Y, X), dtype=np.uint16)
+        nuc_2d[12:18, 12:18] = 1
+        cyto_tyx_path = tmp_path / "synthetic_cyto_tyx.tif"
+        nuc_2d_path = tmp_path / "synthetic_nuc_2d.tif"
+        tifffile.imwrite(cyto_tyx_path, cyto_tyx)
+        tifffile.imwrite(nuc_2d_path, nuc_2d)
+        win.clear_cellpose_masks()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(cyto_tyx_path), "")):
+            win.import_mask_from_tiff("cytosol")
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(nuc_2d_path), "")):
+            win.import_mask_from_tiff("nucleus")
+        assert win.use_tyx_masks is True
+        assert win.cellpose_masks_nuc_tyx is not None
+        assert win.cellpose_masks_nuc_tyx.shape == (T, Y, X)
+
+        # FLOW-05: update_frame() syncs TYX mask slice even on Import (0) or Tracking (4) tab
+        win.tabs.setCurrentIndex(4)
+        win.update_frame(3)
+        assert np.array_equal(win.cellpose_masks_cyto, cyto_tyx[3])
+
+        # FLOW-07: per-channel multi_channel_random_data rebuild & clear
+        win.multi_channel_tracking_data = {
+            0: pd.DataFrame([{"frame": 0, "particle": 0, "cell_id": 0, "spot_type": 0}]),
+            1: pd.DataFrame([{"frame": 0, "particle": 0, "cell_id": 0, "spot_type": 1}]),
+        }
+        win.tracked_channels = [0, 1]
+        win.multi_channel_random_data = {
+            0: pd.DataFrame([{"frame": 0, "particle": 0, "cell_id": 0, "spot_type": 0}]),
+            1: pd.DataFrame([{"frame": 0, "particle": 0, "cell_id": 0, "spot_type": 1}]),
+        }
+        win._rebuild_combined_tracking_dataframe()
+        assert set(win.df_random_spots["spot_type"].unique()) == {0, 1}
+        win.clear_channel_tracking(1)
+        assert set(win.df_random_spots["spot_type"].unique()) == {0}
+
+        # FLOW-18: compute_photobleaching() gives identical decay rates regardless of displayed TYX slice
+        win.segmentation_mask = None
+        win.use_tyx_masks = True
+        win.cellpose_masks_cyto_tyx = cyto_tyx.copy()
+        win.cellpose_masks_nuc_tyx = None
+        win.mode_combo.setCurrentText("inside_cell")
+        win.cellpose_masks_cyto = cyto_tyx[0].copy()
+        win.compute_photobleaching()
+        rates_f0 = list(win.photobleaching_data["decay_rates"])
+        win.cellpose_masks_cyto = cyto_tyx[3].copy()
+        win.compute_photobleaching()
+        rates_f3 = list(win.photobleaching_data["decay_rates"])
+        np.testing.assert_allclose(rates_f0, rates_f3, rtol=1e-12, atol=1e-12)
+
+
+def test_wave_c_gui_flow10_flow11_flow12(design_window, tmp_path):
+    """Wave C GUI regressions (synthetic): FLOW-10, FLOW-11, FLOW-12."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        T, Z, Y, X, C = 10, 1, 64, 64, 2
+        win.image_stack = np.zeros((T, Z, Y, X, C), dtype=np.uint16)
+        win.total_frames = T
+        win.number_color_channels = C
+        win.voxel_yx_nm = 100.0
+        win.voxel_z_nm = 300.0
+        win.has_tracked = True
+
+        # Synthetic data:
+        # Cell 0: 1 Ch0 trajectory (10 frames), colocalized with Ch1 in frames 0, 1, 2 (3/10 = 30%, 1/1 traj = 100%)
+        # Cell 1: 1 Ch0 trajectory (2 frames), NOT colocalized (0/2 = 0%, 0/1 traj = 0%)
+        rows = []
+        for f in range(10):
+            rows.append({"frame": f, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "z": 0.0, "y": 20.0, "x": 20.0})
+            ch1_x = 20.5 if f < 3 else 45.0
+            rows.append({"frame": f, "particle": 0, "unique_particle": "0_1_0", "cell_id": 0, "spot_type": 1, "z": 0.0, "y": 20.0, "x": ch1_x})
+        for f in range(2):
+            rows.append({"frame": f, "particle": 0, "unique_particle": "1_0_0", "cell_id": 1, "spot_type": 0, "z": 0.0, "y": 30.0, "x": 30.0})
+            rows.append({"frame": f, "particle": 0, "unique_particle": "1_1_0", "cell_id": 1, "spot_type": 1, "z": 0.0, "y": 30.0, "x": 50.0})
+        win.df_tracking = pd.DataFrame(rows)
+
+        win.dist_channel_0_combo.clear()
+        win.dist_channel_0_combo.addItem("Ch0", 0)
+        win.dist_channel_0_combo.addItem("Ch1", 1)
+        win.dist_channel_1_combo.clear()
+        win.dist_channel_1_combo.addItem("Ch0", 0)
+        win.dist_channel_1_combo.addItem("Ch1", 1)
+        win.dist_channel_0_combo.setCurrentIndex(0)
+        win.dist_channel_1_combo.setCurrentIndex(1)
+        win.dist_use_3d_checkbox.setChecked(False)
+        win.dist_threshold_spinbox.setValue(2.0)
+
+        # FLOW-10: Select ONLY Cell 0 in combo before running; BOTH Cell 0 and Cell 1 MUST still be evaluated
+        win.dist_cell_combo.clear()
+        win.dist_cell_combo.addItem("All Cells (pooled)", -1)
+        win.dist_cell_combo.addItem("All Cells (per-cell avg)", -2)
+        win.dist_cell_combo.addItem("Cell 0", 0)
+        win.dist_cell_combo.addItem("Cell 1", 1)
+        win.dist_cell_combo.setCurrentIndex(2)  # Cell 0
+        win.run_distance_colocalization()
+
+        assert win.df_tracking["is_colocalized_distance"].notna().all()
+        c1_flags = win.df_tracking.loc[win.df_tracking["cell_id"] == 1, "is_colocalized_distance"]
+        assert (c1_flags == False).all()
+
+        # FLOW-11: Dual trajectory-level & frame-level metrics in export DF and label
+        df_exp = win._build_distance_colocalization_export_df()
+        assert df_exp is not None
+        assert "pct_coloc_trajectories" in df_exp.columns
+        assert "pct_ch0_detections_coloc" in df_exp.columns
+        row_c0 = df_exp[df_exp["cell_id"] == 0].iloc[0]
+        assert int(row_c0["num_ch0_trajectories"]) == 1
+        assert int(row_c0["num_coloc_trajectories"]) == 1
+        assert row_c0["pct_coloc_trajectories"] == pytest.approx(100.0)
+        assert row_c0["pct_ch0_detections_coloc"] == pytest.approx(30.0)
+        assert "POOLED" in set(df_exp["cell_id"].astype(str))
+        assert "MEAN" in set(df_exp["cell_id"].astype(str))
+        assert "1/1 (100.0%)" in win.dist_results_label.text()
+        assert "3/10 (30.0%)" in win.dist_results_label.text()
+
+        # FLOW-12: Verify Distance checkbox change writes ONLY is_colocalized_distance_manual (never mutates auto!)
+        win.verify_distance_checkboxes = [QCheckBox("c0"), QCheckBox("c1")]
+        win.verify_distance_checkboxes[0].setChecked(False)  # override Cell 0 auto True -> manual False
+        win.verify_distance_checkboxes[1].setChecked(True)   # override Cell 1 auto False -> manual True
+        win._verify_distance_particle_ids = ["0_0_0", "1_0_0"]
+        win._verify_distance_cell_ids = [0, 1]
+        win._verify_distance_auto_flags = [True, False]
+
+        # Switching dist_cell_combo must NOT wipe verify_distance_checkboxes (FLOW-10)
+        win.dist_cell_combo.setCurrentIndex(0)  # All Cells (pooled)
+        assert len(win.verify_distance_checkboxes) == 2
+
+        win._apply_manual_distance_verification_to_tracking()
+        # Automated column preserved (3 True, 7 False on Cell 0 Ch0)
+        c0_ch0 = win.df_tracking[(win.df_tracking["unique_particle"] == "0_0_0")]
+        assert int(c0_ch0["is_colocalized_distance"].astype(bool).sum()) == 3
+        assert (c0_ch0["is_colocalized_distance_manual"] == False).all()
+        c1_ch0 = win.df_tracking[(win.df_tracking["unique_particle"] == "1_0_0")]
+        assert (c1_ch0["is_colocalized_distance_manual"] == True).all()
+        c0_ch1 = win.df_tracking[(win.df_tracking["unique_particle"] == "0_1_0")]
+        assert c0_ch1["is_colocalized_distance_manual"].isna().all()
+
+        # Verify Distance CSV export contains colocalized_auto + colocalized_manual
+        vd_csv = tmp_path / "verify_distance.csv"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(vd_csv), "CSV Files (*.csv)")):
+            win.export_verify_distance_data()
+        df_vd = pd.read_csv(vd_csv)
+        assert "colocalized_auto" in df_vd.columns
+        assert "colocalized_manual" in df_vd.columns
+
+        # Multi-cell manual summary emits per-cell + POOLED + MEAN; single-cell stays 1 row
+        win.colocalization_results = None
+        if hasattr(win, "coloc_subtabs"):
+            win.coloc_subtabs.setCurrentIndex(3)
+        win.extract_manual_colocalization_data(save_df=False)
+        assert len(win.df_manual_colocalization) == 4  # Cell 0, Cell 1, POOLED, MEAN
+        assert "cell_id" in win.df_manual_colocalization.columns
+        assert {"POOLED", "MEAN"}.issubset(set(win.df_manual_colocalization["cell_id"].astype(str)))
+
+        # Single-cell manual summary MUST remain exactly 1 row
+        win.verify_distance_checkboxes = [QCheckBox("c0")]
+        win.verify_distance_checkboxes[0].setChecked(True)
+        win._verify_distance_particle_ids = ["0_0_0"]
+        win._verify_distance_cell_ids = [0]
+        win._verify_distance_auto_flags = [True]
+        win.extract_manual_colocalization_data(save_df=False)
+        assert len(win.df_manual_colocalization) == 1
+
+
+def test_wave_d_gui_flow08_flow09_flow13_flow14(design_window, tmp_path):
+    """Wave D GUI regressions (synthetic): FLOW-08, FLOW-09, FLOW-13, FLOW-14."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        # FLOW-08: Time Course preserves NaN gaps & smooths contiguous finite segments independently
+        T, Z, Y, X, C = 8, 1, 32, 32, 1
+        win.image_stack = np.zeros((T, Z, Y, X, C), dtype=np.uint16)
+        win.total_frames = T
+        win.time_interval_value = 1.0
+        # Particle present on frames 0, 1 and 5, 6, 7 — frames 2, 3, 4 are MISSING
+        win.df_tracking = pd.DataFrame([
+            {"frame": 0, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "spot_int_ch_0": 100.0},
+            {"frame": 1, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "spot_int_ch_0": 120.0},
+            {"frame": 5, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "spot_int_ch_0": 200.0},
+            {"frame": 6, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "spot_int_ch_0": 220.0},
+            {"frame": 7, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "spot_int_ch_0": 240.0},
+        ])
+        if hasattr(win, "time_course_smooth_spinbox"):
+            win.time_course_smooth_spinbox.setValue(3)
+        if hasattr(win, "time_course_normalize_checkbox"):
+            win.time_course_normalize_checkbox.setChecked(False)
+        if hasattr(win, "time_course_tracking_channel_combo"):
+            win.time_course_tracking_channel_combo.clear()
+            win.time_course_tracking_channel_combo.addItem("Ch 0", 0)
+            win.time_course_tracking_channel_combo.setCurrentIndex(0)
+        if hasattr(win, "data_type_combo"):
+            win.data_type_combo.setCurrentText("spot_int")
+        if hasattr(win, "time_course_channel_combo"):
+            win.time_course_channel_combo.clear()
+            win.time_course_channel_combo.addItem("0", 0)
+            win.time_course_channel_combo.setCurrentIndex(0)
+        win.plot_intensity_time_course()
+        mean_lines = [ln for ln in win.ax_time_course.lines if ln.get_label() != "_nolegend_"]
+        assert mean_lines
+        y_vals = np.asarray(mean_lines[0].get_ydata(), dtype=float)
+        assert np.all(np.isnan(y_vals[2:5])), f"Expected NaN gap at frames 2..4, got {y_vals}"
+        assert np.isfinite(y_vals[0]) and np.isfinite(y_vals[5])
+
+        # FLOW-09: Multi-cell autocorrelation curves on SAME channel get distinct colors
+        lags = np.arange(5)
+        win.correlation_results = [
+            {"type": "autocorrelation", "channel": 0, "cell_id": 0, "mean_corr": np.array([1.0, 0.8, 0.5, 0.3, 0.1]),
+             "std_corr": np.zeros(5), "lags": lags, "step_size_in_sec": 1.0, "correlations_array": np.ones((2, 5)),
+             "normalize_plot_with_g0": False, "start_lag": 0, "index_max_lag_for_fit": 4},
+            {"type": "autocorrelation", "channel": 0, "cell_id": 1, "mean_corr": np.array([1.0, 0.6, 0.3, 0.15, 0.05]),
+             "std_corr": np.zeros(5), "lags": lags, "step_size_in_sec": 1.0, "correlations_array": np.ones((2, 5)),
+             "normalize_plot_with_g0": False, "start_lag": 0, "index_max_lag_for_fit": 4},
+        ]
+        win.display_correlation_plot()
+        ax_corr = win.figure_correlation.axes[0]
+        # Each autocorrelation call plots data line (+ optional fit line); inspect unique colors
+        curve_colors = {ln.get_color() for ln in ax_corr.lines if ln.get_label() and ("Cell 0" in ln.get_label() or "Cell 1" in ln.get_label())}
+        assert len(curve_colors) >= 2, f"Expected distinct per-cell ACF colors, got {curve_colors}"
+
+        # FLOW-13: Visualization 'Remove Background' uses active_mask (works for Cellpose/Imported masks)
+        img_vis = np.full((2, 1, 32, 32, 1), 1000, dtype=np.uint16)
+        win.image_stack = img_vis
+        win.total_frames = 2
+        win.current_frame = 0
+        win.number_color_channels = 1
+        win.has_tracked = True
+        win.segmentation_mask = None
+        cyto = np.zeros((32, 32), dtype=np.uint16)
+        cyto[8:24, 8:24] = 2
+        win._active_mask_source = "cellpose"
+        win.use_tyx_masks = False
+        win.cellpose_masks_cyto = cyto
+        win.cellpose_masks_cyto_tyx = None
+        win.df_tracking = pd.DataFrame([
+            {"frame": 0, "particle": 0, "unique_particle": "0_0_0", "cell_id": 0, "spot_type": 0, "z": 0.0, "y": 15.0, "x": 15.0}
+        ])
+        if hasattr(win, "checkbox_remove_bg"):
+            win.checkbox_remove_bg.setChecked(True)
+        captured = []
+        orig_imshow = plt.matplotlib.axes.Axes.imshow
+
+        def _spy(self, X, *a, **kw):
+            captured.append(np.asarray(X).copy())
+            return orig_imshow(self, X, *a, **kw)
+
+        with patch.object(plt.matplotlib.axes.Axes, "imshow", _spy):
+            win.display_tracking_visualization()
+        assert captured
+        main_arr = captured[0]
+        assert float(main_arr[0, 0].sum() if main_arr.ndim == 3 else main_arr[0, 0]) == 0.0
+
+        # FLOW-14: Metadata counts unique positive labels (not np.max) & logs TYX + Visual/Manual coloc;
+        # batch export skips duplicate Mask_*.tif when Cellpose Masks export is also checked.
+        cyto_nc = np.zeros((3, 32, 32), dtype=np.uint16)
+        cyto_nc[0, 4:10, 4:10] = 2
+        cyto_nc[2, 16:22, 16:22] = 5  # appears only in frame 2!
+        win.masks_imported = False
+        win.use_tyx_masks = True
+        win.cellpose_masks_cyto_tyx = cyto_nc
+        win.cellpose_masks_cyto = cyto_nc[0]
+        win.cellpose_masks_nuc_tyx = None
+        win.cellpose_masks_nuc = None
+        win.colocalization_results = {"colocalization_percentage": 75.0, "flag_vector": [True, True, True, False]}
+        meta_path = tmp_path / "meta_flow14.txt"
+        win._export_metadata(meta_path)
+        meta_text = meta_path.read_text(encoding="utf-8")
+        assert "Yes (2 cells, 3 frames)" in meta_text
+        assert "Time-Varying (TYX)" in meta_text
+        assert "Analysis Performed" in meta_text
+
+        win.deselect_all_exports()
+        for row in range(win.export_table.rowCount()):
+            item = win.export_table.item(row, 0)
+            if item and item.text() in ("Export Mask as TIF", "Export Cellpose Masks"):
+                cb = win._export_checkbox_from_cell(win.export_table.cellWidget(row, 1))
+                cb.setChecked(True)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(tmp_path)):
+            win.export_selected_items()
+        exported_files = [p.name for p in tmp_path.iterdir() if p.suffix.lower() in (".tif", ".tiff")]
+        assert not any(n.startswith("mask_") for n in exported_files), f"Unexpected duplicate mask TIFF: {exported_files}"
+
+
+
+
+
+
 
 
 

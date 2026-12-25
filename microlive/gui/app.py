@@ -887,8 +887,9 @@ class Metadata:
                     write_value('Time-Varying (TYX)', 'Yes' if use_tyx else 'No (static YX)')
                     
                     if has_cellpose_cyto:
-                        n_cells_cyto = int(self.cellpose_masks_cyto.max()) if self.cellpose_masks_cyto.size > 0 else 0
                         cyto_tyx = getattr(self, 'cellpose_masks_cyto_tyx', None)
+                        cyto_src = cyto_tyx if (use_tyx and cyto_tyx is not None) else self.cellpose_masks_cyto
+                        n_cells_cyto = int(np.sum(np.unique(cyto_src) > 0)) if cyto_src.size > 0 else 0
                         if use_tyx and cyto_tyx is not None:
                             write_value('Cytosol Mask', f'Yes ({n_cells_cyto} cells, {cyto_tyx.shape[0]} frames)')
                         else:
@@ -897,8 +898,9 @@ class Metadata:
                         write_value('Cytosol Mask', 'No')
                     
                     if has_cellpose_nuc:
-                        n_cells_nuc = int(self.cellpose_masks_nuc.max()) if self.cellpose_masks_nuc.size > 0 else 0
                         nuc_tyx = getattr(self, 'cellpose_masks_nuc_tyx', None)
+                        nuc_src = nuc_tyx if (use_tyx and nuc_tyx is not None) else self.cellpose_masks_nuc
+                        n_cells_nuc = int(np.sum(np.unique(nuc_src) > 0)) if nuc_src.size > 0 else 0
                         if use_tyx and nuc_tyx is not None:
                             write_value('Nucleus Mask', f'Yes ({n_cells_nuc} cells, {nuc_tyx.shape[0]} frames)')
                         else:
@@ -907,18 +909,47 @@ class Metadata:
                         write_value('Nucleus Mask', 'No')
                 else:
                     write_subsection('Cellpose Segmentation')
+                    use_tyx = getattr(self, 'use_tyx_masks', False)
+                    write_value('Time-Varying (TYX)', 'Yes' if use_tyx else 'No (static YX)')
                     
                     if has_cellpose_cyto:
-                        n_cells_cyto = int(self.cellpose_masks_cyto.max()) if self.cellpose_masks_cyto.size > 0 else 0
-                        write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells)')
+                        cyto_tyx = getattr(self, 'cellpose_masks_cyto_tyx', None)
+                        cyto_src = cyto_tyx if (use_tyx and cyto_tyx is not None) else self.cellpose_masks_cyto
+                        n_cells_cyto = int(np.sum(np.unique(cyto_src) > 0)) if cyto_src.size > 0 else 0
+                        if use_tyx and cyto_tyx is not None:
+                            write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells, {cyto_tyx.shape[0]} frames)')
+                        else:
+                            write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells)')
                     else:
                         write_value('Cytosol Segmented', 'No')
                     
                     if has_cellpose_nuc:
-                        n_cells_nuc = int(self.cellpose_masks_nuc.max()) if self.cellpose_masks_nuc.size > 0 else 0
-                        write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells)')
+                        nuc_tyx = getattr(self, 'cellpose_masks_nuc_tyx', None)
+                        nuc_src = nuc_tyx if (use_tyx and nuc_tyx is not None) else self.cellpose_masks_nuc
+                        n_cells_nuc = int(np.sum(np.unique(nuc_src) > 0)) if nuc_src.size > 0 else 0
+                        if use_tyx and nuc_tyx is not None:
+                            write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells, {nuc_tyx.shape[0]} frames)')
+                        else:
+                            write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells)')
                     else:
                         write_value('Nucleus Segmented', 'No')
+
+                # Record non-contiguous external mask label mapping (FLOW-02)
+                use_tyx_map = getattr(self, 'use_tyx_masks', False)
+                ref_map_arr = None
+                if use_tyx_map and getattr(self, 'cellpose_masks_cyto_tyx', None) is not None:
+                    ref_map_arr = self.cellpose_masks_cyto_tyx
+                elif getattr(self, 'cellpose_masks_cyto', None) is not None:
+                    ref_map_arr = self.cellpose_masks_cyto
+                elif use_tyx_map and getattr(self, 'cellpose_masks_nuc_tyx', None) is not None:
+                    ref_map_arr = self.cellpose_masks_nuc_tyx
+                elif getattr(self, 'cellpose_masks_nuc', None) is not None:
+                    ref_map_arr = self.cellpose_masks_nuc
+                if ref_map_arr is not None and ref_map_arr.size > 0:
+                    sorted_lbls = sorted(int(v) for v in np.unique(ref_map_arr) if v > 0)
+                    if sorted_lbls and sorted_lbls != list(range(1, len(sorted_lbls) + 1)):
+                        mapping_str = ', '.join(f'{idx}->{lbl}' for idx, lbl in enumerate(sorted_lbls))
+                        write_value('Mask Label Mapping (cell_id->px)', mapping_str)
                 
                 # Photobleaching
                 write_section('Photobleaching')
@@ -1002,8 +1033,17 @@ class Metadata:
                 else:
                     # Fall back to legacy single-channel attribute
                     write_attr('Spot Detection Channel', 'channels_spots')
-                write_attr('Cytosol Channel', 'channels_cytosol')
-                write_attr('Nucleus Channel', 'channels_nucleus')
+                # Determine active compartment channels for metadata without fabricating IDs
+                cyto_prov = getattr(self, '_cyto_mask_provenance', None)
+                nuc_prov = getattr(self, '_nuc_mask_provenance', None)
+                if cyto_prov is not None:
+                    write_value('Cytosol Channel', cyto_prov)
+                else:
+                    write_attr('Cytosol Channel', 'channels_cytosol')
+                if nuc_prov is not None:
+                    write_value('Nucleus Channel', nuc_prov)
+                else:
+                    write_attr('Nucleus Channel', 'channels_nucleus')
                 
                 write_subsection('Options')
                 write_attr('Use Fixed Threshold', 'use_fixed_threshold')
@@ -1171,6 +1211,26 @@ class Metadata:
                 write_attr('Method', 'colocalization_method')
                 write_attr('Threshold Value', 'colocalization_threshold_value')
                 write_attr('ML Threshold', 'ml_threshold_input')
+                vis_res = getattr(self, 'colocalization_results', None)
+                df_vis = getattr(self, 'df_colocalization', None)
+                if vis_res or (df_vis is not None and not getattr(df_vis, 'empty', True)):
+                    write_value('Analysis Performed', 'Yes')
+                    if isinstance(vis_res, dict) and 'colocalization_percentage' in vis_res:
+                        write_value('Colocalization %', f"{float(vis_res['colocalization_percentage']):.2f}%")
+                else:
+                    write_value('Analysis Performed', 'No')
+
+                # Manual Verification Summary (FLOW-14)
+                n_vv = int(getattr(self, '_n_verify_visual', 0) or 0)
+                n_vv_pos = int(getattr(self, '_n_verify_visual_pos', 0) or 0)
+                n_vd = int(getattr(self, '_n_verify_distance', 0) or 0)
+                n_vd_pos = int(getattr(self, '_n_verify_distance_pos', 0) or 0)
+                if n_vv > 0 or n_vd > 0:
+                    write_subsection('Manual Verification')
+                    if n_vv > 0:
+                        write_value('Verify Visual', f'{n_vv_pos}/{n_vv} ({100.0 * n_vv_pos / n_vv:.2f}%)')
+                    if n_vd > 0:
+                        write_value('Verify Distance', f'{n_vd_pos}/{n_vd} ({100.0 * n_vd_pos / n_vd:.2f}%)')
                 
                 # Distance Colocalization
                 write_subsection('Distance-Based')
@@ -1211,6 +1271,21 @@ class Metadata:
                         write_value(f'Ch{ch1} Only', total_ch1_only)
                         write_value('Total Unique Spots', total_unique)
                         write_value('Colocalization %', f'{pct_coloc:.2f}%')
+                        # Append dual trajectory/frame metrics only when particle identity exists (FLOW-11)
+                        if ('unique_particle' in df_eval.columns) or ('particle' in df_eval.columns):
+                            ch0_eval = df_eval[df_eval['spot_type'] == ch0]
+                            n_ch0_det = int(len(ch0_eval))
+                            pct_frame = (100.0 * total_coloc / n_ch0_det) if n_ch0_det > 0 else 0.0
+                            grp_key = 'unique_particle' if 'unique_particle' in ch0_eval.columns else 'particle'
+                            if not ch0_eval.empty:
+                                grp_any = ch0_eval['is_colocalized_distance'].astype(bool).groupby(ch0_eval[grp_key]).any()
+                                n_ch0_traj = int(len(grp_any))
+                                n_coloc_traj = int(grp_any.sum())
+                                pct_traj = (100.0 * n_coloc_traj / n_ch0_traj) if n_ch0_traj > 0 else 0.0
+                            else:
+                                n_ch0_traj, n_coloc_traj, pct_traj = 0, 0, 0.0
+                            write_value(f'Ch{ch0} Trajectory Colocalization %', f'{pct_traj:.2f}% ({n_coloc_traj}/{n_ch0_traj})')
+                            write_value(f'Ch{ch0} Frame Colocalization %', f'{pct_frame:.2f}% ({total_coloc}/{n_ch0_det})')
                 else:
                     write_value('Analysis Performed', 'No')
                 
@@ -1319,6 +1394,8 @@ class MicroLiveGUI(QMainWindow):
         self.channels_spots = [0]
         self.channels_cytosol = [0]
         self.channels_nucleus = [None]
+        self._cyto_mask_provenance = None
+        self._nuc_mask_provenance = None
         self.min_length_trajectory = 20
         self.yx_spot_size_in_px = 5
         self.z_spot_size_in_px = 2
@@ -1398,6 +1475,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Multi-channel tracking storage
         self.multi_channel_tracking_data = {}  # Dict: {channel_index: DataFrame}
+        self.multi_channel_random_data = {}    # Dict: {channel_index: DataFrame}
         self.tracked_channels = []  # List of channel indices that have been tracked
         self.tracking_thresholds = {}  # Dict: {channel_index: threshold_value}
         self.tracking_parameters_per_channel = {}  # Dict: {channel_index: parameters_dict}
@@ -1695,7 +1773,7 @@ class MicroLiveGUI(QMainWindow):
                 elif masks_cyto is not None:
                     return masks_cyto, None, None
                 elif masks_nuc is not None:
-                    return masks_nuc, masks_nuc, None
+                    return None, masks_nuc, None
             else:
                 # Standard YX masks
                 masks_cyto = self.cellpose_masks_cyto
@@ -1709,15 +1787,91 @@ class MicroLiveGUI(QMainWindow):
                 elif masks_cyto is not None:
                     return masks_cyto, None, None
                 elif masks_nuc is not None:
-                    return masks_nuc, masks_nuc, None
+                    return None, masks_nuc, None
         
-        # Fallback: segmentation mask (binary) - always YX
         # Fallback: segmentation mask (binary) - always YX
         if self.segmentation_mask is not None:
             return self.segmentation_mask, None, None
         
         # No masks at all
         return None, None, None
+
+    def _get_active_compartment_channels(self):
+        """Return (channels_cytosol, channels_nucleus) aligned to active masks.
+
+        Separates compartment availability from imaging-channel provenance:
+        - Paired cyto + nuc masks: both active (using real channel index when known,
+          or [0] solely as the boolean-enabling sentinel expected by the engine).
+        - Nucleus-only mask: channels_cytosol=None, channels_nucleus=[idx_or_0].
+        - Cytosol-only / Watershed / Manual / Unmasked: channels_cytosol=[idx_or_0],
+          channels_nucleus=None.
+        """
+        def _prov_to_ch_list(prov, fallback_val):
+            if isinstance(prov, str) and prov.startswith('Channel '):
+                try:
+                    return [int(prov.split(' ', 1)[1])]
+                except (IndexError, ValueError):
+                    pass
+            if isinstance(fallback_val, (list, tuple)) and fallback_val and fallback_val[0] is not None:
+                try:
+                    return [int(fallback_val[0])]
+                except (TypeError, ValueError):
+                    pass
+            return [0]
+
+        def _has_foreground(arr):
+            return arr is not None and getattr(arr, 'size', 0) > 0 and bool(np.any(arr > 0))
+
+        masks_complete, masks_nuc, _ = self._get_tracking_masks_raw()
+        has_cyto = _has_foreground(masks_complete)
+        has_nuc = _has_foreground(masks_nuc)
+        cyto_prov = getattr(self, '_cyto_mask_provenance', None)
+        nuc_prov = getattr(self, '_nuc_mask_provenance', None)
+
+        if has_cyto and has_nuc:
+            ch_cyto = _prov_to_ch_list(cyto_prov, getattr(self, 'channels_cytosol', None))
+            ch_nuc = _prov_to_ch_list(nuc_prov, getattr(self, 'channels_nucleus', None))
+            return ch_cyto, ch_nuc
+        if has_nuc and not has_cyto:
+            ch_nuc = _prov_to_ch_list(nuc_prov, getattr(self, 'channels_nucleus', None))
+            return None, ch_nuc
+        if has_cyto:
+            ch_cyto = _prov_to_ch_list(cyto_prov, getattr(self, 'channels_cytosol', None))
+            return ch_cyto, None
+        # Unmasked whole-FOV fallback preserves legacy behavior
+        return [0], None
+
+    def _get_active_mask_label_to_cell_id_map(self):
+        """Return movie-wide {raw_mask_label: zero_based_cell_id} map without mutating mask pixels."""
+        use_tyx = getattr(self, 'use_tyx_masks', False)
+        active_source = getattr(self, '_active_mask_source', 'none')
+        src = None
+        if active_source == 'cellpose':
+            if use_tyx and getattr(self, 'cellpose_masks_cyto_tyx', None) is not None:
+                src = self.cellpose_masks_cyto_tyx
+            elif getattr(self, 'cellpose_masks_cyto', None) is not None:
+                src = self.cellpose_masks_cyto
+            elif use_tyx and getattr(self, 'cellpose_masks_nuc_tyx', None) is not None:
+                src = self.cellpose_masks_nuc_tyx
+            elif getattr(self, 'cellpose_masks_nuc', None) is not None:
+                src = self.cellpose_masks_nuc
+        elif getattr(self, 'segmentation_mask', None) is not None:
+            src = self.segmentation_mask
+        if src is None or getattr(src, 'size', 0) == 0:
+            return {}
+        sorted_labels = sorted(int(v) for v in np.unique(src) if v > 0)
+        return {lbl: idx for idx, lbl in enumerate(sorted_labels)}
+
+    def _invalidate_mask_dependent_state(self):
+        """Invalidate photobleaching and all tracking/downstream results after any mask change."""
+        self.corrected_image = None
+        self.photobleaching_calculated = False
+        self.photobleaching_data = None
+        self.photobleaching_applied_to_source = None
+        self.photobleaching_fit_parameters_source = None
+        if hasattr(self, 'figure_photobleaching') and hasattr(self, 'reset_photobleaching_tab'):
+            self.reset_photobleaching_tab()
+        self._clear_all_tracking_data()
 
     def _get_validated_voxels(self, require_z=None):
         """Return validated voxel sizes [voxel_z_nm, voxel_yx_nm] without silent fabrication.
@@ -1961,6 +2115,7 @@ class MicroLiveGUI(QMainWindow):
         # Tracking + downstream results
         self.df_tracking = pd.DataFrame()
         self.multi_channel_tracking_data = {}
+        self.multi_channel_random_data = {}
         self.tracked_channels = []
         self.tracking_thresholds = {}
         self.auto_threshold_per_channel = {}
@@ -2564,6 +2719,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Reset multi-channel tracking data
         self.multi_channel_tracking_data = {}
+        self.multi_channel_random_data = {}
         self.tracked_channels = []
         self.tracking_thresholds = {}
         self.auto_threshold_per_channel = {}
@@ -2618,6 +2774,8 @@ class MicroLiveGUI(QMainWindow):
                     self.frame_label_tracking.setText(frame_text)
                 if hasattr(self, 'frame_label_tracking_vis'):
                     self.frame_label_tracking_vis.setText(frame_text)
+            if getattr(self, 'use_tyx_masks', False):
+                self._sync_tyx_masks_for_frame(self.current_frame)
             self.plot_image()
         elif index == 1:  # Registration
             self.plot_registration_panels()
@@ -2648,6 +2806,8 @@ class MicroLiveGUI(QMainWindow):
                     self.time_slider_tracking_vis.blockSignals(True)
                     self.time_slider_tracking_vis.setValue(slider_val)
                     self.time_slider_tracking_vis.blockSignals(False)
+            if getattr(self, 'use_tyx_masks', False):
+                self._sync_tyx_masks_for_frame(self.current_frame)
                 # Update frame labels
                 total_frames = getattr(self, 'total_frames', 1)
                 frame_text = f"{slider_val}/{total_frames - 1}"
@@ -3659,6 +3819,8 @@ class MicroLiveGUI(QMainWindow):
             self.time_slider_tracking_vis.blockSignals(False)
         
         self.detected_spots_frame = None
+        if getattr(self, 'use_tyx_masks', False):
+            self._sync_tyx_masks_for_frame(self.current_frame)
         
         # OPTIMIZATION: Only update the currently visible tab instead of all tabs
         current_tab_index = self.tabs.currentIndex()
@@ -5668,6 +5830,8 @@ class MicroLiveGUI(QMainWindow):
         self.segmentation_mask = mask
         self._active_mask_source = 'segmentation'
         self.segmentation_mode = 'manual'
+        self._cyto_mask_provenance = 'Manual Polygon'
+        self._nuc_mask_provenance = None
         
         # Clear Cellpose/imported masks
         self.cellpose_masks_cyto = None
@@ -5715,9 +5879,11 @@ class MicroLiveGUI(QMainWindow):
         # Clear mask
         self.segmentation_mask = None
         self._active_mask_source = 'none'
+        self._cyto_mask_provenance = None
+        self._nuc_mask_provenance = None
         
-        # Clear photobleaching
-        self.photobleaching_calculated = False
+        # Invalidate dependent photobleaching and tracking state (FLOW-15)
+        self._invalidate_mask_dependent_state()
         
         # Update display
         self.plot_segmentation()
@@ -5783,63 +5949,209 @@ class MicroLiveGUI(QMainWindow):
         self.min_frames_value_label.setText(str(value))
 
     def _apply_cellpose_mask_size_adjustment(self, compartment, value):
-        """Expand, shrink, or restore a Cellpose compartment mask ('cyto' or 'nuc')."""
-        cfg = {
-            'cyto': ('Cytosol', 'cyto_size_label', 'cellpose_masks_cyto',
-                     '_original_cellpose_masks_cyto', 'cellpose_masks_cyto_tyx',
-                     '_original_cellpose_masks_cyto_tyx'),
-            'nuc': ('Nucleus', 'nuc_size_label', 'cellpose_masks_nuc',
-                    '_original_cellpose_masks_nuc', 'cellpose_masks_nuc_tyx',
-                    '_original_cellpose_masks_nuc_tyx'),
-        }[compartment]
-        display_name, label_attr, mask_attr, orig_attr, tyx_attr, orig_tyx_attr = cfg
-
+        """Expand, shrink, or restore a Cellpose compartment mask ('cyto' or 'nuc') via reversible pipeline."""
+        label_attr = 'cyto_size_label' if compartment == 'cyto' else 'nuc_size_label'
+        mask_attr = 'cellpose_masks_cyto' if compartment == 'cyto' else 'cellpose_masks_nuc'
+        display_name = 'Cytosol' if compartment == 'cyto' else 'Nucleus'
         if hasattr(self, label_attr):
             getattr(self, label_attr).setText(str(value))
-
-        mask = getattr(self, mask_attr)
-        if mask is None:
+        if getattr(self, mask_attr, None) is None:
             return
-
-        orig_mask = getattr(self, orig_attr)
-        if orig_mask is None:
-            orig_mask = mask.copy()
-            setattr(self, orig_attr, orig_mask)
-
-        use_tyx = getattr(self, 'use_tyx_masks', False)
-        orig_tyx = getattr(self, orig_tyx_attr)
-        if use_tyx and orig_tyx is None and getattr(self, tyx_attr) is not None:
-            orig_tyx = getattr(self, tyx_attr).copy()
-            setattr(self, orig_tyx_attr, orig_tyx)
-
+        self._recompute_filtered_cellpose_masks()
+        updated_mask = getattr(self, mask_attr, None)
+        n_cells = int(np.sum(np.unique(updated_mask) > 0)) if updated_mask is not None else 0
         if value == 0:
-            if orig_mask is not None:
-                setattr(self, mask_attr, orig_mask.copy())
-            if use_tyx and orig_tyx is not None:
-                setattr(self, tyx_attr, orig_tyx.copy())
             msg = f"{display_name} mask restored to original size"
         elif value > 0:
-            setattr(self, mask_attr, self._expand_labeled_mask(orig_mask, value))
-            if use_tyx and orig_tyx is not None:
-                updated_tyx = getattr(self, tyx_attr).copy()
-                for t in range(orig_tyx.shape[0]):
-                    updated_tyx[t] = self._expand_labeled_mask(orig_tyx[t], value)
-                setattr(self, tyx_attr, updated_tyx)
             msg = f"{display_name} mask expanded by {value}px"
         else:
-            abs_val = abs(value)
-            setattr(self, mask_attr, self._shrink_labeled_mask(orig_mask, abs_val))
-            if use_tyx and orig_tyx is not None:
-                updated_tyx = getattr(self, tyx_attr).copy()
-                for t in range(orig_tyx.shape[0]):
-                    updated_tyx[t] = self._shrink_labeled_mask(orig_tyx[t], abs_val)
-                setattr(self, tyx_attr, updated_tyx)
-            msg = f"{display_name} mask shrunk by {abs_val}px"
-
-        self.plot_cellpose_results()
-        updated_mask = getattr(self, mask_attr)
-        n_cells = int(updated_mask.max()) if updated_mask is not None else 0
+            msg = f"{display_name} mask shrunk by {abs(value)}px"
         self.statusBar().showMessage(f"{msg}. Cells: {n_cells}")
+
+    def _recompute_filtered_cellpose_masks(
+        self,
+        remove_border_override=None,
+        remove_unpaired_override=None,
+        keep_center_override=None,
+    ):
+        """Deterministically recompute active Cellpose/imported masks from raw baselines.
+
+        Order:
+        1. Lazy-initialize missing raw baselines from current active masks.
+        2. Start from copies of raw compartment baselines.
+        3. Apply Cytosol and Nucleus Size slider adjustments.
+        4. Remove border-touching cells (if checked).
+        5. Synchronize cytosolic and nuclear masks (relabel_cyto=False).
+        6. Remove unpaired cells (if checked and both compartments exist).
+        7. Keep center cell (if checked; persistent label across TYX frames).
+        8. Final compartment sync, update 2D slice, invalidate dependent state, and plot.
+        """
+        use_tyx = getattr(self, 'use_tyx_masks', False)
+
+        def _ensure_baseline(curr_val, orig_attr):
+            orig_val = getattr(self, orig_attr, None)
+            if curr_val is not None and (orig_val is None or orig_val.shape != curr_val.shape):
+                orig_val = curr_val.copy()
+                setattr(self, orig_attr, orig_val)
+            return orig_val.copy() if orig_val is not None else None
+
+        def _apply_size_2d(arr, val):
+            if arr is None or val == 0:
+                return arr
+            return self._expand_labeled_mask(arr, val) if val > 0 else self._shrink_labeled_mask(arr, abs(val))
+
+        def _apply_size_tyx(arr, val):
+            if arr is None or val == 0:
+                return arr
+            out = arr.copy()
+            for t in range(out.shape[0]):
+                out[t] = _apply_size_2d(out[t], val)
+            return out
+
+        cyto_val = int(self.cyto_size_slider.value()) if hasattr(self, 'cyto_size_slider') else 0
+        nuc_val = int(self.nuc_size_slider.value()) if hasattr(self, 'nuc_size_slider') else 0
+        remove_border = (
+            bool(remove_border_override)
+            if remove_border_override is not None
+            else bool(hasattr(self, 'chk_remove_border_cells') and self.chk_remove_border_cells.isChecked())
+        )
+        remove_unpaired = (
+            bool(remove_unpaired_override)
+            if remove_unpaired_override is not None
+            else bool(hasattr(self, 'chk_remove_unpaired_cells') and self.chk_remove_unpaired_cells.isChecked())
+        )
+        keep_center = (
+            bool(keep_center_override)
+            if keep_center_override is not None
+            else bool(hasattr(self, 'chk_keep_center_cell') and self.chk_keep_center_cell.isChecked())
+        )
+
+        if use_tyx:
+            cyto = _ensure_baseline(getattr(self, 'cellpose_masks_cyto_tyx', None), '_original_cellpose_masks_cyto_tyx')
+            nuc = _ensure_baseline(getattr(self, 'cellpose_masks_nuc_tyx', None), '_original_cellpose_masks_nuc_tyx')
+            # Handle mixed dynamic/static compartment masks (broadcast static 2D to TYX)
+            if cyto is not None and nuc is None and getattr(self, 'cellpose_masks_nuc', None) is not None:
+                nuc_2d = _ensure_baseline(self.cellpose_masks_nuc, '_original_cellpose_masks_nuc')
+                if nuc_2d is not None and nuc_2d.ndim == 2:
+                    nuc = np.broadcast_to(nuc_2d, cyto.shape).copy()
+            elif nuc is not None and cyto is None and getattr(self, 'cellpose_masks_cyto', None) is not None:
+                cyto_2d = _ensure_baseline(self.cellpose_masks_cyto, '_original_cellpose_masks_cyto')
+                if cyto_2d is not None and cyto_2d.ndim == 2:
+                    cyto = np.broadcast_to(cyto_2d, nuc.shape).copy()
+
+            cyto = _apply_size_tyx(cyto, cyto_val)
+            nuc = _apply_size_tyx(nuc, nuc_val)
+
+            if remove_border:
+                border_labels = set()
+                if cyto is not None:
+                    for t in range(cyto.shape[0]):
+                        border_labels.update(self.get_border_touching_labels(cyto[t]))
+                if nuc is not None:
+                    for t in range(nuc.shape[0]):
+                        border_labels.update(self.get_border_touching_labels(nuc[t]))
+                if border_labels:
+                    all_ids = set()
+                    if cyto is not None:
+                        all_ids.update(int(v) for v in np.unique(cyto) if v > 0)
+                    if nuc is not None:
+                        all_ids.update(int(v) for v in np.unique(nuc) if v > 0)
+                    remaining = sorted(all_ids - border_labels)
+                    remap = {old_id: old_id for old_id in remaining}
+                    if cyto is not None:
+                        cyto = self._remap_labels_array(cyto, remap)
+                    if nuc is not None:
+                        nuc = self._remap_labels_array(nuc, remap)
+
+            if cyto is not None and nuc is not None:
+                cyto, nuc = mi.CellSegmentation.synchronize_masks_tyx(cyto, nuc, relabel_cyto=False)
+
+            if remove_unpaired and cyto is not None and nuc is not None:
+                cyto_ids_all = {int(v) for v in np.unique(cyto) if v > 0}
+                nuc_ids_all = {int(v) for v in np.unique(nuc) if v > 0}
+                paired_ids = sorted(cyto_ids_all & nuc_ids_all)
+                shared_remap = {int(old_id): new_id for new_id, old_id in enumerate(paired_ids, start=1)}
+                cyto = self._remap_labels_array(cyto, shared_remap)
+                nuc = self._remap_labels_array(nuc, shared_remap)
+
+            if keep_center:
+                ref_stack = cyto if (cyto is not None and np.any(cyto > 0)) else nuc
+                center_cell_id = None
+                if ref_stack is not None:
+                    for t in range(ref_stack.shape[0]):
+                        if np.any(ref_stack[t] > 0):
+                            center_cell_id = self.get_closest_cell_to_center(ref_stack[t])
+                            break
+                if center_cell_id is not None:
+                    keep_map = {int(center_cell_id): int(center_cell_id)}
+                    if cyto is not None:
+                        cyto = self._remap_labels_array(cyto, keep_map)
+                    if nuc is not None:
+                        nuc = self._remap_labels_array(nuc, keep_map)
+
+            if cyto is not None and nuc is not None:
+                cyto, nuc = mi.CellSegmentation.synchronize_masks_tyx(cyto, nuc, relabel_cyto=False)
+
+            self.cellpose_masks_cyto_tyx = cyto
+            self.cellpose_masks_nuc_tyx = nuc
+            seg_frame = int(getattr(self, 'segmentation_current_frame', 0))
+            self.cellpose_masks_cyto = cyto[min(max(seg_frame, 0), len(cyto) - 1)] if (cyto is not None and len(cyto) > 0) else None
+            self.cellpose_masks_nuc = nuc[min(max(seg_frame, 0), len(nuc) - 1)] if (nuc is not None and len(nuc) > 0) else None
+        else:
+            cyto = _ensure_baseline(getattr(self, 'cellpose_masks_cyto', None), '_original_cellpose_masks_cyto')
+            nuc = _ensure_baseline(getattr(self, 'cellpose_masks_nuc', None), '_original_cellpose_masks_nuc')
+
+            cyto = _apply_size_2d(cyto, cyto_val)
+            nuc = _apply_size_2d(nuc, nuc_val)
+
+            if remove_border:
+                border_labels = set()
+                if cyto is not None:
+                    border_labels.update(self.get_border_touching_labels(cyto))
+                if nuc is not None:
+                    border_labels.update(self.get_border_touching_labels(nuc))
+                if border_labels:
+                    all_ids = set()
+                    if cyto is not None:
+                        all_ids.update(int(v) for v in np.unique(cyto) if v > 0)
+                    if nuc is not None:
+                        all_ids.update(int(v) for v in np.unique(nuc) if v > 0)
+                    remaining = sorted(all_ids - border_labels)
+                    remap = {old_id: old_id for old_id in remaining}
+                    if cyto is not None:
+                        cyto = self._remap_labels_array(cyto, remap)
+                    if nuc is not None:
+                        nuc = self._remap_labels_array(nuc, remap)
+
+            if cyto is not None and nuc is not None:
+                cyto, nuc = mi.CellSegmentation.synchronize_masks(cyto, nuc, relabel_cyto=False)
+
+            if remove_unpaired and cyto is not None and nuc is not None:
+                cyto_ids = {int(v) for v in np.unique(cyto) if v > 0}
+                nuc_ids = {int(v) for v in np.unique(nuc) if v > 0}
+                paired_ids = sorted(cyto_ids & nuc_ids)
+                shared_remap = {int(old_id): new_id for new_id, old_id in enumerate(paired_ids, start=1)}
+                cyto = self._remap_labels_array(cyto, shared_remap)
+                nuc = self._remap_labels_array(nuc, shared_remap)
+
+            if keep_center:
+                ref_mask = cyto if (cyto is not None and np.any(cyto > 0)) else nuc
+                center_cell_id = self.get_closest_cell_to_center(ref_mask) if ref_mask is not None else None
+                if center_cell_id is not None:
+                    keep_map = {int(center_cell_id): int(center_cell_id)}
+                    if cyto is not None:
+                        cyto = self._remap_labels_array(cyto, keep_map)
+                    if nuc is not None:
+                        nuc = self._remap_labels_array(nuc, keep_map)
+
+            if cyto is not None and nuc is not None:
+                cyto, nuc = mi.CellSegmentation.synchronize_masks(cyto, nuc, relabel_cyto=False)
+
+            self.cellpose_masks_cyto = cyto
+            self.cellpose_masks_nuc = nuc
+
+        self._invalidate_mask_dependent_state()
+        self.plot_cellpose_results()
 
     def _on_cyto_size_slider_changed(self, value):
         """Apply cytosol mask size adjustment when slider value changes."""
@@ -5986,6 +6298,7 @@ class MicroLiveGUI(QMainWindow):
                     diameter_cytosol=diameter if is_cyto else 150,
                     diameter_nucleus=60 if is_cyto else diameter,
                     max_timepoints=max_tp,
+                    min_frames=self.min_frames_slider.value(),
                     linking_memory=1,
                     progress_callback=progress_callback,
                 )
@@ -6003,14 +6316,13 @@ class MicroLiveGUI(QMainWindow):
                 masks_tyx = masks_cyto_tyx if is_cyto else masks_nuc_tyx
 
                 if masks_tyx is not None:
-                    min_frames = self.min_frames_slider.value()
-                    masks_tyx = mi.CellposeTimeSeries.filter_short_lived_masks(masks_tyx, min_frames)
                     setattr(self, tyx_attr, masks_tyx)
                     idx = min(self.segmentation_current_frame, len(masks_tyx) - 1)
                     setattr(self, mask_attr, masks_tyx[idx])
                     self.use_tyx_masks = True
                 else:
-                    self.use_tyx_masks = False
+                    partner_tyx = getattr(self, 'cellpose_masks_nuc_tyx' if is_cyto else 'cellpose_masks_cyto_tyx', None)
+                    self.use_tyx_masks = partner_tyx is not None
                 self.statusBar().showMessage(f"TYX {noun_low} masks calculated: {max_tp} timepoints")
             else:
                 current_z = getattr(self, 'segmentation_current_z', -1)
@@ -6039,7 +6351,8 @@ class MicroLiveGUI(QMainWindow):
                 masks_cyto, masks_nuc, _ = segmenter.calculate_masks()
                 setattr(self, mask_attr, masks_cyto if is_cyto else masks_nuc)
                 setattr(self, tyx_attr, None)
-                self.use_tyx_masks = False
+                partner_tyx = getattr(self, 'cellpose_masks_nuc_tyx' if is_cyto else 'cellpose_masks_cyto_tyx', None)
+                self.use_tyx_masks = partner_tyx is not None
 
             orig_attr = '_original_cellpose_masks_cyto' if is_cyto else '_original_cellpose_masks_nuc'
             orig_tyx_attr = '_original_cellpose_masks_cyto_tyx' if is_cyto else '_original_cellpose_masks_nuc_tyx'
@@ -6047,6 +6360,17 @@ class MicroLiveGUI(QMainWindow):
             new_tyx_val = getattr(self, tyx_attr)
             setattr(self, orig_attr, new_mask_val.copy() if new_mask_val is not None else None)
             setattr(self, orig_tyx_attr, new_tyx_val.copy() if new_tyx_val is not None else None)
+            if is_cyto:
+                self._cyto_mask_provenance = f'Channel {channel}'
+            else:
+                self._nuc_mask_provenance = f'Channel {channel}'
+            # Reset Improve Segmentation checkboxes when new segmentation arrives (FLOW-03)
+            for cb_name in ('chk_remove_border_cells', 'chk_remove_unpaired_cells', 'chk_keep_center_cell'):
+                if hasattr(self, cb_name):
+                    cb = getattr(self, cb_name)
+                    cb.blockSignals(True)
+                    cb.setChecked(False)
+                    cb.blockSignals(False)
 
             masks_to_check = getattr(self, mask_attr)
             if masks_to_check is None or np.max(masks_to_check) == 0:
@@ -6093,11 +6417,11 @@ class MicroLiveGUI(QMainWindow):
 
     def synchronize_and_plot_cellpose(self):
         """Synchronize cytoplasm and nucleus Cellpose masks and refresh the view."""
-        # Synchronize if both exist
+        # Synchronize without scrambling external/temporal cytosol IDs
         if self.cellpose_masks_cyto is not None and self.cellpose_masks_nuc is not None:
-             self.cellpose_masks_cyto, self.cellpose_masks_nuc = mi.CellSegmentation.synchronize_masks(
-                 self.cellpose_masks_cyto, self.cellpose_masks_nuc
-             )
+            self.cellpose_masks_cyto, self.cellpose_masks_nuc = mi.CellSegmentation.synchronize_masks(
+                self.cellpose_masks_cyto, self.cellpose_masks_nuc, relabel_cyto=False
+            )
         
         # Synchronize TYX masks if active and both exist
         if (getattr(self, 'use_tyx_masks', False) and 
@@ -6105,7 +6429,7 @@ class MicroLiveGUI(QMainWindow):
             getattr(self, 'cellpose_masks_nuc_tyx', None) is not None):
             
             self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx = mi.CellSegmentation.synchronize_masks_tyx(
-                self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx
+                self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx, relabel_cyto=False
             )
             
             # Update current 2D frame from synchronized TYX using the segmentation tab frame
@@ -6139,17 +6463,21 @@ class MicroLiveGUI(QMainWindow):
 
         self.plot_cellpose_results()
         # Reset dependent tabs since masks changed
-        self.reset_photobleaching_tab()
-        self._clear_all_tracking_data()
+        self._invalidate_mask_dependent_state()
         self.reset_tracking_tab()
 
     def clear_cellpose_masks(self):
         """Reset all Cellpose mask data and restore default UI state."""
         self.cellpose_masks_cyto = None
         self.cellpose_masks_nuc = None
-        # Clear TYX masks too
         self.cellpose_masks_cyto_tyx = None
         self.cellpose_masks_nuc_tyx = None
+        self._original_cellpose_masks_cyto = None
+        self._original_cellpose_masks_nuc = None
+        self._original_cellpose_masks_cyto_tyx = None
+        self._original_cellpose_masks_nuc_tyx = None
+        self._cyto_mask_provenance = None
+        self._nuc_mask_provenance = None
         self.use_tyx_masks = False
         self.masks_imported = False
         # Update import status labels
@@ -6159,19 +6487,22 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'label_nuc_mask_status'):
             self.label_nuc_mask_status.setText("No nucleus mask loaded")
             self.label_nuc_mask_status.setStyleSheet("color: gray;")
-        # Reset Improve Segmentation checkboxes
-        if hasattr(self, 'chk_remove_border_cells'):
-            self.chk_remove_border_cells.blockSignals(True)
-            self.chk_remove_border_cells.setChecked(False)
-            self.chk_remove_border_cells.blockSignals(False)
-        if hasattr(self, 'chk_remove_unpaired_cells'):
-            self.chk_remove_unpaired_cells.blockSignals(True)
-            self.chk_remove_unpaired_cells.setChecked(False)
-            self.chk_remove_unpaired_cells.blockSignals(False)
-        if hasattr(self, 'chk_keep_center_cell'):
-            self.chk_keep_center_cell.blockSignals(True)
-            self.chk_keep_center_cell.setChecked(False)
-            self.chk_keep_center_cell.blockSignals(False)
+        # Reset Improve Segmentation checkboxes and size sliders
+        for cb_name in ('chk_remove_border_cells', 'chk_remove_unpaired_cells', 'chk_keep_center_cell'):
+            if hasattr(self, cb_name):
+                cb = getattr(self, cb_name)
+                cb.blockSignals(True)
+                cb.setChecked(False)
+                cb.blockSignals(False)
+        for s_name, l_name in (('cyto_size_slider', 'cyto_size_label'), ('nuc_size_slider', 'nuc_size_label')):
+            if hasattr(self, s_name):
+                sl = getattr(self, s_name)
+                sl.blockSignals(True)
+                sl.setValue(0)
+                sl.blockSignals(False)
+            if hasattr(self, l_name):
+                getattr(self, l_name).setText("0")
+        self._invalidate_mask_dependent_state()
         self.plot_cellpose_results()
 
     def clear_imported_masks(self):
@@ -6180,9 +6511,29 @@ class MicroLiveGUI(QMainWindow):
         self.cellpose_masks_nuc = None
         self.cellpose_masks_cyto_tyx = None
         self.cellpose_masks_nuc_tyx = None
+        self._original_cellpose_masks_cyto = None
+        self._original_cellpose_masks_nuc = None
+        self._original_cellpose_masks_cyto_tyx = None
+        self._original_cellpose_masks_nuc_tyx = None
+        self._cyto_mask_provenance = None
+        self._nuc_mask_provenance = None
         self.use_tyx_masks = False
         self.masks_imported = False
         self._active_mask_source = 'segmentation'
+        for cb_name in ('chk_remove_border_cells', 'chk_remove_unpaired_cells', 'chk_keep_center_cell'):
+            if hasattr(self, cb_name):
+                cb = getattr(self, cb_name)
+                cb.blockSignals(True)
+                cb.setChecked(False)
+                cb.blockSignals(False)
+        for s_name, l_name in (('cyto_size_slider', 'cyto_size_label'), ('nuc_size_slider', 'nuc_size_label')):
+            if hasattr(self, s_name):
+                sl = getattr(self, s_name)
+                sl.blockSignals(True)
+                sl.setValue(0)
+                sl.blockSignals(False)
+            if hasattr(self, l_name):
+                getattr(self, l_name).setText("0")
         # Update status labels
         if hasattr(self, 'label_cyto_mask_status'):
             self.label_cyto_mask_status.setText("No cytosol mask loaded")
@@ -6190,6 +6541,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'label_nuc_mask_status'):
             self.label_nuc_mask_status.setText("No nucleus mask loaded")
             self.label_nuc_mask_status.setStyleSheet("color: gray;")
+        self._invalidate_mask_dependent_state()
         self.plot_segmentation()
         self.statusBar().showMessage("Imported masks cleared")
 
@@ -6334,9 +6686,16 @@ class MicroLiveGUI(QMainWindow):
                     if self.cellpose_masks_nuc_tyx is None:
                         self.use_tyx_masks = False
                 
-                # Store originals for expansion/shrink
+                # Store originals for expansion/shrink & reversible filters
                 self._original_cellpose_masks_cyto = self.cellpose_masks_cyto.copy() if self.cellpose_masks_cyto is not None else None
                 self._original_cellpose_masks_cyto_tyx = self.cellpose_masks_cyto_tyx.copy() if self.cellpose_masks_cyto_tyx is not None else None
+                self._cyto_mask_provenance = 'Imported from TIFF'
+                if hasattr(self, 'cyto_size_slider'):
+                    self.cyto_size_slider.blockSignals(True)
+                    self.cyto_size_slider.setValue(0)
+                    self.cyto_size_slider.blockSignals(False)
+                if hasattr(self, 'cyto_size_label'):
+                    self.cyto_size_label.setText("0")
                 
                 # Update status label
                 if is_tyx:
@@ -6357,9 +6716,16 @@ class MicroLiveGUI(QMainWindow):
                     if self.cellpose_masks_cyto_tyx is None:
                         self.use_tyx_masks = False
                 
-                # Store originals for expansion/shrink
+                # Store originals for expansion/shrink & reversible filters
                 self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy() if self.cellpose_masks_nuc is not None else None
                 self._original_cellpose_masks_nuc_tyx = self.cellpose_masks_nuc_tyx.copy() if self.cellpose_masks_nuc_tyx is not None else None
+                self._nuc_mask_provenance = 'Imported from TIFF'
+                if hasattr(self, 'nuc_size_slider'):
+                    self.nuc_size_slider.blockSignals(True)
+                    self.nuc_size_slider.setValue(0)
+                    self.nuc_size_slider.blockSignals(False)
+                if hasattr(self, 'nuc_size_label'):
+                    self.nuc_size_label.setText("0")
                 
                 # Update status label
                 if is_tyx:
@@ -6368,45 +6734,17 @@ class MicroLiveGUI(QMainWindow):
                     self.label_nuc_mask_status.setText(f"✓ Loaded: YX ({num_cells} cells)")
                 self.label_nuc_mask_status.setStyleSheet(f"color: {self._semantic_color('success')};")
             
-            # Synchronize imported cytosol/nucleus labels without scrambling temporal TYX cytosol IDs
-            masks_synced = False
-            if (
-                getattr(self, 'use_tyx_masks', False)
-                and self.cellpose_masks_cyto_tyx is not None
-                and self.cellpose_masks_nuc_tyx is not None
-            ):
-                self.cellpose_masks_cyto_tyx, self.cellpose_masks_nuc_tyx = (
-                    mi.CellSegmentation.synchronize_masks_tyx(
-                        self.cellpose_masks_cyto_tyx,
-                        self.cellpose_masks_nuc_tyx,
-                        relabel_cyto=False,
-                    )
-                )
-                nuc_frame = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[nuc_frame]
-                self._original_cellpose_masks_nuc_tyx = self.cellpose_masks_nuc_tyx.copy()
-                self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy()
-                masks_synced = True
-            elif (
-                not getattr(self, 'use_tyx_masks', False)
-                and self.cellpose_masks_cyto is not None
-                and self.cellpose_masks_nuc is not None
-            ):
-                self.cellpose_masks_cyto, self.cellpose_masks_nuc = (
-                    mi.CellSegmentation.synchronize_masks(
-                        self.cellpose_masks_cyto,
-                        self.cellpose_masks_nuc,
-                        relabel_cyto=False,
-                    )
-                )
-                self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy()
-                masks_synced = True
-            # Plot the results
-            self.plot_cellpose_results()
-            if masks_synced:
-                self.reset_photobleaching_tab()
-                self._clear_all_tracking_data()
-                self.reset_tracking_tab()
+            # Reset Improve Segmentation checkboxes on new import (FLOW-03)
+            for cb_name in ('chk_remove_border_cells', 'chk_remove_unpaired_cells', 'chk_keep_center_cell'):
+                if hasattr(self, cb_name):
+                    cb = getattr(self, cb_name)
+                    cb.blockSignals(True)
+                    cb.setChecked(False)
+                    cb.blockSignals(False)
+
+            # Re-run deterministic sync/filter pipeline and ALWAYS invalidate dependent results (FLOW-15)
+            self._recompute_filtered_cellpose_masks()
+            self.reset_tracking_tab()
             # Record Z-slice used: -3 indicates imported mask
             self.segmentation_z_used_for_mask = -3  # Special value for imported masks
             self.statusBar().showMessage(f"{mask_type.capitalize()} mask imported successfully")
@@ -6416,63 +6754,8 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.critical(self, "Import Error", f"Failed to import mask:\n{str(e)}")
 
     def on_remove_border_cells_changed(self, state):
-        """Handle checkbox state change for removing border-touching cells.
-        
-        For TYX masks: If a cell touches the border in ANY frame, it is removed
-        from ALL frames to ensure consistent tracking.
-        """
-        if state == Qt.Checked:
-            # Collect border-touching labels across ALL timepoints
-            border_labels = set()
-            
-            # Check TYX masks first (if they exist)
-            if getattr(self, 'use_tyx_masks', False):
-                # Scan all timepoints in TYX arrays for border-touching cells
-                if self.cellpose_masks_cyto_tyx is not None:
-                    for t in range(self.cellpose_masks_cyto_tyx.shape[0]):
-                        border_labels.update(self.get_border_touching_labels(self.cellpose_masks_cyto_tyx[t]))
-                if self.cellpose_masks_nuc_tyx is not None:
-                    for t in range(self.cellpose_masks_nuc_tyx.shape[0]):
-                        border_labels.update(self.get_border_touching_labels(self.cellpose_masks_nuc_tyx[t]))
-                
-                # Build ONE shared old_id -> new_id mapping so cyto and nuc stay aligned
-                if border_labels:
-                    all_ids = set()
-                    if self.cellpose_masks_cyto_tyx is not None:
-                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_cyto_tyx) if v > 0)
-                    if self.cellpose_masks_nuc_tyx is not None:
-                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_nuc_tyx) if v > 0)
-                    remaining = sorted(all_ids - border_labels)
-                    remap = {old_id: new_id for new_id, old_id in enumerate(remaining, start=1)}
-                    if self.cellpose_masks_cyto_tyx is not None:
-                        self.cellpose_masks_cyto_tyx = self._remap_labels_array(self.cellpose_masks_cyto_tyx, remap)
-                        idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
-                        self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[idx]
-                    if self.cellpose_masks_nuc_tyx is not None:
-                        self.cellpose_masks_nuc_tyx = self._remap_labels_array(self.cellpose_masks_nuc_tyx, remap)
-                        idx = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                        self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
-            else:
-                # Standard YX mask handling (non-TYX mode)
-                if self.cellpose_masks_cyto is not None:
-                    border_labels.update(self.get_border_touching_labels(self.cellpose_masks_cyto))
-                if self.cellpose_masks_nuc is not None:
-                    border_labels.update(self.get_border_touching_labels(self.cellpose_masks_nuc))
-                
-                # Build ONE shared mapping so cytosol and nucleus IDs stay aligned
-                if border_labels:
-                    all_ids = set()
-                    if self.cellpose_masks_cyto is not None:
-                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_cyto) if v > 0)
-                    if self.cellpose_masks_nuc is not None:
-                        all_ids.update(int(v) for v in np.unique(self.cellpose_masks_nuc) if v > 0)
-                    remaining = sorted(all_ids - border_labels)
-                    remap = {old_id: new_id for new_id, old_id in enumerate(remaining, start=1)}
-                    if self.cellpose_masks_cyto is not None:
-                        self.cellpose_masks_cyto = self._remap_labels_array(self.cellpose_masks_cyto, remap)
-                    if self.cellpose_masks_nuc is not None:
-                        self.cellpose_masks_nuc = self._remap_labels_array(self.cellpose_masks_nuc, remap)
-        self.plot_cellpose_results()
+        """Reversibly toggle removal of border-touching cells via the shared filter pipeline."""
+        self._recompute_filtered_cellpose_masks(remove_border_override=(state == Qt.Checked))
 
     @staticmethod
     def _remap_labels_array(masks, id_remap):
@@ -6504,88 +6787,27 @@ class MicroLiveGUI(QMainWindow):
         return new_masks
 
     def on_remove_unpaired_cells_changed(self, state):
-        """Handle checkbox state change for removing unpaired cells.
-        
-        For TYX masks: Finds unpaired IDs across ALL frames and removes them
-        from ALL frames to ensure consistent tracking.
-        """
+        """Reversibly toggle removal of unpaired cells via the shared filter pipeline."""
         if state == Qt.Checked:
-            # Check if we're in TYX mode
             if getattr(self, 'use_tyx_masks', False):
-                # TYX mode: handle 3D mask arrays
-                if self.cellpose_masks_cyto_tyx is None or self.cellpose_masks_nuc_tyx is None:
-                    QMessageBox.warning(self, "Warning", 
-                        "Please segment both cytosol and nucleus over time first.")
-                    self.chk_remove_unpaired_cells.blockSignals(True)
-                    self.chk_remove_unpaired_cells.setChecked(False)
-                    self.chk_remove_unpaired_cells.blockSignals(False)
-                    return
-                
-                # Find all IDs present across ALL timepoints
-                cyto_ids_all = set(np.unique(self.cellpose_masks_cyto_tyx))
-                nuc_ids_all = set(np.unique(self.cellpose_masks_nuc_tyx))
-                cyto_ids_all.discard(0)
-                nuc_ids_all.discard(0)
-                
-                # Paired IDs are those present in BOTH mask types (across all time)
-                paired_ids = sorted(cyto_ids_all & nuc_ids_all)
-                # Single shared remap keeps paired IDs aligned and prevents deleting higher paired cells
-                shared_remap = {int(old_id): new_id for new_id, old_id in enumerate(paired_ids, start=1)}
-                self.cellpose_masks_cyto_tyx = self._remap_labels_array(
-                    self.cellpose_masks_cyto_tyx, shared_remap
+                has_both = (
+                    (self.cellpose_masks_cyto_tyx is not None or self.cellpose_masks_cyto is not None)
+                    and (self.cellpose_masks_nuc_tyx is not None or self.cellpose_masks_nuc is not None)
                 )
-                self.cellpose_masks_nuc_tyx = self._remap_labels_array(
-                    self.cellpose_masks_nuc_tyx, shared_remap
-                )
-                
-                # Update current frame YX masks
-                idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
-                self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[idx]
-                idx = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
-                
             else:
-                # Standard YX mask handling (non-TYX mode)
-                if self.cellpose_masks_cyto is None or self.cellpose_masks_nuc is None:
-                    QMessageBox.warning(self, "Warning", 
-                        "Please segment both cytosol and nucleus first.")
-                    self.chk_remove_unpaired_cells.blockSignals(True)
-                    self.chk_remove_unpaired_cells.setChecked(False)
-                    self.chk_remove_unpaired_cells.blockSignals(False)
-                    return
-                
-                # Find IDs present in both masks
-                cyto_ids = set(np.unique(self.cellpose_masks_cyto))
-                nuc_ids = set(np.unique(self.cellpose_masks_nuc))
-                cyto_ids.discard(0)
-                nuc_ids.discard(0)
-                
-                # Paired IDs are those present in both masks
-                paired_ids = cyto_ids & nuc_ids
-                
-                # Remove unpaired cytosols (IDs only in cyto, not in nuc)
-                unpaired_cyto_ids = cyto_ids - paired_ids
-                if unpaired_cyto_ids:
-                    self.cellpose_masks_cyto = self.remove_labels_and_reindex(
-                        self.cellpose_masks_cyto, unpaired_cyto_ids)
-                
-                # Remove unpaired nuclei (IDs only in nuc, not in cyto)
-                unpaired_nuc_ids = nuc_ids - paired_ids
-                if unpaired_nuc_ids:
-                    self.cellpose_masks_nuc = self.remove_labels_and_reindex(
-                        self.cellpose_masks_nuc, unpaired_nuc_ids)
-                
-                # Re-synchronize to ensure IDs match after reindexing
-                if self.cellpose_masks_cyto is not None and self.cellpose_masks_nuc is not None:
-                    self.cellpose_masks_cyto, self.cellpose_masks_nuc = mi.CellSegmentation.synchronize_masks(
-                        self.cellpose_masks_cyto, self.cellpose_masks_nuc
-                    )
-
-        # Invalidate downstream results whose cell_id labels depended on prior masks
-        self.corrected_image = None
-        self.photobleaching_calculated = False
-        self._clear_all_tracking_data()
-        self.plot_cellpose_results()
+                has_both = self.cellpose_masks_cyto is not None and self.cellpose_masks_nuc is not None
+            if not has_both:
+                msg = (
+                    "Please segment both cytosol and nucleus over time first."
+                    if getattr(self, 'use_tyx_masks', False)
+                    else "Please segment both cytosol and nucleus first."
+                )
+                QMessageBox.warning(self, "Warning", msg)
+                self.chk_remove_unpaired_cells.blockSignals(True)
+                self.chk_remove_unpaired_cells.setChecked(False)
+                self.chk_remove_unpaired_cells.blockSignals(False)
+                return
+        self._recompute_filtered_cellpose_masks(remove_unpaired_override=(state == Qt.Checked))
 
     def get_border_touching_labels(self, masks):
         """Get set of labels touching image border."""
@@ -6661,100 +6883,25 @@ class MicroLiveGUI(QMainWindow):
         return closest_cell_id
 
     def on_keep_center_cell_changed(self, state):
-        """Handle checkbox state change for keeping only the center cell.
-        
-        For TYX masks: Uses the FIRST frame to identify the center cell,
-        then keeps that cell ID across ALL frames for consistent tracking.
-        """
+        """Reversibly toggle keeping only the center cell via the shared filter pipeline."""
         if state == Qt.Checked:
-            # Check if we have any masks
-            has_cyto = False
-            has_nuc = False
-            
             if getattr(self, 'use_tyx_masks', False):
-                has_cyto = self.cellpose_masks_cyto_tyx is not None and np.max(self.cellpose_masks_cyto_tyx) > 0
-                has_nuc = self.cellpose_masks_nuc_tyx is not None and np.max(self.cellpose_masks_nuc_tyx) > 0
+                has_cyto = (self.cellpose_masks_cyto_tyx is not None and np.max(self.cellpose_masks_cyto_tyx) > 0) or (
+                    self.cellpose_masks_cyto is not None and np.max(self.cellpose_masks_cyto) > 0
+                )
+                has_nuc = (self.cellpose_masks_nuc_tyx is not None and np.max(self.cellpose_masks_nuc_tyx) > 0) or (
+                    self.cellpose_masks_nuc is not None and np.max(self.cellpose_masks_nuc) > 0
+                )
             else:
                 has_cyto = self.cellpose_masks_cyto is not None and np.max(self.cellpose_masks_cyto) > 0
                 has_nuc = self.cellpose_masks_nuc is not None and np.max(self.cellpose_masks_nuc) > 0
-            
             if not has_cyto and not has_nuc:
-                QMessageBox.warning(self, "No Masks", 
-                    "No segmentation masks available to filter.")
+                QMessageBox.warning(self, "No Masks", "No segmentation masks available to filter.")
                 self.chk_keep_center_cell.blockSignals(True)
                 self.chk_keep_center_cell.setChecked(False)
                 self.chk_keep_center_cell.blockSignals(False)
                 return
-            
-            # Determine which mask to use for finding center cell
-            # Prefer cytosol mask, fall back to nucleus
-            if getattr(self, 'use_tyx_masks', False):
-                # TYX mode: use first frame to find center cell
-                if has_cyto:
-                    reference_mask = self.cellpose_masks_cyto_tyx[0]
-                else:
-                    reference_mask = self.cellpose_masks_nuc_tyx[0]
-            else:
-                # Standard YX mode
-                if has_cyto:
-                    reference_mask = self.cellpose_masks_cyto
-                else:
-                    reference_mask = self.cellpose_masks_nuc
-            
-            # Find the cell closest to center
-            center_cell_id = self.get_closest_cell_to_center(reference_mask)
-            
-            if center_cell_id is None:
-                QMessageBox.warning(self, "No Cells", 
-                    "Could not find any cells in the mask.")
-                self.chk_keep_center_cell.blockSignals(True)
-                self.chk_keep_center_cell.setChecked(False)
-                self.chk_keep_center_cell.blockSignals(False)
-                return
-            
-            # Remove all cells except the center cell
-            if getattr(self, 'use_tyx_masks', False):
-                # TYX mode: remove from all frames
-                if self.cellpose_masks_cyto_tyx is not None:
-                    all_cyto_ids = set(np.unique(self.cellpose_masks_cyto_tyx))
-                    all_cyto_ids.discard(0)
-                    ids_to_remove = all_cyto_ids - {center_cell_id}
-                    if ids_to_remove:
-                        self.cellpose_masks_cyto_tyx = self._remove_labels_from_tyx(
-                            self.cellpose_masks_cyto_tyx, ids_to_remove)
-                    # Update current frame YX mask
-                    idx = min(self.segmentation_current_frame, len(self.cellpose_masks_cyto_tyx) - 1)
-                    self.cellpose_masks_cyto = self.cellpose_masks_cyto_tyx[idx]
-                
-                if self.cellpose_masks_nuc_tyx is not None:
-                    all_nuc_ids = set(np.unique(self.cellpose_masks_nuc_tyx))
-                    all_nuc_ids.discard(0)
-                    ids_to_remove = all_nuc_ids - {center_cell_id}
-                    if ids_to_remove:
-                        self.cellpose_masks_nuc_tyx = self._remove_labels_from_tyx(
-                            self.cellpose_masks_nuc_tyx, ids_to_remove)
-                    # Update current frame YX mask
-                    idx = min(self.segmentation_current_frame, len(self.cellpose_masks_nuc_tyx) - 1)
-                    self.cellpose_masks_nuc = self.cellpose_masks_nuc_tyx[idx]
-            else:
-                # Standard YX mode
-                if self.cellpose_masks_cyto is not None:
-                    all_cyto_ids = set(np.unique(self.cellpose_masks_cyto))
-                    all_cyto_ids.discard(0)
-                    ids_to_remove = all_cyto_ids - {center_cell_id}
-                    if ids_to_remove:
-                        self.cellpose_masks_cyto = self.remove_labels_and_reindex(
-                            self.cellpose_masks_cyto, ids_to_remove)
-                
-                if self.cellpose_masks_nuc is not None:
-                    all_nuc_ids = set(np.unique(self.cellpose_masks_nuc))
-                    all_nuc_ids.discard(0)
-                    ids_to_remove = all_nuc_ids - {center_cell_id}
-                    if ids_to_remove:
-                        self.cellpose_masks_nuc = self.remove_labels_and_reindex(
-                            self.cellpose_masks_nuc, ids_to_remove)
-        
-        self.plot_cellpose_results()
+        self._recompute_filtered_cellpose_masks(keep_center_override=(state == Qt.Checked))
 
     def plot_cellpose_results(self):
         """Plot Cellpose segmentation results on the shared segmentation canvas."""
@@ -6796,6 +6943,9 @@ class MicroLiveGUI(QMainWindow):
         cmap_used = cmap_list_imagej[ch % len(cmap_list_imagej)]
         self.ax_segmentation.imshow(normalized, cmap=cmap_used, vmin=0, vmax=1)
         
+        # Shared movie-wide label -> cell_id map (FLOW-02)
+        label_to_cell_id = self._get_active_mask_label_to_cell_id_map()
+
         # Overlay Cytosol Masks
         if self.cellpose_masks_cyto is not None:
             cyto_labels = np.unique(self.cellpose_masks_cyto)
@@ -6808,13 +6958,15 @@ class MicroLiveGUI(QMainWindow):
                 centers = center_of_mass(self.cellpose_masks_cyto > 0, labels=self.cellpose_masks_cyto, index=cyto_labels)
                 for label, (y, x) in zip(cyto_labels, centers):
                     if np.isfinite(y) and np.isfinite(x):
-                        self.ax_segmentation.text(x, y, str(label), color='yellow', fontsize=8, ha='center', va='center')
+                        disp_id = label_to_cell_id.get(int(label), int(label) - 1)
+                        self.ax_segmentation.text(x, y, str(disp_id), color='yellow', fontsize=8, ha='center', va='center')
             else:
                 for label in cyto_labels:
                     mask = self.cellpose_masks_cyto == label
                     self.ax_segmentation.contour(mask, levels=[0.5], colors='yellow', linewidths=1)
                     y, x = center_of_mass(mask)
-                    self.ax_segmentation.text(x, y, str(label), color='yellow', fontsize=8, ha='center', va='center')
+                    disp_id = label_to_cell_id.get(int(label), int(label) - 1)
+                    self.ax_segmentation.text(x, y, str(disp_id), color='yellow', fontsize=8, ha='center', va='center')
 
         # Overlay Nucleus Masks
         if self.cellpose_masks_nuc is not None:
@@ -6829,14 +6981,16 @@ class MicroLiveGUI(QMainWindow):
                     centers = center_of_mass(self.cellpose_masks_nuc > 0, labels=self.cellpose_masks_nuc, index=nuc_labels)
                     for label, (y, x) in zip(nuc_labels, centers):
                         if np.isfinite(y) and np.isfinite(x):
-                            self.ax_segmentation.text(x, y, str(label), color='cyan', fontsize=8, ha='center', va='center')
+                            disp_id = label_to_cell_id.get(int(label), int(label) - 1)
+                            self.ax_segmentation.text(x, y, str(disp_id), color='cyan', fontsize=8, ha='center', va='center')
             else:
                 for label in nuc_labels:
                     mask = self.cellpose_masks_nuc == label
                     self.ax_segmentation.contour(mask, levels=[0.5], colors='cyan', linewidths=1)
                     if self.cellpose_masks_cyto is None:
                         y, x = center_of_mass(mask)
-                        self.ax_segmentation.text(x, y, str(label), color='cyan', fontsize=8, ha='center', va='center')
+                        disp_id = label_to_cell_id.get(int(label), int(label) - 1)
+                        self.ax_segmentation.text(x, y, str(disp_id), color='cyan', fontsize=8, ha='center', va='center')
 
         self.ax_segmentation.grid(False)
         
@@ -7051,7 +7205,9 @@ class MicroLiveGUI(QMainWindow):
             self.segmentation_mode = "watershed"
             # Reset dependent tabs since masks changed
             self.reset_cellpose_tab()
-            self.reset_photobleaching_tab()
+            self._cyto_mask_provenance = f'Channel {ch}'
+            self._nuc_mask_provenance = None
+            self._invalidate_mask_dependent_state()
             self.reset_tracking_tab()
         else:
             logging.warning("No image loaded")
@@ -7115,8 +7271,9 @@ class MicroLiveGUI(QMainWindow):
             )
             msg = f"Watershed mask shrunk by {abs(value)}px"
         
-        # Update the active mask source
+        # Update the active mask source and invalidate dependent results (FLOW-03/FLOW-15)
         self._active_mask_source = 'segmentation'
+        self._invalidate_mask_dependent_state()
         
         # Update display
         self.plot_segmentation()
@@ -7920,8 +8077,8 @@ class MicroLiveGUI(QMainWindow):
         self.min_frames_slider.setTickPosition(QSlider.TicksBelow)
         self.min_frames_slider.setTickInterval(10)
         self.min_frames_slider.setToolTip(
-            "Minimum number of frames a cell must exist to be kept. "
-            "Cells appearing for fewer frames are removed as artifacts."
+            "Minimum number of sampled segmentation frames (1..Num Masks) a cell must appear in "
+            "to be kept before expanding masks to the full movie."
         )
         self.min_frames_slider.valueChanged.connect(self._on_min_frames_slider_changed)
         min_frames_slider_layout.addWidget(self.min_frames_slider)
@@ -8579,8 +8736,15 @@ class MicroLiveGUI(QMainWindow):
         if source_key == 'watershed':
             # Watershed is always YX
             self.segmentation_mask = self.edit_working_mask.copy()
+            self._original_watershed_mask = self.edit_working_mask.copy()
             self._watershed_mask_edited = True
             self._active_mask_source = 'segmentation'
+            if hasattr(self, 'watershed_size_slider'):
+                self.watershed_size_slider.blockSignals(True)
+                self.watershed_size_slider.setValue(0)
+                self.watershed_size_slider.blockSignals(False)
+            if hasattr(self, 'watershed_size_label'):
+                self.watershed_size_label.setText("0")
             
         elif source_key == 'cellpose_cyto':
             if self.edit_source_is_tyx:
@@ -8591,12 +8755,21 @@ class MicroLiveGUI(QMainWindow):
                     self.edit_original_2d
                 )
                 self.cellpose_masks_cyto_tyx = updated_tyx
+                self._original_cellpose_masks_cyto_tyx = updated_tyx.copy()
                 seg_frame = min(max(int(getattr(self, 'segmentation_current_frame', 0)), 0), len(updated_tyx) - 1)
                 self.cellpose_masks_cyto = updated_tyx[seg_frame]
+                self._original_cellpose_masks_cyto = self.cellpose_masks_cyto.copy()
                 saved_orig_mask = updated_tyx.copy()
             else:
                 self.cellpose_masks_cyto = self.edit_working_mask.copy()
+                self._original_cellpose_masks_cyto = self.edit_working_mask.copy()
                 saved_orig_mask = self.edit_working_mask.copy()
+            if hasattr(self, 'cyto_size_slider'):
+                self.cyto_size_slider.blockSignals(True)
+                self.cyto_size_slider.setValue(0)
+                self.cyto_size_slider.blockSignals(False)
+            if hasattr(self, 'cyto_size_label'):
+                self.cyto_size_label.setText("0")
             self._active_mask_source = 'cellpose'
             
         elif source_key == 'cellpose_nuc':
@@ -8607,20 +8780,30 @@ class MicroLiveGUI(QMainWindow):
                     self.edit_original_2d
                 )
                 self.cellpose_masks_nuc_tyx = updated_tyx
+                self._original_cellpose_masks_nuc_tyx = updated_tyx.copy()
                 seg_frame = min(max(int(getattr(self, 'segmentation_current_frame', 0)), 0), len(updated_tyx) - 1)
                 self.cellpose_masks_nuc = updated_tyx[seg_frame]
+                self._original_cellpose_masks_nuc = self.cellpose_masks_nuc.copy()
                 saved_orig_mask = updated_tyx.copy()
             else:
                 self.cellpose_masks_nuc = self.edit_working_mask.copy()
+                self._original_cellpose_masks_nuc = self.edit_working_mask.copy()
                 saved_orig_mask = self.edit_working_mask.copy()
+            if hasattr(self, 'nuc_size_slider'):
+                self.nuc_size_slider.blockSignals(True)
+                self.nuc_size_slider.setValue(0)
+                self.nuc_size_slider.blockSignals(False)
+            if hasattr(self, 'nuc_size_label'):
+                self.nuc_size_label.setText("0")
             self._active_mask_source = 'cellpose'
         else:
             saved_orig_mask = self.edit_working_mask.copy()
         
-        # Invalidate downstream calculations
-        self.corrected_image = None
-        self.photobleaching_calculated = False
-        self._clear_all_tracking_data()
+        # Re-run deterministic Cellpose filter pipeline (FLOW-03) and invalidate downstream results
+        if source_key in ('cellpose_cyto', 'cellpose_nuc'):
+            self._recompute_filtered_cellpose_masks()
+        else:
+            self._invalidate_mask_dependent_state()
         
         # Clear edit state while preserving 3D shape when editing TYX masks
         self.edit_undo_stack = []
@@ -8781,8 +8964,21 @@ class MicroLiveGUI(QMainWindow):
                 
                 self.ax_segmentation.imshow(overlay)
                 
-                # Draw white contours around each cell
+                # Draw white contours around each cell and centered 0..K-1 cell IDs (FLOW-02)
                 self.ax_segmentation.contour(mask, levels=[0.5], colors='white', linewidths=1.5)
+                edit_label_map = self._get_active_mask_label_to_cell_id_map()
+                if len(unique_labels) < 500:
+                    centers = center_of_mass(mask > 0, labels=mask, index=unique_labels)
+                    if not isinstance(centers, list):
+                        centers = [centers]
+                    for label_id, center in zip(unique_labels, centers):
+                        if center is not None and np.all(np.isfinite(center)):
+                            cy, cx = center
+                            disp_id = edit_label_map.get(int(label_id), int(label_id) - 1)
+                            self.ax_segmentation.text(
+                                cx, cy, str(disp_id), color='white', fontsize=8,
+                                ha='center', va='center', fontweight='bold'
+                            )
         
         # Add axis labels in pixels (same as plot_segmentation)
         height, width = image_to_display.shape[:2]
@@ -9369,11 +9565,13 @@ class MicroLiveGUI(QMainWindow):
         self.cellpose_masks_nuc_tyx = None
         self.use_tyx_masks = False
         
-        # Clear original masks (for size sliders)
+        # Clear original masks (for size sliders) and provenance
         self._original_cellpose_masks_cyto = None
         self._original_cellpose_masks_nuc = None
         self._original_cellpose_masks_cyto_tyx = None
         self._original_cellpose_masks_nuc_tyx = None
+        self._cyto_mask_provenance = None
+        self._nuc_mask_provenance = None
         
         # Reset cytosol size slider to 0
         if hasattr(self, 'cyto_size_slider'):
@@ -9468,11 +9666,28 @@ class MicroLiveGUI(QMainWindow):
             mask_GUI = np.where(mask_GUI > 0, 1, 0)
             mask_GUI.setflags(write=1)
         elif has_cellpose_mask and mode in ('inside_cell', 'outside_cell'):
-            src_mask = (
-                self.cellpose_masks_cyto
-                if self.cellpose_masks_cyto is not None
-                else self.cellpose_masks_nuc
-            )
+            # Prefer full movie-wide TYX arrays so photobleaching fit is independent
+            # of the last displayed slider frame (FLOW-18; still fitted on raw image_stack).
+            if getattr(self, 'use_tyx_masks', False):
+                src_mask = (
+                    self.cellpose_masks_cyto_tyx
+                    if getattr(self, 'cellpose_masks_cyto_tyx', None) is not None
+                    else (
+                        self.cellpose_masks_nuc_tyx
+                        if getattr(self, 'cellpose_masks_nuc_tyx', None) is not None
+                        else (
+                            self.cellpose_masks_cyto
+                            if self.cellpose_masks_cyto is not None
+                            else self.cellpose_masks_nuc
+                        )
+                    )
+                )
+            else:
+                src_mask = (
+                    self.cellpose_masks_cyto
+                    if self.cellpose_masks_cyto is not None
+                    else self.cellpose_masks_nuc
+                )
             if src_mask is not None:
                 mask_2d = np.max(src_mask, axis=0) if src_mask.ndim == 3 else src_mask
                 mask_GUI = (mask_2d > 0).astype(int)
@@ -10290,6 +10505,8 @@ class MicroLiveGUI(QMainWindow):
             self._invalidate_colocalization_results()
         if current_ch in self.multi_channel_tracking_data:
             del self.multi_channel_tracking_data[current_ch]
+        if hasattr(self, 'multi_channel_random_data') and isinstance(self.multi_channel_random_data, dict):
+            self.multi_channel_random_data.pop(current_ch, None)
         if current_ch in self.tracked_channels:
             self.tracked_channels.remove(current_ch)
         if current_ch in self.tracking_thresholds:
@@ -10782,9 +10999,10 @@ class MicroLiveGUI(QMainWindow):
         threshold_value = float(self.user_selected_threshold)
         if self.use_maximum_projection:
             image_to_use = np.max(image_to_use, axis=1, keepdims=True)
-        # Prepare masks for tracking (supports both Cellpose and Segmentation)
+        # Prepare masks and compartment flags for tracking (supports Cellpose, Imported, and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
-        if masks_complete is None:
+        ch_cyto, ch_nuc = self._get_active_compartment_channels()
+        if masks_complete is None and masks_nuc is None:
             masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
         self.tracking_channel = self.current_channel
         self._sync_tracking_channel()
@@ -10800,8 +11018,8 @@ class MicroLiveGUI(QMainWindow):
                 masks_cytosol_no_nuclei=masks_cyto_no_nuc,
                 list_voxels=list_voxels,
                 memory=self.memory,
-                channels_cytosol=self.channels_cytosol,
-                channels_nucleus=self.channels_nucleus,
+                channels_cytosol=ch_cyto,
+                channels_nucleus=ch_nuc,
                 min_length_trajectory=self.min_length_trajectory,
                 threshold_for_spot_detection=threshold_value,
                 yx_spot_size_in_px=self.yx_spot_size_in_px,
@@ -10940,8 +11158,8 @@ class MicroLiveGUI(QMainWindow):
                 masks_cytosol_no_nuclei=masks_cyto_no_nuc,
                 list_voxels=self._get_validated_voxels(),
                 memory=self.memory,
-                channels_cytosol=self.channels_cytosol,
-                channels_nucleus=self.channels_nucleus,
+                channels_cytosol=ch_cyto,
+                channels_nucleus=ch_nuc,
                 min_length_trajectory=self.min_length_trajectory,
                 threshold_for_spot_detection=threshold_value,
                 yx_spot_size_in_px=self.yx_spot_size_in_px,
@@ -10961,7 +11179,16 @@ class MicroLiveGUI(QMainWindow):
                 snr_method=self.snr_method,
             )
             rand_list, _ = random_tracking.run()
-            self.df_random_spots = rand_list[0] if rand_list else pd.DataFrame()
+            rand_df = rand_list[0] if rand_list else pd.DataFrame()
+            if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
+                self.multi_channel_random_data = {}
+            if not rand_df.empty:
+                rand_df = rand_df.copy()
+                rand_df['spot_type'] = self.current_channel
+                self.multi_channel_random_data[self.current_channel] = rand_df
+            else:
+                self.multi_channel_random_data.pop(self.current_channel, None)
+            self._rebuild_combined_random_dataframe()
         # Refresh relevant UI after detection
         self.plot_tracking()
         self.populate_colocalization_channels()
@@ -11397,11 +11624,13 @@ class MicroLiveGUI(QMainWindow):
                             if not isinstance(centers, list): 
                                 centers = [centers]
                                 
+                            tracking_label_map = self._get_active_mask_label_to_cell_id_map()
                             for label_id, center in zip(unique_labels, centers):
                                 if center is None or np.isnan(center).any():
                                     continue
                                 cy, cx = center
-                                self.ax_tracking.text(cx, cy, str(int(label_id)),
+                                disp_id = tracking_label_map.get(int(label_id), int(label_id) - 1)
+                                self.ax_tracking.text(cx, cy, str(disp_id),
                                                     color=color, fontsize=6, ha='center', va='center',
                                                     fontweight='bold', alpha=0.9)
         if self.tracking_time_text_checkbox.isChecked():
@@ -11507,11 +11736,12 @@ class MicroLiveGUI(QMainWindow):
     def detect_spots(self, image, threshold, list_voxels, masks_complete_cells, masks_nuclei=None, masks_cytosol_no_nuclei=None, reference_threshold=None):
         z_sp_sz = self.z_spot_size_in_px if self.z_spot_size_in_px is not None else 2
         yx_sp_sz = self.yx_spot_size_in_px if self.yx_spot_size_in_px is not None else 5
+        ch_cyto, ch_nuc = self._get_active_compartment_channels()
         dataframe = mi.SpotDetection(
                 image,
                 channels_spots=0,
-                channels_cytosol=self.channels_cytosol,
-                channels_nucleus=self.channels_nucleus,
+                channels_cytosol=ch_cyto,
+                channels_nucleus=ch_nuc,
                 masks_complete_cells=masks_complete_cells,
                 masks_nuclei=masks_nuclei,
                 masks_cytosol_no_nuclei=masks_cytosol_no_nuclei,
@@ -11577,7 +11807,11 @@ class MicroLiveGUI(QMainWindow):
         
         # Get masks for tracking (supports both Cellpose and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
-        masks_for_ref = masks_complete if masks_complete is not None else np.ones(self.image_stack.shape[2:4], dtype=int)
+        masks_for_ref = (
+            masks_complete
+            if masks_complete is not None
+            else (masks_nuc if masks_nuc is not None else np.ones(self.image_stack.shape[2:4], dtype=int))
+        )
         ref_threshold = self._compute_preview_reference_threshold(
             image_to_use, threshold, list_voxels, masks_for_ref
         )
@@ -11590,7 +11824,7 @@ class MicroLiveGUI(QMainWindow):
         if masks_cyto_no_nuc is not None and masks_cyto_no_nuc.ndim == 3:
             masks_cyto_no_nuc = masks_cyto_no_nuc[self.current_frame]
 
-        if masks_complete is None:
+        if masks_complete is None and masks_nuc is None:
             masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
         spots = self.detect_spots(
             image_channel,
@@ -11604,17 +11838,10 @@ class MicroLiveGUI(QMainWindow):
         if spots is not None and not spots.empty:
             spots['frame'] = self.current_frame
             spots['spot_type'] = self.current_channel  # Set spot_type to actual channel number
+            # Single-frame preview is strictly isolated from exportable df_tracking (FLOW-06)
             self.detected_spots_frame = spots
-            
-            # For single frame detection, show as preview without replacing multi-channel tracked data
-            # Only replace df_tracking if we don't have any multi-channel tracking data
-            if not self.multi_channel_tracking_data:
-                self.df_tracking = spots.copy()
-            # else: Keep the existing multi-channel tracking data, detection is just a preview
         else:
             self.detected_spots_frame = None
-            if not self.multi_channel_tracking_data:
-                self.df_tracking = pd.DataFrame()
         self.plot_tracking()
 
     def perform_particle_tracking(self):
@@ -11644,10 +11871,11 @@ class MicroLiveGUI(QMainWindow):
         self.reset_msd_tab()
         self.reset_colocalization_tab()  # Clear stale colocalization results
         self.plot_tracking()
-        # Get masks for tracking (supports both Cellpose and Segmentation)
+        # Get masks and compartment flags for tracking (supports Cellpose, Imported, and Segmentation)
         masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
+        ch_cyto, ch_nuc = self._get_active_compartment_channels()
 
-        if masks_complete is None:
+        if masks_complete is None and masks_nuc is None:
             masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
         if tracking_source_requested == "Photobleaching Corrected" and tracking_source_actual != 'photobleaching_corrected':
             self.statusBar().showMessage(
@@ -11672,8 +11900,8 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_button.setEnabled(False)
         parameters = {
             'channels_spots': channels_spots,
-            'channels_cytosol': self.channels_cytosol,
-            'channels_nucleus': self.channels_nucleus,
+            'channels_cytosol': ch_cyto,
+            'channels_nucleus': ch_nuc,
             'min_length_trajectory': self.min_length_trajectory,
             'threshold_for_spot_detection': starting_threshold,
             'yx_spot_size_in_px': self.yx_spot_size_in_px,
@@ -11723,8 +11951,8 @@ class MicroLiveGUI(QMainWindow):
                 masks_cytosol_no_nuclei=masks_cyto_no_nuc,
                 list_voxels=list_voxels,
                 memory=self.memory,
-                channels_cytosol=self.channels_cytosol,
-                channels_nucleus=self.channels_nucleus,
+                channels_cytosol=ch_cyto,
+                channels_nucleus=ch_nuc,
                 min_length_trajectory=self.min_length_trajectory,
                 threshold_for_spot_detection=starting_threshold,
                 yx_spot_size_in_px=self.yx_spot_size_in_px,
@@ -11744,7 +11972,16 @@ class MicroLiveGUI(QMainWindow):
                 snr_method=self.snr_method,
             )
             random_df_list, _ = random_tracking.run()
-            self.df_random_spots = random_df_list[0] if random_df_list else pd.DataFrame()
+            rand_df = random_df_list[0] if random_df_list else pd.DataFrame()
+            if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
+                self.multi_channel_random_data = {}
+            if not rand_df.empty:
+                rand_df = rand_df.copy()
+                rand_df['spot_type'] = tracking_channel_for_run
+                self.multi_channel_random_data[tracking_channel_for_run] = rand_df
+            else:
+                self.multi_channel_random_data.pop(tracking_channel_for_run, None)
+            self._rebuild_combined_random_dataframe()
 
     def on_tracking_finished_with_progress(self, list_dataframes_trajectories, progress_dialog):
         self.on_tracking_finished(list_dataframes_trajectories)
@@ -11905,6 +12142,18 @@ class MicroLiveGUI(QMainWindow):
             self.tracking_button.setText("Tracking")
             self.tracking_button.setEnabled(True)
 
+    def _rebuild_combined_random_dataframe(self):
+        """Rebuild combined df_random_spots from per-channel random control DataFrames (FLOW-07)."""
+        mc_rand = getattr(self, 'multi_channel_random_data', None) or {}
+        parts = []
+        for ch in sorted(mc_rand.keys()):
+            rdf = mc_rand[ch]
+            if rdf is not None and not rdf.empty:
+                c = rdf.copy()
+                c['spot_type'] = ch
+                parts.append(c)
+        self.df_random_spots = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
     def _rebuild_combined_tracking_dataframe(self):
         """Rebuild df_tracking from all per-channel tracking data.
         
@@ -11914,6 +12163,7 @@ class MicroLiveGUI(QMainWindow):
         if not self.multi_channel_tracking_data:
             self.df_tracking = pd.DataFrame()
             self.has_tracked = False
+            self._rebuild_combined_random_dataframe()
             return
         
         all_dfs = []
@@ -11943,13 +12193,14 @@ class MicroLiveGUI(QMainWindow):
             
             self.df_tracking = self.df_tracking.reset_index(drop=True)
             # Strip colocalization columns on rebuild (invalidated by new tracking)
-            for col in ['is_colocalized', 'is_colocalized_distance']:
+            for col in ['is_colocalized', 'is_colocalized_distance', 'is_colocalized_distance_manual']:
                 if col in self.df_tracking.columns:
                     self.df_tracking.drop(columns=[col], inplace=True)
             self.has_tracked = True
         else:
             self.df_tracking = pd.DataFrame()
             self.has_tracked = False
+        self._rebuild_combined_random_dataframe()
 
     def _update_tracked_channels_list(self):
         """Update the tracked channels list widget in the UI.
@@ -12008,6 +12259,8 @@ class MicroLiveGUI(QMainWindow):
             self.tracked_channels.remove(channel)
             if channel in self.multi_channel_tracking_data:
                 del self.multi_channel_tracking_data[channel]
+            if hasattr(self, 'multi_channel_random_data') and isinstance(self.multi_channel_random_data, dict):
+                self.multi_channel_random_data.pop(channel, None)
             if channel in self.tracking_thresholds:
                 del self.tracking_thresholds[channel]
             if channel in self.tracking_parameters_per_channel:
@@ -12049,6 +12302,7 @@ class MicroLiveGUI(QMainWindow):
         self._invalidate_colocalization_results()
         self.threshold_spot_detection = None
         self.multi_channel_tracking_data = {}
+        self.multi_channel_random_data = {}
         self.tracked_channels = []
         self.tracking_thresholds = {}
         self.auto_threshold_per_channel = {}
@@ -12784,6 +13038,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Clear multi-channel tracking data
         self.multi_channel_tracking_data = {}
+        self.multi_channel_random_data = {}
         self.tracked_channels = []
         self.tracking_thresholds = {}
         self.auto_threshold_per_channel = {}
@@ -14799,15 +15054,26 @@ class MicroLiveGUI(QMainWindow):
         else:
             x_label = "Time (s)"
 
-        # Helper to apply moving average
+        # Helper to apply moving average per contiguous finite segment (preserves NaN gaps, FLOW-08)
         def apply_moving_average(data_array, win_size):
-            if win_size <= 1:
-                return data_array
-            # Use pandas rolling mean for convenience if available, or convolution
-            # data_array is 1D
-            s = pd.Series(data_array)
-            # min_periods=1 ensures we get values from the start
-            return s.rolling(window=win_size, min_periods=1).mean().values
+            arr = np.asarray(data_array, dtype=float)
+            if win_size <= 1 or arr.size == 0:
+                return arr
+            out = np.full(arr.shape, np.nan, dtype=float)
+            finite = np.isfinite(arr)
+            idx = 0
+            n = arr.size
+            while idx < n:
+                if not finite[idx]:
+                    idx += 1
+                    continue
+                end = idx
+                while end < n and finite[end]:
+                    end += 1
+                seg = pd.Series(arr[idx:end])
+                out[idx:end] = seg.rolling(window=win_size, min_periods=1).mean().to_numpy()
+                idx = end
+            return out
 
         # Helper to get color for channel (distinct cycle for high-plex C >= 5)
         def get_channel_color(ch_idx):
@@ -14890,21 +15156,23 @@ class MicroLiveGUI(QMainWindow):
                         self.ax_time_course.plot(time_points, trace, '-', color=cell_color,
                                                 linewidth=0.8, alpha=trace_alpha, label='_nolegend_')
 
-                # Calculate mean and std dev for this cell
-                mean_time_intensity = np.nanmean(intensity_array, axis=0)
-                std_time_intensity  = np.nanstd(intensity_array, axis=0)
-                mean_time_intensity = np.nan_to_num(mean_time_intensity)
-                std_time_intensity  = np.nan_to_num(std_time_intensity)
+                # Calculate mean and std dev preserving NaN on empty frames (FLOW-08)
+                valid_cols = np.any(np.isfinite(intensity_array), axis=0)
+                mean_time_intensity = np.full(intensity_array.shape[1], np.nan, dtype=float)
+                std_time_intensity = np.full(intensity_array.shape[1], np.nan, dtype=float)
+                if np.any(valid_cols):
+                    mean_time_intensity[valid_cols] = np.nanmean(intensity_array[:, valid_cols], axis=0)
+                    std_time_intensity[valid_cols] = np.nanstd(intensity_array[:, valid_cols], axis=0)
 
-                # Apply Moving Average
+                # Apply Moving Average independently over contiguous finite segments
                 if window_size > 1:
                     mean_time_intensity = apply_moving_average(mean_time_intensity, window_size)
                     std_time_intensity = apply_moving_average(std_time_intensity, window_size)
 
-                if normalize:
-                    min_v = np.min(mean_time_intensity)
-                    max_v = np.max(mean_time_intensity)
-                    if max_v > min_v:
+                if normalize and np.any(np.isfinite(mean_time_intensity)):
+                    min_v = float(np.nanmin(mean_time_intensity))
+                    max_v = float(np.nanmax(mean_time_intensity))
+                    if np.isfinite(min_v) and np.isfinite(max_v) and max_v > min_v:
                         mean_time_intensity = (mean_time_intensity - min_v) / (max_v - min_v)
                         std_time_intensity = std_time_intensity / (max_v - min_v)
 
@@ -16234,16 +16502,28 @@ class MicroLiveGUI(QMainWindow):
             show_traces = getattr(self, 'show_individual_traces_checkbox', None)
             show_traces = show_traces.isChecked() if show_traces else False
             
+            has_multi_cells = sum(1 for r in results if r.get('cell_id') is not None) > 1
+            corr_cell_palette = [
+                'cyan', 'magenta', 'lime', 'orange', 'yellow',
+                'deepskyblue', 'hotpink', 'chartreuse', 'coral', 'gold',
+            ]
             # Plot individual traces FIRST (behind mean) if enabled
             if show_traces:
-                for r in results:
-                    color = list_colors_default[r['channel'] % len(list_colors_default)]
+                for idx, r in enumerate(results):
+                    color = (
+                        corr_cell_palette[idx % len(corr_cell_palette)]
+                        if has_multi_cells
+                        else list_colors_default[r['channel'] % len(list_colors_default)]
+                    )
                     self._plot_individual_correlation_traces(ax, r, color)
             
-            # Now plot the mean curves on top
+            # Now plot the mean curves on top (distinct per-cell colors when multi-cell, FLOW-09)
             for idx, r in enumerate(results):
-                # Use actual channel number for color, not loop index
-                color = list_colors_default[r['channel'] % len(list_colors_default)]
+                color = (
+                    corr_cell_palette[idx % len(corr_cell_palette)]
+                    if has_multi_cells
+                    else list_colors_default[r['channel'] % len(list_colors_default)]
+                )
                 curve_prefix = (
                     f"Cell {r['cell_id']} Ch {r['channel']}"
                     if r.get('cell_id') is not None
@@ -16313,10 +16593,19 @@ class MicroLiveGUI(QMainWindow):
         for i, r in enumerate(results):
             ax = axes[i][0]
             if r['type'] == 'autocorrelation':
-                # Per-cell coloring: use cell_id if available
+                # Per-cell coloring: distinct per-cell colors when multiple cell results exist (FLOW-09)
                 cell_id = r.get('cell_id')
+                has_multi_cells_sub = sum(1 for item in results if item.get('cell_id') is not None) > 1
+                sub_palette = [
+                    'cyan', 'magenta', 'lime', 'orange', 'yellow',
+                    'deepskyblue', 'hotpink', 'chartreuse', 'coral', 'gold',
+                ]
                 if cell_id is not None:
-                    color = list_colors_default[r['channel'] % len(list_colors_default)]
+                    color = (
+                        sub_palette[i % len(sub_palette)]
+                        if has_multi_cells_sub
+                        else list_colors_default[r['channel'] % len(list_colors_default)]
+                    )
                     title = f'Cell {cell_id} - Ch {r["channel"]} (n={r.get("n_trajectories", "?")})'
                 else:
                     color = list_colors_default[r['channel'] % len(list_colors_default)]
@@ -17338,25 +17627,75 @@ class MicroLiveGUI(QMainWindow):
             else:
                 ch1, ch2, threshold_value = 0, 1, None
         
-        # Summarize results
-        total = len(checkboxes)
-        colocalized = sum(1 for chk in checkboxes if chk.isChecked())
-        percent = (colocalized / total * 100.0) if total > 0 else 0.0
-        
-        # Prepare DataFrame
+        # Summarize results — preserve exact 1-row single-cell table; emit per-cell + POOLED + MEAN for >1 cell (FLOW-12)
         base_name = (self.file_label.text() if hasattr(self, 'file_label') else 'tracking_data').split('.')[0]
         image_name = self.selected_image_name if hasattr(self, 'selected_image_name') else ''
-        df = pd.DataFrame([{
-            "file name": base_name,
-            "image name": image_name,
-            "reference channel": ch1,
-            "colocalize channel": ch2,
-            "number of spots reference": total,
-            "number of spots colocalize": colocalized,
-            "colocalization percentage": percent,
-            "threshold value": threshold_value,
-            "method": method_name
-        }])
+        cell_ids_attr = '_verify_visual_cell_ids' if source_kind == 'visual' else '_verify_distance_cell_ids'
+        cell_ids_list = getattr(self, cell_ids_attr, None)
+        if cell_ids_list is not None and len(cell_ids_list) == len(checkboxes) and len(set(cell_ids_list)) > 1:
+            rows = []
+            unique_cids = sorted({int(c) for c in cell_ids_list if c is not None and not pd.isna(c)})
+            for cid in unique_cids:
+                c_flags = [chk.isChecked() for c, chk in zip(cell_ids_list, checkboxes) if int(c) == cid]
+                c_tot = len(c_flags)
+                c_col = sum(c_flags)
+                c_pct = (c_col / c_tot * 100.0) if c_tot > 0 else np.nan
+                rows.append({
+                    "cell_id": cid,
+                    "file name": base_name,
+                    "image name": image_name,
+                    "reference channel": ch1,
+                    "colocalize channel": ch2,
+                    "number of spots reference": c_tot,
+                    "number of spots colocalize": c_col,
+                    "colocalization percentage": c_pct,
+                    "threshold value": threshold_value,
+                    "method": method_name,
+                })
+            total = len(checkboxes)
+            colocalized = sum(1 for chk in checkboxes if chk.isChecked())
+            percent = (colocalized / total * 100.0) if total > 0 else 0.0
+            elig_pcts = [r["colocalization percentage"] for r in rows if r["number of spots reference"] > 0]
+            rows.append({
+                "cell_id": "POOLED",
+                "file name": base_name,
+                "image name": image_name,
+                "reference channel": ch1,
+                "colocalize channel": ch2,
+                "number of spots reference": total,
+                "number of spots colocalize": colocalized,
+                "colocalization percentage": percent,
+                "threshold value": threshold_value,
+                "method": method_name,
+            })
+            rows.append({
+                "cell_id": "MEAN",
+                "file name": base_name,
+                "image name": image_name,
+                "reference channel": ch1,
+                "colocalize channel": ch2,
+                "number of spots reference": float(np.mean([r["number of spots reference"] for r in rows[:-1]])),
+                "number of spots colocalize": float(np.mean([r["number of spots colocalize"] for r in rows[:-1]])),
+                "colocalization percentage": float(np.mean(elig_pcts)) if elig_pcts else np.nan,
+                "threshold value": threshold_value,
+                "method": method_name,
+            })
+            df = pd.DataFrame(rows)
+        else:
+            total = len(checkboxes)
+            colocalized = sum(1 for chk in checkboxes if chk.isChecked())
+            percent = (colocalized / total * 100.0) if total > 0 else 0.0
+            df = pd.DataFrame([{
+                "file name": base_name,
+                "image name": image_name,
+                "reference channel": ch1,
+                "colocalize channel": ch2,
+                "number of spots reference": total,
+                "number of spots colocalize": colocalized,
+                "colocalization percentage": percent,
+                "threshold value": threshold_value,
+                "method": method_name
+            }])
         self.df_manual_colocalization = df
         if save_df:
             default_fname = self.get_default_export_filename(prefix="colocalization_manual", extension="csv")
@@ -18167,22 +18506,48 @@ class MicroLiveGUI(QMainWindow):
             self.dist_use_3d_checkbox.setToolTip("Include Z-axis in distance calculation (uses voxel size for scaling)")
 
     def _on_dist_cell_changed(self, index):
-        """Handle cell selection change in Distance colocalization - re-run analysis if results exist."""
-        # Only re-run if we already have results (user has run analysis at least once)
-        if hasattr(self, 'distance_coloc_results') and self.distance_coloc_results is not None:
-            self.run_distance_colocalization()
+        """Handle cell selection change in Distance colocalization — refresh display only (FLOW-10)."""
+        if getattr(self, 'distance_coloc_results', None) is not None:
+            self.distance_coloc_results['cell_selection'] = self.dist_cell_combo.currentData()
+            self.display_distance_colocalization()
+
+    def _clear_distance_colocalization_state(self):
+        """Clear Distance colocalization and Verify Distance UI/state completely (FLOW-17)."""
+        self.distance_coloc_results = None
+        if isinstance(getattr(self, 'df_tracking', None), pd.DataFrame) and not self.df_tracking.empty:
+            for col in ('is_colocalized_distance', 'is_colocalized_distance_manual'):
+                if col in self.df_tracking.columns:
+                    self.df_tracking.drop(columns=[col], inplace=True)
+        for lbl_name in ('dist_results_label', 'dist_percell_table'):
+            if hasattr(self, lbl_name):
+                getattr(self, lbl_name).setText("")
+        if hasattr(self, 'verify_distance_scroll_area'):
+            self.verify_distance_scroll_area.setWidget(QWidget())
+        if hasattr(self, 'verify_distance_checkboxes'):
+            self.verify_distance_checkboxes = []
+        if hasattr(self, 'verify_distance_stats_label'):
+            self.verify_distance_stats_label.setText("Run Distance colocalization first, then click Populate")
+        self.verify_distance_mean_crop = None
+        self.verify_distance_crop_size = None
+        self.verify_distance_values = None
+        self._verify_distance_sorted = False
+        self._verify_distance_sort_indices = None
+        self._verify_distance_particle_ids = None
+        self._verify_distance_cell_ids = None
+        self._verify_distance_unique_particles = None
+        self._verify_distance_auto_flags = None
 
     def run_distance_colocalization(self):
         """Run distance-based colocalization analysis using the ColocalizationDistance class."""
         if not getattr(self, 'has_tracked', False) or self.df_tracking.empty:
+            self._clear_distance_colocalization_state()
             QMessageBox.warning(self, "No Tracking Data", 
                                 "Please run tracking on at least 2 channels first.")
             return
         
-        # Defensive strip: remove old is_colocalized_distance before any validation
-        # (prevents stale column surviving early returns on failed re-runs)
-        if not self.df_tracking.empty and 'is_colocalized_distance' in self.df_tracking.columns:
-            self.df_tracking.drop(columns=['is_colocalized_distance'], inplace=True)
+        # Clear prior Distance & Verify Distance state before validation so failed/invalid
+        # reruns never leave stale results or verification checkboxes behind (FLOW-17).
+        self._clear_distance_colocalization_state()
         
         # Get tracked channels from df_tracking
         tracked_channels = sorted(self.df_tracking['spot_type'].unique().tolist())
@@ -18240,19 +18605,18 @@ class MicroLiveGUI(QMainWindow):
             psf_z = voxel_xy
             psf_yx = voxel_xy
 
-        # Filter df_tracking based on cell selection if needed
+        # Always evaluate ALL cells in the movie; cell_selection applies to display only (FLOW-10)
         df = self.df_tracking.copy()
-        if cell_selection is not None and cell_selection >= 0:
-            df = df[df['cell_id'] == cell_selection]
+        df_pair = df[df['spot_type'].isin([ch0, ch1])]
 
-        if df.empty:
-            QMessageBox.warning(self, "No Data", "No spots found for the selected cell.")
+        if df_pair.empty:
+            QMessageBox.warning(self, "No Data", "No spots found for the selected channels.")
             return
 
-        # Run ColocalizationDistance with explicit dimensionality
+        # Run ColocalizationDistance with explicit dimensionality across all cells
         try:
             coloc = mi.ColocalizationDistance(
-                df=df,
+                df=df_pair,
                 list_spot_type_to_compare=[ch0, ch1],
                 threshold_distance=threshold_px,
                 voxel_size_z=voxel_z,
@@ -18341,13 +18705,13 @@ class MicroLiveGUI(QMainWindow):
         else:
             scale = None
         
-        # Initialize as NaN (not evaluated)
-        self.df_tracking['is_colocalized_distance'] = np.nan
+        # Initialize as nullable object series (prevents pandas FutureWarning on bool assignment)
+        self.df_tracking['is_colocalized_distance'] = pd.Series(
+            pd.NA, index=self.df_tracking.index, dtype='object'
+        )
         
-        # Determine which rows were part of the analysis
+        # Evaluate ALL cells for the selected channel pair (display filters by cell_selection, FLOW-10)
         mask_analyzed = self.df_tracking['spot_type'].isin([ch0, ch1])
-        if cell_selection is not None and cell_selection >= 0:
-            mask_analyzed &= (self.df_tracking['cell_id'] == cell_selection)
         
         # For each (cell_id, frame) group in the analyzed subset
         df_analyzed = self.df_tracking[mask_analyzed]
@@ -18385,38 +18749,136 @@ class MicroLiveGUI(QMainWindow):
             is_coloc_ch1 = np.any(dist_matrix <= threshold, axis=0)
             self.df_tracking.loc[idx_ch1, 'is_colocalized_distance'] = is_coloc_ch1
 
+    @staticmethod
+    def _compute_distance_coloc_metrics(df_eval, ch0, ch1):
+        """Compute both trajectory-level (primary) and frame-level reference-channel metrics (FLOW-11)."""
+        if df_eval is None or df_eval.empty:
+            return {
+                'ch0_only': 0,
+                'ch1_only': 0,
+                'coloc': 0,
+                'total': 0,
+                'pct_colocalized': 0.0,
+                'num_ch0_detections': 0,
+                'pct_ch0_detections_coloc': 0.0,
+                'num_ch0_trajectories': 0,
+                'num_coloc_trajectories': 0,
+                'pct_coloc_trajectories': np.nan,
+            }
+        coloc_mask = df_eval['is_colocalized_distance'].astype(bool)
+        ch0_df = df_eval[df_eval['spot_type'] == ch0]
+        ch0_coloc_mask = coloc_mask.loc[ch0_df.index] if not ch0_df.empty else pd.Series(dtype=bool)
+        ch0_only = int((~ch0_coloc_mask).sum())
+        ch1_only = int(((df_eval['spot_type'] == ch1) & ~coloc_mask).sum())
+        coloc = int(ch0_coloc_mask.sum())
+        total = ch0_only + ch1_only + coloc
+        n_ch0_det = ch0_only + coloc
+        pct_frame = (100.0 * coloc / n_ch0_det) if n_ch0_det > 0 else 0.0
+
+        # Trajectory-level reference-channel (ch0) colocalization: >=1 positive frame
+        if ch0_df.empty:
+            n_ch0_traj, n_coloc_traj, pct_traj = 0, 0, np.nan
+        elif 'unique_particle' in ch0_df.columns:
+            grp_any = ch0_coloc_mask.groupby(ch0_df['unique_particle']).any()
+            n_ch0_traj = int(len(grp_any))
+            n_coloc_traj = int(grp_any.sum())
+            pct_traj = (100.0 * n_coloc_traj / n_ch0_traj) if n_ch0_traj > 0 else np.nan
+        elif 'cell_id' in ch0_df.columns and 'particle' in ch0_df.columns:
+            grp_any = ch0_coloc_mask.groupby([ch0_df['cell_id'], ch0_df['particle']]).any()
+            n_ch0_traj = int(len(grp_any))
+            n_coloc_traj = int(grp_any.sum())
+            pct_traj = (100.0 * n_coloc_traj / n_ch0_traj) if n_ch0_traj > 0 else np.nan
+        elif 'particle' in ch0_df.columns:
+            grp_any = ch0_coloc_mask.groupby(ch0_df['particle']).any()
+            n_ch0_traj = int(len(grp_any))
+            n_coloc_traj = int(grp_any.sum())
+            pct_traj = (100.0 * n_coloc_traj / n_ch0_traj) if n_ch0_traj > 0 else np.nan
+        else:
+            n_ch0_traj = int(n_ch0_det)
+            n_coloc_traj = int(coloc)
+            pct_traj = pct_frame if n_ch0_traj > 0 else np.nan
+
+        return {
+            'ch0_only': ch0_only,
+            'ch1_only': ch1_only,
+            'coloc': coloc,
+            'total': total,
+            'pct_colocalized': (100.0 * coloc / total) if total > 0 else 0.0,
+            'num_ch0_detections': n_ch0_det,
+            'pct_ch0_detections_coloc': pct_frame,
+            'num_ch0_trajectories': n_ch0_traj,
+            'num_coloc_trajectories': n_coloc_traj,
+            'pct_coloc_trajectories': pct_traj,
+        }
+
     def _build_distance_colocalization_export_df(self):
-        """Build frame-correct per-cell distance colocalization DataFrame for CSV export."""
+        """Build frame-correct per-cell distance colocalization DataFrame for CSV export.
+
+        Always includes all evaluated cells (FLOW-10) plus POOLED and MEAN rows when >1 cell,
+        reporting both trajectory-level and frame-level reference-channel metrics (FLOW-11).
+        """
         if not hasattr(self, 'distance_coloc_results') or not self.distance_coloc_results:
             return None
         results = self.distance_coloc_results
         ch0 = results['channel_0']
         ch1 = results['channel_1']
-        cell_selection = results.get('cell_selection')
 
         if 'is_colocalized_distance' in self.df_tracking.columns:
             df_eval = self.df_tracking[
                 self.df_tracking['spot_type'].isin([ch0, ch1]) &
                 self.df_tracking['is_colocalized_distance'].notna()
             ].copy()
-            if cell_selection is not None and cell_selection >= 0:
-                df_eval = df_eval[df_eval['cell_id'] == cell_selection]
 
             rows = []
-            for cell_id in sorted(df_eval['cell_id'].unique()):
+            unique_cells = sorted(df_eval['cell_id'].unique()) if 'cell_id' in df_eval.columns else []
+            for cell_id in unique_cells:
                 cell_df = df_eval[df_eval['cell_id'] == cell_id]
-                coloc_mask = cell_df['is_colocalized_distance'].astype(bool)
-                ch0_only = int(((cell_df['spot_type'] == ch0) & ~coloc_mask).sum())
-                ch1_only = int(((cell_df['spot_type'] == ch1) & ~coloc_mask).sum())
-                coloc = int(((cell_df['spot_type'] == ch0) & coloc_mask).sum())
-                total = ch0_only + ch1_only + coloc
+                m = self._compute_distance_coloc_metrics(cell_df, ch0, ch1)
                 rows.append({
                     'cell_id': int(cell_id),
-                    f'num_{ch0}_only': ch0_only,
-                    f'num_{ch1}_only': ch1_only,
-                    'num_colocalized': coloc,
-                    'total': total,
-                    'pct_colocalized': 100 * coloc / total if total > 0 else 0,
+                    f'num_{ch0}_only': m['ch0_only'],
+                    f'num_{ch1}_only': m['ch1_only'],
+                    'num_colocalized': m['coloc'],
+                    'total': m['total'],
+                    'pct_colocalized': m['pct_colocalized'],
+                    'num_ch0_detections': m['num_ch0_detections'],
+                    'pct_ch0_detections_coloc': m['pct_ch0_detections_coloc'],
+                    'num_ch0_trajectories': m['num_ch0_trajectories'],
+                    'num_coloc_trajectories': m['num_coloc_trajectories'],
+                    'pct_coloc_trajectories': m['pct_coloc_trajectories'],
+                })
+
+            if len(unique_cells) > 1:
+                mp = self._compute_distance_coloc_metrics(df_eval, ch0, ch1)
+                rows.append({
+                    'cell_id': 'POOLED',
+                    f'num_{ch0}_only': mp['ch0_only'],
+                    f'num_{ch1}_only': mp['ch1_only'],
+                    'num_colocalized': mp['coloc'],
+                    'total': mp['total'],
+                    'pct_colocalized': mp['pct_colocalized'],
+                    'num_ch0_detections': mp['num_ch0_detections'],
+                    'pct_ch0_detections_coloc': mp['pct_ch0_detections_coloc'],
+                    'num_ch0_trajectories': mp['num_ch0_trajectories'],
+                    'num_coloc_trajectories': mp['num_coloc_trajectories'],
+                    'pct_coloc_trajectories': mp['pct_coloc_trajectories'],
+                })
+                cell_rows_df = pd.DataFrame(rows[:-1])
+                elig_traj = cell_rows_df[cell_rows_df['num_ch0_trajectories'] > 0]['pct_coloc_trajectories']
+                elig_frame = cell_rows_df[cell_rows_df['num_ch0_detections'] > 0]['pct_ch0_detections_coloc']
+                elig_tot = cell_rows_df[cell_rows_df['total'] > 0]['pct_colocalized']
+                rows.append({
+                    'cell_id': 'MEAN',
+                    f'num_{ch0}_only': float(cell_rows_df[f'num_{ch0}_only'].mean()),
+                    f'num_{ch1}_only': float(cell_rows_df[f'num_{ch1}_only'].mean()),
+                    'num_colocalized': float(cell_rows_df['num_colocalized'].mean()),
+                    'total': float(cell_rows_df['total'].mean()),
+                    'pct_colocalized': float(elig_tot.mean()) if not elig_tot.empty else np.nan,
+                    'num_ch0_detections': float(cell_rows_df['num_ch0_detections'].mean()),
+                    'pct_ch0_detections_coloc': float(elig_frame.mean()) if not elig_frame.empty else np.nan,
+                    'num_ch0_trajectories': float(cell_rows_df['num_ch0_trajectories'].mean()),
+                    'num_coloc_trajectories': float(cell_rows_df['num_coloc_trajectories'].mean()),
+                    'pct_coloc_trajectories': float(elig_traj.mean()) if not elig_traj.empty else np.nan,
                 })
             df_export = pd.DataFrame(rows)
         else:
@@ -18504,59 +18966,86 @@ class MicroLiveGUI(QMainWindow):
         
         results = self.distance_coloc_results
         ch0, ch1 = results['channel_0'], results['channel_1']
-        cell_selection = results.get('cell_selection')
+        cell_selection = (
+            self.dist_cell_combo.currentData()
+            if hasattr(self, 'dist_cell_combo') and self.dist_cell_combo.count() > 0
+            else results.get('cell_selection', -1)
+        )
         
-        # Compute frame-correct summary from df_tracking['is_colocalized_distance']
+        # Compute frame-correct & trajectory-level summaries from df_tracking['is_colocalized_distance']
         if 'is_colocalized_distance' in self.df_tracking.columns:
-            df_eval = self.df_tracking[
-                self.df_tracking['spot_type'].isin([ch0, ch1])
+            df_all_eval = self.df_tracking[
+                self.df_tracking['spot_type'].isin([ch0, ch1]) &
+                self.df_tracking['is_colocalized_distance'].notna()
             ].copy()
-            if cell_selection is not None and cell_selection >= 0:
-                df_eval = df_eval[df_eval['cell_id'] == cell_selection]
-            
-            # Only count rows that were evaluated (not NaN)
-            df_eval = df_eval[df_eval['is_colocalized_distance'].notna()]
-            
-            coloc_mask = df_eval['is_colocalized_distance'].astype(bool)
-            total_ch0_only = int(((df_eval['spot_type'] == ch0) & ~coloc_mask).sum())
-            total_ch1_only = int(((df_eval['spot_type'] == ch1) & ~coloc_mask).sum())
-            # Count colocalized pairs (not rows): a colocalized pair flags one ch0 + one ch1 row,
-            # so count only the ch0 side to avoid double-counting.
-            total_coloc = int(((df_eval['spot_type'] == ch0) & coloc_mask).sum())
-            total_unique = total_ch0_only + total_ch1_only + total_coloc
+            df_eval = (
+                df_all_eval[df_all_eval['cell_id'] == cell_selection]
+                if (cell_selection is not None and cell_selection >= 0 and 'cell_id' in df_all_eval.columns)
+                else df_all_eval
+            )
+            m = self._compute_distance_coloc_metrics(df_eval, ch0, ch1)
+            total_coloc = m['coloc']
+            total_ch0_only = m['ch0_only']
+            total_ch1_only = m['ch1_only']
+            total_unique = m['total']
+            n_ch0_det = m['num_ch0_detections']
+            pct_frame = m['pct_ch0_detections_coloc']
+            n_ch0_traj = m['num_ch0_trajectories']
+            n_coloc_traj = m['num_coloc_trajectories']
+            pct_traj = m['pct_coloc_trajectories'] if np.isfinite(m['pct_coloc_trajectories']) else 0.0
         else:
-            # Fallback to engine output if tracking column not yet available
             df_class = results['df_classification']
             total_coloc = int(df_class['num_0_1'].sum())
             total_ch0_only = int(df_class['num_0_only'].sum())
             total_ch1_only = int(df_class['num_1_only'].sum())
             total_unique = total_ch0_only + total_ch1_only + total_coloc
+            n_ch0_det = total_ch0_only + total_coloc
+            pct_frame = 100.0 * total_coloc / n_ch0_det if n_ch0_det > 0 else 0.0
+            n_ch0_traj, n_coloc_traj, pct_traj = n_ch0_det, total_coloc, pct_frame
+            df_all_eval = pd.DataFrame()
         
-        pct_coloc = 100 * total_coloc / total_unique if total_unique > 0 else 0.0
-        pct_ch0_only = 100 * total_ch0_only / total_unique if total_unique > 0 else 0.0
-        pct_ch1_only = 100 * total_ch1_only / total_unique if total_unique > 0 else 0.0
+        if cell_selection == -2 and not df_all_eval.empty and 'cell_id' in df_all_eval.columns:
+            cell_traj_pcts, cell_frame_pcts = [], []
+            for cid in sorted(df_all_eval['cell_id'].unique()):
+                cm = self._compute_distance_coloc_metrics(df_all_eval[df_all_eval['cell_id'] == cid], ch0, ch1)
+                if cm['num_ch0_trajectories'] > 0 and np.isfinite(cm['pct_coloc_trajectories']):
+                    cell_traj_pcts.append(cm['pct_coloc_trajectories'])
+                if cm['num_ch0_detections'] > 0:
+                    cell_frame_pcts.append(cm['pct_ch0_detections_coloc'])
+            t_mean = float(np.mean(cell_traj_pcts)) if cell_traj_pcts else 0.0
+            t_sd = float(np.std(cell_traj_pcts)) if len(cell_traj_pcts) > 1 else 0.0
+            f_mean = float(np.mean(cell_frame_pcts)) if cell_frame_pcts else 0.0
+            f_sd = float(np.std(cell_frame_pcts)) if len(cell_frame_pcts) > 1 else 0.0
+            self.dist_results_label.setText(
+                f"Per-cell avg (n={len(cell_traj_pcts)})  |  "
+                f"Trajectories (Ch{ch0}): {t_mean:.1f}±{t_sd:.1f}%  |  "
+                f"Frames (Ch{ch0}): {f_mean:.1f}±{f_sd:.1f}%"
+            )
+        elif total_unique == 0:
+            self.dist_results_label.setText(
+                f"Trajectories (Ch{ch0}): 0/0 (0.0%)  |  Frames (Ch{ch0}): 0/0 (0.0%)  |  "
+                f"Ch{ch0} only: 0  |  Ch{ch1} only: 0"
+            )
+        else:
+            self.dist_results_label.setText(
+                f"Trajectories (Ch{ch0}): {n_coloc_traj}/{n_ch0_traj} ({pct_traj:.1f}%)  |  "
+                f"Frames (Ch{ch0}): {total_coloc}/{n_ch0_det} ({pct_frame:.1f}%)  |  "
+                f"Ch{ch0} only: {total_ch0_only}  |  Ch{ch1} only: {total_ch1_only}"
+            )
         
-        # Update summary label
-        self.dist_results_label.setText(
-            f"Colocalized: {total_coloc}/{total_unique} ({pct_coloc:.1f}%)  |  "
-            f"Ch{ch0} only: {total_ch0_only} ({pct_ch0_only:.1f}%)  |  "
-            f"Ch{ch1} only: {total_ch1_only} ({pct_ch1_only:.1f}%)"
-        )
-        
-        # Update per-cell table from frame-correct tracking data
+        # Update per-cell table across ALL evaluated cells (FLOW-10)
         self._update_distance_percell_table(ch0, ch1, cell_selection)
         
         # Draw overlay visualization
         self._draw_distance_overlay()
 
     def _update_distance_percell_table(self, ch0, ch1, cell_selection=None):
-        """Update the per-cell results table from frame-correct tracking data."""
+        """Update the per-cell results table across all evaluated cells (FLOW-10/FLOW-11)."""
         if not hasattr(self, 'dist_percell_table'):
             return
         
-        # Build table from df_tracking['is_colocalized_distance'] (frame-aware)
-        lines = [f"{'Cell':>6} | {'Ch'+str(ch0)+' Only':>10} | {'Ch'+str(ch1)+' Only':>10} | {'Colocalized':>11} | {'Total':>6} | {'% Coloc':>8}"]
-        lines.append("-" * 70)
+        lines = [f"{'Cell':>6} | {'Ch'+str(ch0)+' Only':>9} | {'Ch'+str(ch1)+' Only':>9} | {'Traj %':>8} | {'Frame %':>8}"]
+        lines.append("-" * 52)
         
         if 'is_colocalized_distance' not in self.df_tracking.columns:
             lines.append("  (no frame-aware data available)")
@@ -18567,19 +19056,11 @@ class MicroLiveGUI(QMainWindow):
             self.df_tracking['spot_type'].isin([ch0, ch1]) &
             self.df_tracking['is_colocalized_distance'].notna()
         ].copy()
-        if cell_selection is not None and cell_selection >= 0:
-            df_eval = df_eval[df_eval['cell_id'] == cell_selection]
         
-        for cell_id in sorted(df_eval['cell_id'].unique()):
-            cell_df = df_eval[df_eval['cell_id'] == cell_id]
-            coloc_mask = cell_df['is_colocalized_distance'].astype(bool)
-            ch0_only = int(((cell_df['spot_type'] == ch0) & ~coloc_mask).sum())
-            ch1_only = int(((cell_df['spot_type'] == ch1) & ~coloc_mask).sum())
-            # Count colocalized pairs (ch0 side only) to match summary semantics
-            coloc = int(((cell_df['spot_type'] == ch0) & coloc_mask).sum())
-            total = ch0_only + ch1_only + coloc
-            pct = 100 * coloc / total if total > 0 else 0
-            lines.append(f"{int(cell_id):>6} | {ch0_only:>10} | {ch1_only:>10} | {coloc:>11} | {total:>6} | {pct:>7.1f}%")
+        for cell_id in sorted(df_eval['cell_id'].unique()) if 'cell_id' in df_eval.columns else []:
+            cm = self._compute_distance_coloc_metrics(df_eval[df_eval['cell_id'] == cell_id], ch0, ch1)
+            t_str = f"{cm['pct_coloc_trajectories']:>7.1f}%" if np.isfinite(cm['pct_coloc_trajectories']) else "    N/A"
+            lines.append(f"{int(cell_id):>6} | {cm['ch0_only']:>9} | {cm['ch1_only']:>9} | {t_str} | {cm['pct_ch0_detections_coloc']:>7.1f}%")
         
         self.dist_percell_table.setText("\n".join(lines))
 
@@ -19193,9 +19674,12 @@ class MicroLiveGUI(QMainWindow):
             self._verify_distance_sort_indices = sorted_indices
             self._verify_distance_sorted = True
             
-            # Apply sort to particle/cell IDs (guard against padded indices past unique_particles)
+            # Apply sort to particle/cell IDs and auto flags (guard against padded indices)
             self._verify_distance_particle_ids = [
                 unique_particles[i] for i in sorted_indices if i < len(unique_particles)
+            ]
+            self._verify_distance_auto_flags = [
+                bool(flag_vector[i]) for i in sorted_indices if i < len(unique_particles)
             ]
             dist_cell_map = {}
             for pid in unique_particles:
@@ -19206,6 +19690,7 @@ class MicroLiveGUI(QMainWindow):
             self._verify_distance_sorted = False
             self._verify_distance_sort_indices = None
             self._verify_distance_particle_ids = list(unique_particles[:num_spots])
+            self._verify_distance_auto_flags = [bool(f) for f in flag_vector[:len(self._verify_distance_particle_ids)]]
             dist_cell_map = {}
             for pid in unique_particles[:num_spots]:
                 cid = df_ch0_copy[df_ch0_copy[particle_col] == pid]['cell_id'].iloc[0] if 'cell_id' in df_ch0_copy.columns else 0
@@ -19279,6 +19764,9 @@ class MicroLiveGUI(QMainWindow):
                 'spot_index': range(total),
                 'colocalized_manual': flags,
             })
+            dist_auto = getattr(self, '_verify_distance_auto_flags', None)
+            if dist_auto is not None and len(dist_auto) == total:
+                df.insert(1, 'colocalized_auto', [bool(x) for x in dist_auto])
             
             # Add particle provenance if available
             dist_pids = getattr(self, '_verify_distance_particle_ids', None)
@@ -19952,9 +20440,9 @@ class MicroLiveGUI(QMainWindow):
         if show_3d_profile:
             gs3 = gs[0, 2].subgridspec(C, 1, hspace=0.35)
             axes_3d = [fig.add_subplot(gs3[i, 0], projection='3d') for i in range(C)]        
-        # remove background if requested
+        # remove background if requested (uses frame-aware active_mask, FLOW-13)
         if hasattr(self, 'checkbox_remove_bg') and self.checkbox_remove_bg.isChecked():
-            seg_mask = getattr(self, 'segmentation_mask', None)
+            seg_mask = self.active_mask
             if seg_mask is not None:
                 mask_2d = (seg_mask > 0)
                 # If main_img is single‐channel (2D) and mask matches:
@@ -20516,6 +21004,13 @@ class MicroLiveGUI(QMainWindow):
             active_errors.append(f"{label}: {exc}")
 
     def _run_export_selected_rows(self, row_count, results_folder, failed_exports):
+        cellpose_export_checked = False
+        for r_idx in range(row_count):
+            it = self.export_table.item(r_idx, 0)
+            if it is not None and it.text() == "Export Cellpose Masks":
+                cb = self._export_checkbox_from_cell(self.export_table.cellWidget(r_idx, 1))
+                cellpose_export_checked = bool(cb is not None and cb.isChecked())
+                break
         for row in range(row_count):
             label_item = self.export_table.item(row, 0)
             if label_item is None:
@@ -20544,6 +21039,16 @@ class MicroLiveGUI(QMainWindow):
                     self._export_segmentation_image(out_path)
 
                 elif label_text == "Export Mask as TIF":
+                    # Avoid writing a duplicate mask_*.tif when Cellpose Masks are also exported (FLOW-14)
+                    if (
+                        cellpose_export_checked
+                        and getattr(self, '_active_mask_source', None) == 'cellpose'
+                        and (
+                            getattr(self, 'cellpose_masks_cyto', None) is not None
+                            or getattr(self, 'cellpose_masks_nuc', None) is not None
+                        )
+                    ):
+                        continue
                     default_filename = self.get_default_export_filename(prefix="mask", extension="tif")
                     out_path = results_folder / default_filename
                     self._export_mask_as_tiff(out_path)
@@ -20945,11 +21450,42 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             print(f"Failed to export photobleaching image: {e}")
 
+    def _apply_manual_distance_verification_to_tracking(self):
+        """Write Verify Distance decisions to nullable 'is_colocalized_distance_manual'.
+
+        Strictly non-destructive: leaves automated 'is_colocalized_distance' (frame-level)
+        and automated distance_colocalization_data_*.csv untouched (FLOW-12).
+        """
+        checkboxes = getattr(self, 'verify_distance_checkboxes', None)
+        pids = getattr(self, '_verify_distance_particle_ids', None)
+        dist_res = getattr(self, 'distance_coloc_results', None)
+        if not checkboxes or not pids or not dist_res or self.df_tracking.empty:
+            return
+        if len(checkboxes) != len(pids):
+            logging.warning(
+                "Verify Distance checkboxes (%d) != particle_ids (%d). Skipping manual column update.",
+                len(checkboxes),
+                len(pids),
+            )
+            return
+        ch0 = dist_res.get('channel_0', 0)
+        pcol = 'unique_particle' if 'unique_particle' in self.df_tracking.columns else 'particle'
+        if pcol not in self.df_tracking.columns:
+            return
+        manual_col = pd.Series(pd.NA, index=self.df_tracking.index, dtype='object')
+        pid_to_flag = {pid: bool(chk.isChecked()) for pid, chk in zip(pids, checkboxes)}
+        ch0_mask = (self.df_tracking['spot_type'] == ch0) if 'spot_type' in self.df_tracking.columns else pd.Series(True, index=self.df_tracking.index)
+        mapped = self.df_tracking.loc[ch0_mask, pcol].map(pid_to_flag)
+        valid_idx = mapped.dropna().index
+        manual_col.loc[valid_idx] = mapped.loc[valid_idx].astype(bool)
+        self.df_tracking['is_colocalized_distance_manual'] = manual_col
+
     def _export_tracking_data(self, file_path):
-        if self.df_tracking.empty:
+        if not getattr(self, 'has_tracked', False) or self.df_tracking.empty:
             return
         try:
             self._apply_manual_verification_to_tracking()  # §5.8: manual override at export
+            self._apply_manual_distance_verification_to_tracking()  # FLOW-12: non-destructive manual column
             self.df_tracking.to_csv(file_path, index=False)
         except Exception as e:
             self._record_export_error("Export Tracking Data", e)
@@ -21226,6 +21762,8 @@ class MicroLiveGUI(QMainWindow):
             channels_spots=self.channels_spots,
             channels_cytosol=self.channels_cytosol,
             channels_nucleus=self.channels_nucleus,
+            _cyto_mask_provenance=getattr(self, '_cyto_mask_provenance', None),
+            _nuc_mask_provenance=getattr(self, '_nuc_mask_provenance', None),
             
             # Registration Parameters
             registered_image=self.registered_image,
@@ -21320,6 +21858,13 @@ class MicroLiveGUI(QMainWindow):
             
             # Updated ML Params (Values)
             use_ml_checkbox=is_ml,
+            colocalization_results=getattr(self, 'colocalization_results', None),
+            df_colocalization=getattr(self, 'df_colocalization', None),
+            df_manual_colocalization=getattr(self, 'df_manual_colocalization', None),
+            _n_verify_visual=len(getattr(self, 'verify_visual_checkboxes', None) or []),
+            _n_verify_visual_pos=sum(1 for c in (getattr(self, 'verify_visual_checkboxes', None) or []) if c.isChecked()),
+            _n_verify_distance=len(getattr(self, 'verify_distance_checkboxes', None) or []),
+            _n_verify_distance_pos=sum(1 for c in (getattr(self, 'verify_distance_checkboxes', None) or []) if c.isChecked()),
             ml_threshold_input=ml_thresh,
             
             link_using_3d_coordinates=self.link_using_3d_coordinates,
@@ -21617,8 +22162,8 @@ class MicroLiveGUI(QMainWindow):
         )
 
     def export_tracking_data(self):
-        if self.df_tracking.empty:
-            QMessageBox.warning(self, "No Data", "No tracking data available to export.")
+        if not getattr(self, 'has_tracked', False) or self.df_tracking.empty:
+            QMessageBox.warning(self, "No Data", "No completed tracking or full-movie detection data available to export.")
             return
         default_filename = self.get_default_export_filename(prefix="tracking", extension="csv")
         options = QFileDialog.Options()
@@ -21645,6 +22190,7 @@ class MicroLiveGUI(QMainWindow):
                     return
             try:
                 self._apply_manual_verification_to_tracking()  # §5.8: manual override at export
+                self._apply_manual_distance_verification_to_tracking()  # FLOW-12: non-destructive manual column
                 self.df_tracking.to_csv(file_path, index=False)
                 QMessageBox.information(self, "Success", f"Tracking data exported successfully to:\n{file_path}")
             except Exception as e:
