@@ -256,6 +256,20 @@ class ParticleDetectionCNN(nn.Module):
         return torch.sigmoid(self.forward_logits(x, d4_average=True))
 
 
+def _list_labeled_crop_paths(image_dir):
+    """Return sorted PNG crop paths and binary labels (0 for 'no_particle', else 1)."""
+    crop_dir = Path(image_dir)
+    all_images = sorted(
+        str(p)
+        for p in crop_dir.iterdir()
+        if p.is_file() and p.suffix.lower() == ".png"
+    )
+    if not all_images:
+        raise FileNotFoundError(f"No PNG crops found in '{crop_dir}'.")
+    all_labels = [0 if "no_particle" in Path(p).name else 1 for p in all_images]
+    return all_images, all_labels
+
+
 class ParticleDataset(Dataset):
     """Deterministic stratified PyTorch Dataset for labeled spot crops."""
 
@@ -273,14 +287,7 @@ class ParticleDataset(Dataset):
         self.subset = subset
         self._rng = np.random.default_rng(seed + int(fold))
 
-        all_images = sorted(
-            str(p)
-            for p in Path(self.images_dir).iterdir()
-            if p.is_file() and p.suffix.lower() == ".png"
-        )
-        if not all_images:
-            raise FileNotFoundError(f"No PNG crops found in '{self.images_dir}'.")
-        all_labels = [0 if "no_particle" in Path(p).name else 1 for p in all_images]
+        all_images, all_labels = _list_labeled_crop_paths(self.images_dir)
 
         if subset == "all":
             self.images = all_images
@@ -361,17 +368,8 @@ def run_network(
     are attached to `model.oof_evaluation`.
     """
     image_dir = Path(image_dir)
-    files = sorted(
-        str(p)
-        for p in image_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".png"
-    )
-    if not files:
-        raise FileNotFoundError(f"No PNG training crops found in '{image_dir}'.")
-
-    labels = np.array(
-        [0 if "no_particle" in Path(p).name else 1 for p in files], dtype=np.int64
-    )
+    files, raw_labels = _list_labeled_crop_paths(image_dir)
+    labels = np.array(raw_labels, dtype=np.int64)
     crops = []
     for p in files:
         with Image.open(p) as im:

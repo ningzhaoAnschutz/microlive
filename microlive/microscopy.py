@@ -489,10 +489,10 @@ class ReadLif(_BioImageSceneReader):
             except Exception:
                 xml_root = None
         # scene list + pixel sizes + channel names
-        images   = self._aics if self.lazy else BioImage(str(self.path))
+        images   = self._aics
         scenes   = list(images.scenes)        
         pixel_Z  = abs(images.physical_pixel_sizes.Z or 0)
-        pixel_XY = abs(images.physical_pixel_sizes.Y or 0)
+        pixel_XY = abs(images.physical_pixel_sizes.Y or images.physical_pixel_sizes.X or 0)
         ch_names = list(images.channel_names)
         # prepare outputs
         list_images       = []
@@ -715,10 +715,10 @@ class ReadCzi(_BioImageSceneReader):
         bit_depth = self._extract_bit_depth(czi_meta)
 
         # Scene list + pixel sizes + channel names (same API as ReadLif)
-        images   = self._aics if self.lazy else BioImage(str(self.path))
+        images   = self._aics
         scenes   = list(images.scenes)
         pixel_Z  = abs(images.physical_pixel_sizes.Z or 0)
-        pixel_XY = abs(images.physical_pixel_sizes.Y or 0)
+        pixel_XY = abs(images.physical_pixel_sizes.Y or images.physical_pixel_sizes.X or 0)
         ch_names = list(images.channel_names)
 
         # Prepare outputs
@@ -1980,6 +1980,28 @@ class Photobleaching:
             self.user_provided_mask = False
         self.min_intensity_threshold = min_intensity_threshold
     
+    def _build_roi_mask(self):
+        """Construct and cache the 2D boolean ROI mask according to self.mode."""
+        h, w = self.image_TZYXC.shape[2], self.image_TZYXC.shape[3]
+        if self.mode == 'use_circular_region':
+            if self.user_provided_mask and self.mask_YX.any():
+                cy, cx = np.mean(np.argwhere(self.mask_YX), axis=0).astype(int)
+            else:
+                cy, cx = h // 2, w // 2
+            Y_grid, X_grid = np.ogrid[:h, :w]
+            dist = np.sqrt((X_grid - cx) ** 2 + (Y_grid - cy) ** 2)
+            mask = dist <= self.radius
+        elif self.mode == 'inside_cell':
+            mask = self.mask_YX
+        elif self.mode == 'outside_cell':
+            mask = ~self.mask_YX
+        elif self.mode == 'entire_image':
+            mask = np.ones((h, w), dtype=bool)
+        else:
+            raise ValueError(f"Unsupported photobleaching mode: {self.mode!r}")
+        self.mask = mask
+        return mask
+
     def calculate_photobleaching(self):
         """Fit exponential decay model to mean intensities per channel.
         
@@ -1994,30 +2016,7 @@ class Photobleaching:
         Side Effects:
             Sets self.mean_intensities [T, C] and self.err_intensities [T, C].
         """
-        def create_circular_mask(h, w, center=None, radius=None):
-            if center is None:
-                center = (w // 2, h // 2)
-            if radius is None:
-                radius = min(center[0], center[1], w - center[0], h - center[1])
-            Y, X = np.ogrid[:h, :w]
-            dist = np.sqrt((X - center[0]) ** 2 + (Y - center[1]) ** 2)
-            return dist <= radius
-        h, w = self.image_TZYXC.shape[2], self.image_TZYXC.shape[3]
-        if self.mode == 'use_circular_region':
-            if self.user_provided_mask and self.mask_YX.any():
-                indices = np.argwhere(self.mask_YX)
-                cy, cx = indices.mean(axis=0)
-                cy, cx = int(cy), int(cx)
-            else:
-                cy, cx = h // 2, w // 2
-            mask = create_circular_mask(h, w, (cx, cy), self.radius)
-        elif self.mode == 'inside_cell':
-            mask = self.mask_YX
-        elif self.mode == 'outside_cell':
-            mask = ~self.mask_YX
-        elif self.mode == 'entire_image': 
-            mask = np.ones((h, w), dtype=bool)
-        self.mask = mask
+        mask = self._build_roi_mask()
         T, Z, Y, X, C = self.image_TZYXC.shape
         mean_intensities = np.zeros((T, C), dtype=np.float64)
         err_intensities = np.zeros((T, C), dtype=np.float64)
@@ -2114,12 +2113,7 @@ class Photobleaching:
                 ax.set_title(f"Exponential Fit ch={ch}\nI0={I0_fit:.2f}, k={k_fit:.4f}")
                 ax.legend()
             plt.tight_layout()
-            #if self.plot_name is not None:
-            #    plt.savefig(self.plot_name)
-            if self.show_plot:
-                plt.show()
-            else:
-                plt.close()
+            plt.show()
         return params
 
     def apply_photobleaching_correction(self):
@@ -2147,26 +2141,16 @@ class Photobleaching:
         if params is not None:
             try:
                 params = list(params)
-            except Exception:
+            except Exception as exc:
+                logging.warning(
+                    "Photobleaching: Ignoring malformed precalculated_list_decay_rates (%r): %s",
+                    params, exc,
+                )
                 params = []
         
         # Ensure mask exists
         if not hasattr(self, 'mask'):
-            h, w = self.image_TZYXC.shape[2], self.image_TZYXC.shape[3]
-            if self.mode == 'use_circular_region':
-                if self.user_provided_mask and self.mask_YX.any():
-                    cy, cx = np.mean(np.argwhere(self.mask_YX), axis=0).astype(int)
-                else:
-                    cy, cx = h // 2, w // 2
-                Y_grid, X_grid = np.ogrid[:h, :w]
-                dist = np.sqrt((X_grid - cx) ** 2 + (Y_grid - cy) ** 2)
-                self.mask = dist <= self.radius
-            elif self.mode == 'inside_cell':
-                self.mask = self.mask_YX
-            elif self.mode == 'outside_cell':
-                self.mask = ~self.mask_YX
-            elif self.mode == 'entire_image':
-                self.mask = np.ones((h, w), dtype=bool)
+            self._build_roi_mask()
         
         # Pre-compute correction factors for each channel
         correction_factors_per_ch = {}
@@ -2249,7 +2233,11 @@ class Photobleaching:
                     if np.isfinite(k_candidate) and np.isfinite(I0_candidate) and I0_candidate > 0:
                         k_fit = max(k_candidate, 0.0)
                         I0_fit = I0_candidate
-                except Exception:
+                except Exception as exc:
+                    logging.warning(
+                        "Photobleaching: Ignoring malformed decay rate entry for ch=%d (%r): %s",
+                        ch, params[2 * ch:2 * (ch + 1)], exc,
+                    )
                     k_fit = None
                     I0_fit = None
 
@@ -3628,69 +3616,11 @@ class CellSegmentation():
             if self.image.shape[0] ==1:
                 max_image = self.image[0,:,:,:]
             else:
-                center_slice = self.number_z_slices//2
-                max_image = np.max(self.image[:,:,:,:],axis=0)    # taking the mean value
+                max_image = np.max(self.image[:,:,:,:],axis=0)    # maximum intensity projection
                 max_image = RemoveExtrema(max_image,min_percentile=1, max_percentile=98).remove_outliers() 
         else:
             max_image = self.image # [YXC] 
             max_image = RemoveExtrema(max_image,min_percentile=1, max_percentile=98).remove_outliers() 
-        # Function to calculate the approximated radius in a mask
-        def approximated_radius(masks,diameter=100):
-            n_masks = np.max(masks)
-            if n_masks > 1: # detecting if more than 1 mask are detected per cell
-                size_mask = []
-                for nm in range (1, n_masks+1): # iterating for each mask in a given cell. The mask has values from 0 for background, to int n, where n is the number of detected masks.
-                    approximated_radius = np.sqrt(np.sum(masks == nm)/np.pi)  # a=  pi r2
-                    size_mask.append(approximated_radius) # creating a list with the size of each mask
-                array_radii =np.array(size_mask)
-            else:
-                array_radii = np.sqrt(np.sum(masks == 1)/np.pi)
-            if np.any(array_radii > diameter*1.5) |  np.any(array_radii < 10):
-                masks_radii = 0
-            else:
-                masks_radii= np.prod (array_radii)
-            return masks_radii
-        def metric_paired_masks(masks_complete_cells,masks_nuclei):
-            median_radii_complete_cells_complete_cells = approximated_radius(masks_complete_cells,diameter=self.diameter_cytosol)
-            median_radii_nuclei = approximated_radius(masks_nuclei,diameter=self.diameter_nucleus)
-            return  median_radii_nuclei * median_radii_complete_cells_complete_cells
-        
-        def metric_max_cells_and_area(masks, mode='max_cells_and_area'):
-            """
-            Calculates a metric based on the masks to optimize cell segmentation.
-
-            Parameters:
-            - masks: numpy array containing the segmented masks.
-            - mode: str, optional
-                - 'max_cells': Maximizes the number of cells detected.
-                - 'max_area': Maximizes the area of the largest cell.
-                - 'max_cells_and_area': Maximizes both the number of cells and their average area.
-
-            Returns:
-            - metric: int or float representing the calculated metric.
-            """
-            n_masks = np.max(masks)
-            if n_masks >= 1:
-                size_masks = []
-                for nm in range(1, n_masks + 1):
-                    # Calculate the area of each mask
-                    area = np.sum(masks == nm)
-                    size_masks.append(area)
-                size_masks_array = np.array(size_masks)
-                total_area = np.sum(size_masks_array)
-                mean_area = np.mean(size_masks_array)
-                max_area = np.max(size_masks_array)
-                if mode == 'max_cells':
-                    metric = n_masks
-                elif mode == 'max_area':
-                    metric = max_area
-                elif mode == 'max_cells_and_area':
-                    metric = n_masks * mean_area
-                else:
-                    raise ValueError("Invalid mode. Choose 'max_cells', 'max_area', or 'max_cells_and_area'.")
-            else:
-                metric = 0
-            return metric
         # Function to find masks
         def function_to_find_masks (image, diameter_cytosol=None,diameter_nucleus=None): 
             if diameter_cytosol is None:
@@ -3766,13 +3696,13 @@ class CellSegmentation():
                     test_image_optimization = np.max(self.image[slice_range, :, :, :], axis=0)
                     test_image_optimization = RemoveExtrema(test_image_optimization, min_percentile=self.MIN_PERCENTILE, max_percentile=self.MAX_PERCENTILE).remove_outliers()
                     masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei = function_to_find_masks(test_image_optimization)
-                    metric = metric_max_cells_and_area(masks_complete_cells, mode=self.selection_metric_for_zslice)
+                    metric = Utilities().metric_max_cells_and_area(masks_complete_cells, mode=self.selection_metric_for_zslice)
                     return masks_complete_cells, masks_nuclei, masks_cytosol_no_nuclei, metric
                 # Process the maximum projection of all slices first
                 test_image_optimization = np.max(self.image[:, :, :, :], axis=0)
                 test_image_optimization = RemoveExtrema(test_image_optimization, min_percentile=self.MIN_PERCENTILE, max_percentile=self.MAX_PERCENTILE).remove_outliers()
                 masks_complete_cells_max, masks_nuclei_max, masks_cytosol_no_nuclei_max = function_to_find_masks(test_image_optimization)
-                metric_max = metric_max_cells_and_area(masks_complete_cells_max, mode=self.selection_metric_for_zslice)
+                metric_max = Utilities().metric_max_cells_and_area(masks_complete_cells_max, mode=self.selection_metric_for_zslice)
                 # Store the result from the maximum projection
                 list_masks_complete_cells.append(masks_complete_cells_max)
                 list_masks_nuclei.append(masks_nuclei_max)
@@ -3838,9 +3768,8 @@ class CellSegmentation():
             else:
                 raise ValueError("Error: No nucleus or cytosol channels were selected. ")      
         elif (self.optimization_segmentation_method == 'center_slice') and (len(self.image.shape) > 3) and (self.image.shape[0]>1):
-            # Optimization based on selecting a z-slice to find the maximum number of index_paired_masks. 
+            # Optimization based on selecting the center z-slice.
             center_slice = self.number_z_slices//2
-            num_slices_range = np.min( (5,center_slice-1))  # range to consider above and below a selected z-slice
             # Optimization based on slice
             test_image_optimization = self.image[center_slice,:,:,:] 
             test_image_optimization = RemoveExtrema(test_image_optimization,min_percentile=self.MIN_PERCENTILE, max_percentile=self.MAX_PERCENTILE).remove_outliers()  
@@ -3862,10 +3791,8 @@ class CellSegmentation():
                     list_masks_complete_cells.append(masks_complete_cells)
                     list_masks_nuclei.append(masks_nuclei)
                     list_masks_cytosol_no_nuclei.append(masks_cytosol_no_nuclei)  
-                    #metric = Utilities().metric_max_cells_and_area(masks_complete_cells)
                     metric = Utilities().metric_max_cells_and_area(masks_complete_cells, mode=self.selection_metric_for_zslice)
                     array_number_paired_masks[idx] = metric
-                #selected_threshold = list_sigmas[np.argmax(array_number_paired_masks)]
                 selected_index = np.argmax(array_number_paired_masks)
                 masks_complete_cells = list_masks_complete_cells[selected_index]
                 masks_nuclei = list_masks_nuclei [selected_index]
@@ -3968,6 +3895,66 @@ class ManualSegmentation():
 # 5. SPOT DETECTION, PSF INTENSITY & PARTICLE TRACKING
 # =============================================================================
 
+def _sanitize_spot_detection_image(image):
+    """Preserve Big-FISH-supported native dtypes and replace NaN/Inf in floating arrays."""
+    arr = np.asarray(image)
+    if arr.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
+        arr = arr.astype(np.float32)
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        finite_vals = arr[np.isfinite(arr)]
+        fill = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
+        arr = arr.copy()
+        arr[np.isnan(arr)] = fill
+        if finite_vals.size > 0:
+            arr[np.isposinf(arr)] = float(np.max(finite_vals))
+            arr[np.isneginf(arr)] = float(np.min(finite_vals))
+        else:
+            arr[~np.isfinite(arr)] = 0.0
+    return arr
+
+
+def _validate_list_voxels(list_voxels, use_maximum_projection, default_voxels=None):
+    """Validate and normalize [voxel_z_nm, voxel_yx_nm] to positive finite floats."""
+    if list_voxels is None:
+        list_voxels = [500, 160] if default_voxels is None else list(default_voxels)
+    if len(list_voxels) < 2:
+        raise ValueError(f"list_voxels must have [voxel_z_nm, voxel_yx_nm], got {list_voxels!r}.")
+    voxel_yx_raw = list_voxels[1]
+    if voxel_yx_raw is None or not np.isfinite(float(voxel_yx_raw)) or float(voxel_yx_raw) <= 0:
+        raise ValueError(f"voxel_size_yx must be finite and > 0, got {voxel_yx_raw!r}.")
+    voxel_yx_val = float(voxel_yx_raw)
+    voxel_z_raw = list_voxels[0]
+    if use_maximum_projection:
+        voxel_z_val = (
+            float(voxel_z_raw)
+            if (voxel_z_raw is not None and np.isfinite(float(voxel_z_raw)) and float(voxel_z_raw) > 0)
+            else voxel_yx_val
+        )
+    else:
+        if voxel_z_raw is None or not np.isfinite(float(voxel_z_raw)) or float(voxel_z_raw) <= 0:
+            raise ValueError(f"voxel_size_z must be finite and > 0 in 3D mode, got {voxel_z_raw!r}.")
+        voxel_z_val = float(voxel_z_raw)
+    return [voxel_z_val, voxel_yx_val]
+
+
+def _normalize_channel_thresholds(values, n_channels):
+    """Normalize a scalar or sequence threshold specification to length n_channels."""
+    if isinstance(values, (list, tuple, np.ndarray)):
+        out = list(values)
+    else:
+        out = [values]
+    if len(out) == 0:
+        return [None] * n_channels
+    if len(out) == 1 and n_channels > 1:
+        return out * n_channels
+    if len(out) < n_channels:
+        out.extend([out[-1]] * (n_channels - len(out)))
+        return out
+    if len(out) > n_channels:
+        return out[:n_channels]
+    return out
+
+
 class AutoThreshold:
     """Automatically determine optimal spot detection threshold.
 
@@ -4011,20 +3998,7 @@ class AutoThreshold:
                  yx_spot_size_in_px=5, z_spot_size_in_px=2, use_3d=None,
                  mask=None):
         # Preserve Big-FISH-supported native dtypes so AutoThreshold matches detector behavior
-        arr = np.asarray(image)
-        if arr.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
-            arr = arr.astype(np.float32)
-        if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
-            finite_vals = arr[np.isfinite(arr)]
-            fill = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
-            arr = arr.copy()
-            arr[np.isnan(arr)] = fill
-            if finite_vals.size > 0:
-                arr[np.isposinf(arr)] = float(np.max(finite_vals))
-                arr[np.isneginf(arr)] = float(np.min(finite_vals))
-            else:
-                arr[~np.isfinite(arr)] = 0.0
-        self.image = arr
+        self.image = _sanitize_spot_detection_image(image)
         self.voxel_size_yx = voxel_size_yx
         self.voxel_size_z = voxel_size_z
         self.yx_spot_size_in_px = yx_spot_size_in_px
@@ -4351,19 +4325,7 @@ class TrackPyDetection:
                  display_spots_on_multiple_z_planes=False, use_max_projection=True,
                  threshold_for_spot_detection=None, save_files=False, reference_threshold=None,
                  mask=None):
-        image = np.asarray(image)
-        if image.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
-            image = image.astype(np.float32)
-        if np.issubdtype(image.dtype, np.floating) and not np.all(np.isfinite(image)):
-            finite_vals = image[np.isfinite(image)]
-            fill = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
-            image = image.copy()
-            image[np.isnan(image)] = fill
-            if finite_vals.size > 0:
-                image[np.isposinf(image)] = float(np.max(finite_vals))
-                image[np.isneginf(image)] = float(np.min(finite_vals))
-            else:
-                image[~np.isfinite(image)] = 0.0
+        image = _sanitize_spot_detection_image(image)
         if len(image.shape) < 4:
             image = np.expand_dims(image, axis=0)  # Add Z dimension if missing
         self.image = image
@@ -4533,19 +4495,7 @@ class BigFISH():
     """
     
     def __init__(self,image, channels_spots , voxel_size_z = 300,voxel_size_yx = 103, cluster_radius_nm = 350,yx_spot_size_in_px=5, z_spot_size_in_px=2, show_plot =False,image_name=None,save_all_images=False,display_spots_on_multiple_z_planes=False,use_log_filter_for_spot_detection=True,threshold_for_spot_detection=None,save_files=False, decompose_alpha=0.3, decompose_beta=2, decompose_gamma=5, decompose_dense_regions=False, min_spots_per_cluster=2, reference_threshold=None, mask=None):
-        image = np.asarray(image)
-        if image.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
-            image = image.astype(np.float32)
-        if np.issubdtype(image.dtype, np.floating) and not np.all(np.isfinite(image)):
-            finite_vals = image[np.isfinite(image)]
-            fill = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
-            image = image.copy()
-            image[np.isnan(image)] = fill
-            if finite_vals.size > 0:
-                image[np.isposinf(image)] = float(np.max(finite_vals))
-                image[np.isneginf(image)] = float(np.min(finite_vals))
-            else:
-                image[~np.isfinite(image)] = 0.0
+        image = _sanitize_spot_detection_image(image)
         if len(image.shape)<4:
             image= np.expand_dims(image,axis =0)
         self.image = image
@@ -4555,7 +4505,6 @@ class BigFISH():
         self.yx_spot_size_in_px = yx_spot_size_in_px
         self.z_spot_size_in_px = z_spot_size_in_px
         self.cluster_radius_nm = cluster_radius_nm
-        self.minimum_spots_cluster = 1 #minimum_spots_cluster is set to one to detect all spots as clusters and then 
         self.show_plot = show_plot
         self.image_name=image_name
         self.save_all_images = save_all_images                                  # Displays all the z-planes
@@ -4650,10 +4599,9 @@ class BigFISH():
         spots, _ = detection.spots_thresholding(rna_filtered, mask, threshold, remove_duplicate=True)
         
         # Decomposing dense regions
-        decompose_successful = False
         if self.decompose_dense_regions == True and len(spots) > 0:
             try:
-                spots_post_decomposition, dense_regions, reference_spot = detection.decompose_dense(
+                spots_post_decomposition, _, _ = detection.decompose_dense(
                     image=rna, 
                     spots=spots, 
                     voxel_size=(self.voxel_size_z, self.voxel_size_yx, self.voxel_size_yx), 
@@ -4661,11 +4609,9 @@ class BigFISH():
                     alpha=self.decompose_alpha,
                     beta=self.decompose_beta,
                     gamma=self.decompose_gamma)
-                decompose_successful = True
-            except Exception as e:
+            except Exception:
                 # decompose_dense failed - keep original spots
                 spots_post_decomposition = spots
-                decompose_successful = False
         else:
             spots_post_decomposition = spots
             
@@ -4824,28 +4770,9 @@ class SpotDetection():
                 use_log_filter_for_spot_detection=True,threshold_for_spot_detection=None,save_files=True,yx_spot_size_in_px=None, z_spot_size_in_px=None, 
                 use_trackpy=False,use_maximum_projection=False,calculate_intensity=True,use_fixed_size_for_intensity_calculation=True, fast_gaussian_fit=False, reference_threshold=None, snr_method='disk_doughnut',
                 decompose_dense_regions=False, decompose_alpha=0.3, decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2):
-        if list_voxels is None:
-            list_voxels = [500, 160]
-        if len(list_voxels) < 2:
-            raise ValueError(f"list_voxels must have [voxel_z_nm, voxel_yx_nm], got {list_voxels!r}.")
         yx_spot_size_in_px = 5 if yx_spot_size_in_px is None else yx_spot_size_in_px
         z_spot_size_in_px = 2 if z_spot_size_in_px is None else z_spot_size_in_px
-        voxel_yx_raw = list_voxels[1]
-        if voxel_yx_raw is None or not np.isfinite(float(voxel_yx_raw)) or float(voxel_yx_raw) <= 0:
-            raise ValueError(f"voxel_size_yx must be finite and > 0, got {voxel_yx_raw!r}.")
-        voxel_yx_val = float(voxel_yx_raw)
-        voxel_z_raw = list_voxels[0]
-        if use_maximum_projection:
-            voxel_z_val = (
-                float(voxel_z_raw)
-                if (voxel_z_raw is not None and np.isfinite(float(voxel_z_raw)) and float(voxel_z_raw) > 0)
-                else voxel_yx_val
-            )
-        else:
-            if voxel_z_raw is None or not np.isfinite(float(voxel_z_raw)) or float(voxel_z_raw) <= 0:
-                raise ValueError(f"voxel_size_z must be finite and > 0 in 3D mode, got {voxel_z_raw!r}.")
-            voxel_z_val = float(voxel_z_raw)
-        list_voxels = [voxel_z_val, voxel_yx_val]
+        list_voxels = _validate_list_voxels(list_voxels, use_maximum_projection, default_voxels=[500, 160])
         if len(image.shape)<4:
             image= np.expand_dims(image,axis =0)
         # calculate the maximum projection of the axis 0 keeping the same dimensions.
@@ -4922,22 +4849,10 @@ class SpotDetection():
         self.display_spots_on_multiple_z_planes = display_spots_on_multiple_z_planes  # Displays the ith-z_plane and the detected spots in the planes ith-z_plane+1 and ith-z_plane
         self.use_log_filter_for_spot_detection =use_log_filter_for_spot_detection
         # Normalize thresholds to one value per spot channel.
-        if isinstance(threshold_for_spot_detection, (list, tuple, np.ndarray)):
-            thresholds = list(threshold_for_spot_detection)
-        else:
-            thresholds = [threshold_for_spot_detection]
-
         n_spot_channels = len(self.list_channels_spots)
-        if len(thresholds) == 0:
-            thresholds = [None] * n_spot_channels
-        elif len(thresholds) == 1 and n_spot_channels > 1:
-            thresholds = thresholds * n_spot_channels
-        elif len(thresholds) < n_spot_channels:
-            thresholds.extend([thresholds[-1]] * (n_spot_channels - len(thresholds)))
-        elif len(thresholds) > n_spot_channels:
-            thresholds = thresholds[:n_spot_channels]
-
-        self.threshold_for_spot_detection = thresholds
+        self.threshold_for_spot_detection = _normalize_channel_thresholds(
+            threshold_for_spot_detection, n_spot_channels
+        )
         self.save_files = save_files
         self.MINIMUM_SPOT_SIZE_IN_PX = 3
         self.use_maximum_projection = use_maximum_projection
@@ -4951,21 +4866,9 @@ class SpotDetection():
         self._threshold_mask = (
             masks_complete_cells if masks_complete_cells is not None else masks_nuclei
         )
-        if reference_threshold is None:
-            ref_thresholds = [None] * n_spot_channels
-        elif isinstance(reference_threshold, (list, tuple, np.ndarray)):
-            ref_thresholds = list(reference_threshold)
-            if len(ref_thresholds) == 0:
-                ref_thresholds = [None] * n_spot_channels
-            elif len(ref_thresholds) == 1 and n_spot_channels > 1:
-                ref_thresholds = ref_thresholds * n_spot_channels
-            elif len(ref_thresholds) < n_spot_channels:
-                ref_thresholds.extend([ref_thresholds[-1]] * (n_spot_channels - len(ref_thresholds)))
-            elif len(ref_thresholds) > n_spot_channels:
-                ref_thresholds = ref_thresholds[:n_spot_channels]
-        else:
-            ref_thresholds = [reference_threshold] * n_spot_channels
-        self.reference_thresholds = ref_thresholds
+        self.reference_thresholds = _normalize_channel_thresholds(
+            reference_threshold, n_spot_channels
+        )
         # Cluster decomposition / stringency (forwarded to BigFISH only)
         self.decompose_dense_regions = decompose_dense_regions
         self.decompose_alpha = decompose_alpha
@@ -5246,7 +5149,7 @@ class Intensity():
         best_fit = None
         best_residual = np.inf
         best_spot_size = None
-        for spot_size in range(5, 12, 2):
+        for spot_size in range(5, self.MAXIMUM_SPOT_SIZE + 1, 2):
             half = spot_size // 2
             y_min = max(y_pos - half, 0)
             y_max = min(y_pos + half + 1, frame_data.shape[0])
@@ -5378,7 +5281,7 @@ class Intensity():
             SNR = signal / std_donut if std_donut > 0 else 0
             return SNR, mean_donut, std_donut
 
-        def disk_donut(values_disk, values_donut, spot_size):
+        def disk_donut(values_disk, values_donut):
             if values_disk.size == 0 or values_donut.size == 0:
                 return 0.0, 0.0
             mean_disk = np.mean(values_disk.astype(float))
@@ -5415,7 +5318,6 @@ class Intensity():
                     best_fit, best_size = self.optimize_spot_size_method(frame_data[:,:,i], orig_x, orig_y)
                     if best_fit is None:
                         best_size = self.spot_size[sp]
-                    fit_size = best_size
                 else:
                     # Keep photometry aperture at spot_size while padding the PSF-fit crop by +2 px
                     best_size = self.spot_size[sp]
@@ -5501,7 +5403,7 @@ class Intensity():
                 values_donut = outer_patch[donut_mask]
                 intensities_snr[sp,i], intensities_background_mean[sp,i], intensities_background_std[sp,i] = signal_to_noise_ratio(values_disk, values_donut, self.snr_method)
                 # disk_donut calculation
-                intensities[sp,i], intensities_std[sp,i] = disk_donut(values_disk, values_donut, spot_size=best_size)
+                intensities[sp,i], intensities_std[sp,i] = disk_donut(values_disk, values_donut)
                 intensities_total[sp,i] = np.sum(values_disk, dtype=np.float64)
 
         def _round_preserving_small(arr):
@@ -5667,12 +5569,8 @@ class DataProcessing():
             return mask_area, int(centroid_y), int(centroid_x)
 
         def replace_border_px_zeros(mask, number_of_pixels_to_replace_in_border=7, y0=0, x0=0):
-            # Ensure mask is writable
-            if not mask.flags.writeable:
-                mask = mask.copy()
-                mask.setflags(write=1)
-            else:
-                mask = mask.copy()
+            # Ensure mask is a writable copy
+            mask = mask.copy()
             y1 = y0 + mask.shape[0]
             x1 = x0 + mask.shape[1]
             b = number_of_pixels_to_replace_in_border
@@ -6431,22 +6329,8 @@ class ParticleTracking:
         else:
             self.NUMBER_OF_CORES = number_cores
         # Spot properties & voxel validation
-        voxel_yx_raw = list_voxels[1]
-        if voxel_yx_raw is None or not np.isfinite(float(voxel_yx_raw)) or float(voxel_yx_raw) <= 0:
-            raise ValueError(f"voxel_size_yx must be finite and > 0, got {voxel_yx_raw!r}.")
-        voxel_yx_val = float(voxel_yx_raw)
-        voxel_z_raw = list_voxels[0]
-        if use_maximum_projection:
-            voxel_z_val = (
-                float(voxel_z_raw)
-                if (voxel_z_raw is not None and np.isfinite(float(voxel_z_raw)) and float(voxel_z_raw) > 0)
-                else voxel_yx_val
-            )
-        else:
-            if voxel_z_raw is None or not np.isfinite(float(voxel_z_raw)) or float(voxel_z_raw) <= 0:
-                raise ValueError(f"voxel_size_z must be finite and > 0 in 3D mode, got {voxel_z_raw!r}.")
-            voxel_z_val = float(voxel_z_raw)
-        self.list_voxels = [voxel_z_val, voxel_yx_val]
+        self.list_voxels = _validate_list_voxels(list_voxels, use_maximum_projection, default_voxels=[500, 160])
+        voxel_z_val, voxel_yx_val = self.list_voxels
         self.yx_spot_size_in_px = yx_spot_size_in_px
         self.z_spot_size_in_px = z_spot_size_in_px
         # Cluster properties.
@@ -6789,16 +6673,12 @@ class ParticleTracking:
                 mask_cyto_no_nuc_frame = self.masks_cytosol_no_nuclei_tyx[i] if self.masks_cytosol_no_nuclei_tyx is not None else None
 
                 # Diagnostic logging for frame-specific masks
-                if mask_frame is not None:
+                if self.verbose and mask_frame is not None:
                     unique_ids = np.unique(mask_frame)
                     n_cells = len(unique_ids[unique_ids > 0])  # Exclude background (0)
-                    if self.verbose:
-                        print(f"[Frame {i:03d}] Complete Cell Mask: {n_cells} cells, IDs={unique_ids[unique_ids > 0]}, Shape={mask_frame.shape}")
-                if mask_nuc_frame is not None:
-                    unique_ids_nuc = np.unique(mask_nuc_frame)
-                    n_nuc = len(unique_ids_nuc[unique_ids_nuc > 0])
+                    print(f"[Frame {i:03d}] Complete Cell Mask: {n_cells} cells, IDs={unique_ids[unique_ids > 0]}, Shape={mask_frame.shape}")
 
-                dataframe, imgs, _ = SpotDetection(
+                dataframe, _, _ = SpotDetection(
                     self.image[i],
                     channels_spots=self.channels_spots,
                     channels_cytosol=self.channels_cytosol,
@@ -8493,63 +8373,67 @@ class Correlation:
         else:
             global_mean_data2 = global_mean_data1
 
+        # Helper shared by linear and multi-tau paths for edge-trimming, NaN handling, alignment & centering
+        def _prepare_sample_pair(i):
+            if self.secondary_data is not None:
+                data1, data2 = self._trim_nans_from_edges_pair(
+                    self.primary_data[i, :], self.secondary_data[i, :]
+                )
+            else:
+                data1 = self._trim_nans_from_edges(self.primary_data[i, :])
+                data2 = data1
+
+            if self.nan_handling == "mean":
+                m1 = np.nanmean(data1) if len(data1) > 0 else 0.0
+                m2 = np.nanmean(data2) if len(data2) > 0 else 0.0
+                data1 = np.nan_to_num(data1, nan=m1)
+                data2 = np.nan_to_num(data2, nan=m2)
+            elif self.nan_handling == "forward_fill":
+                data1 = local_forward_fill(data1)
+                data2 = local_forward_fill(data2)
+            elif self.nan_handling == "ignore":
+                if len(data1) != len(data2):
+                    Nmin = min(len(data1), len(data2))
+                    data1 = data1[:Nmin]
+                    data2 = data2[:Nmin]
+            elif self.nan_handling == "zeros":
+                data1 = np.nan_to_num(data1)
+                data2 = np.nan_to_num(data2)
+
+            N0 = min(len(data1), len(data2))
+            if N0 < 5:
+                return None
+            data1 = data1[:N0]
+            data2 = data2[:N0]
+            if self.use_global_mean:
+                denom = abs(global_mean_data1 * global_mean_data2)
+            else:
+                denom = abs(np.nanmean(data1) * np.nanmean(data2))
+            if not np.isfinite(denom) or denom == 0:
+                return None
+            c1 = data1 - (global_mean_data1 if self.use_global_mean else np.nanmean(data1))
+            c2 = data2 - (global_mean_data2 if self.use_global_mean else np.nanmean(data2))
+            use_masks = np.any(np.isnan(c1)) or np.any(np.isnan(c2))
+            if use_masks:
+                mask1 = (~np.isnan(c1)).astype(np.float64)
+                mask2 = (~np.isnan(c2)).astype(np.float64)
+                c1 = np.nan_to_num(c1, nan=0.0)
+                c2 = np.nan_to_num(c2, nan=0.0)
+            else:
+                mask1 = None
+                mask2 = None
+            return c1, c2, mask1, mask2, denom, use_masks
+
         # -------- linear (uniform) lags path --------
         if not self.multi_tau:
             def process_sample_linear(i):
                 try:
-                    if self.secondary_data is not None:
-                        data1, data2 = self._trim_nans_from_edges_pair(
-                            self.primary_data[i, :], self.secondary_data[i, :]
-                        )
-                    else:
-                        data1 = self._trim_nans_from_edges(self.primary_data[i, :])
-                        data2 = data1
-
-                    # nan handling
-                    if self.nan_handling == "mean":
-                        m1 = np.nanmean(data1) if len(data1) > 0 else 0.0
-                        m2 = np.nanmean(data2) if len(data2) > 0 else 0.0
-                        data1 = np.nan_to_num(data1, nan=m1)
-                        data2 = np.nan_to_num(data2, nan=m2)
-                    elif self.nan_handling == "forward_fill":
-                        data1 = local_forward_fill(data1)
-                        data2 = local_forward_fill(data2)
-                    # Preserve temporal structure: align lengths but keep
-                    # NaN positions in place.  Masks handle exclusion below.
-                    elif self.nan_handling == "ignore":
-                        if len(data1) != len(data2):
-                            Nmin = min(len(data1), len(data2))
-                            data1 = data1[:Nmin]
-                            data2 = data2[:Nmin]
-                    elif self.nan_handling == "zeros":
-                        data1 = np.nan_to_num(data1)
-                        data2 = np.nan_to_num(data2)
-                    # align lengths
-                    N0 = min(len(data1), len(data2))
-                    if N0 < 5:
+                    prepared = _prepare_sample_pair(i)
+                    if prepared is None:
                         L = 2 * self.max_lag + 1
                         return np.full(L, np.nan), np.zeros(L)
-                    data1 = data1[:N0]
-                    data2 = data2[:N0]
-                    # constant denominator (magnitude avoids sign flip on negative baselines)
-                    if self.use_global_mean:
-                        denom = abs(global_mean_data1 * global_mean_data2)
-                    else:
-                        denom = abs(np.nanmean(data1) * np.nanmean(data2))
-                    if not np.isfinite(denom) or denom == 0:
-                        L = 2 * self.max_lag + 1
-                        return np.full(L, np.nan), np.zeros(L)
-                    # center
-                    c1 = data1 - (global_mean_data1 if self.use_global_mean else np.nanmean(data1))
-                    c2 = data2 - (global_mean_data2 if self.use_global_mean else np.nanmean(data2))
-                    # Build validity masks for NaN-aware overlap counting
-                    # (active for 'ignore'; for other modes data is already NaN-free)
-                    use_masks = np.any(np.isnan(c1)) or np.any(np.isnan(c2))
-                    if use_masks:
-                        mask1 = (~np.isnan(c1)).astype(np.float64)
-                        mask2 = (~np.isnan(c2)).astype(np.float64)
-                        c1 = np.nan_to_num(c1, nan=0.0)
-                        c2 = np.nan_to_num(c2, nan=0.0)
+                    c1, c2, mask1, mask2, denom, use_masks = prepared
+                    N0 = len(c1)
                     # correlation on centered signals
                     raw = np.correlate(c2, c1, mode="full")  # swapped order so +j means data2 after data1
                     if use_masks:
@@ -8611,56 +8495,10 @@ class Correlation:
 
             def process_sample_multi_tau(i):
                 try:
-                    if self.secondary_data is not None:
-                        data1, data2 = self._trim_nans_from_edges_pair(
-                            self.primary_data[i, :], self.secondary_data[i, :]
-                        )
-                    else:
-                        data1 = self._trim_nans_from_edges(self.primary_data[i, :])
-                        data2 = data1
-                    # nan handling
-                    if self.nan_handling == "mean":
-                        m1 = np.nanmean(data1) if len(data1) > 0 else 0.0
-                        m2 = np.nanmean(data2) if len(data2) > 0 else 0.0
-                        data1 = np.nan_to_num(data1, nan=m1)
-                        data2 = np.nan_to_num(data2, nan=m2)
-                    elif self.nan_handling == "forward_fill":
-                        data1 = local_forward_fill(data1)
-                        data2 = local_forward_fill(data2)
-                    elif self.nan_handling == "ignore":
-                        # Preserve temporal structure: align lengths but keep
-                        # NaN positions in place.  Masks handle exclusion below.
-                        if len(data1) != len(data2):
-                            Nmin = min(len(data1), len(data2))
-                            data1 = data1[:Nmin]
-                            data2 = data2[:Nmin]
-                    elif self.nan_handling == "zeros":
-                        data1 = np.nan_to_num(data1)
-                        data2 = np.nan_to_num(data2)
-                    N = min(len(data1), len(data2))
-                    if N < 5:
+                    prepared = _prepare_sample_pair(i)
+                    if prepared is None:
                         return np.full(len(global_lags_idx), np.nan), np.zeros(len(global_lags_idx))
-                    data1 = data1[:N]
-                    data2 = data2[:N]
-                    # constant denominator (magnitude avoids sign flip on negative baselines)
-                    if self.use_global_mean:
-                        denom = abs(global_mean_data1 * global_mean_data2)
-                    else:
-                        denom = abs(np.nanmean(data1) * np.nanmean(data2))
-                    if not np.isfinite(denom) or denom == 0:
-                        return np.full(len(global_lags_idx), np.nan), np.zeros(len(global_lags_idx))
-                    # centered for covariance
-                    mean1 = (global_mean_data1 if self.use_global_mean else np.nanmean(data1))
-                    mean2 = (global_mean_data2 if self.use_global_mean else np.nanmean(data2))
-                    c1_full = data1 - mean1
-                    c2_full = data2 - mean2
-                    # Build validity masks for NaN-aware overlap counting
-                    use_masks = np.any(np.isnan(c1_full)) or np.any(np.isnan(c2_full))
-                    if use_masks:
-                        mask1_full = (~np.isnan(c1_full)).astype(np.float64)
-                        mask2_full = (~np.isnan(c2_full)).astype(np.float64)
-                        c1_full = np.nan_to_num(c1_full, nan=0.0)
-                        c2_full = np.nan_to_num(c2_full, nan=0.0)
+                    c1_full, c2_full, mask1_full, mask2_full, denom, use_masks = prepared
                     out = np.full(len(global_lags_idx), np.nan, dtype=np.float64)
                     wv  = np.zeros(len(global_lags_idx), dtype=np.float64)
                     MIN_OVERLAP = 5
@@ -8743,7 +8581,6 @@ class Correlation:
             keep_mask = np.ones_like(traj_means, dtype=bool) if (mad == 0 or np.isnan(mad)) else (
                 np.abs(traj_means - median_mean) < self.MAD_THRESHOLD_FACTOR * mad
             )
-            num_removed = np.sum(~keep_mask)
             self.keep_mask_ = keep_mask
             correlations_array = correlations_array[keep_mask, :]
             pair_weights_array = pair_weights_array[keep_mask, :]
@@ -8812,7 +8649,7 @@ class Correlation:
                 return c - B, B
             else:
                 return c, 0.0
-        mean_correlation, B_used = apply_baseline(mean_correlation, lag_weights_total)
+        mean_correlation, _ = apply_baseline(mean_correlation, lag_weights_total)
         # ----- Bootstrap error -----
         num_kept = correlations_array.shape[0]
         if self.use_bootstrap and num_kept > 1:
@@ -8963,8 +8800,6 @@ class Utilities():
         detrended : ndarray, same shape
             Each trajectory detrended with mean restored.
         """
-        _curve_fit = curve_fit
-
         detrended = np.array(intensity_array, dtype=float)
         for i in range(len(detrended)):
             row = detrended[i]
@@ -8981,7 +8816,7 @@ class Utilities():
                     A0 = max(float(y[0] - y[-1]), 1e-6)
                     B0 = float(y[-1])
                     tau0 = max(float(t[-1]) / 3.0, 1.0)
-                    popt, _ = _curve_fit(
+                    popt, _ = curve_fit(
                         lambda t, A, tau, B: A * np.exp(-t / tau) + B,
                         t, y,
                         p0=[A0, tau0, B0],
@@ -9002,8 +8837,6 @@ class Utilities():
                     continue  # fit failed — leave trace unchanged
 
             elif method == 'linear':
-                if n_valid < 5:
-                    continue
                 m, b = np.polyfit(t, y, 1)
                 if np.abs(m) < 1e-12:
                     continue  # flat — no trend to remove
@@ -9786,7 +9619,6 @@ class Utilities():
                     area = np.sum(masks == nm)
                     size_masks.append(area)
                 size_masks_array = np.array(size_masks)
-                total_area = np.sum(size_masks_array)
                 mean_area = np.mean(size_masks_array)
                 max_area = np.max(size_masks_array)
                 if mode == 'max_cells':
@@ -10484,9 +10316,8 @@ class Plots:
             else:
                 ax3d = fig.add_subplot(111, projection='3d')
             if number_masks > 0:
-                list_contours = Utilities().masks_to_contours(masks)
                 for index_mask in range(0, number_masks):
-                    downsampled_contour = list_contours[index_mask]
+                    downsampled_contour = list_contours[index_mask].copy()
                     # Swap columns to rows
                     downsampled_contour[:, [0, 1]] = downsampled_contour[:, [1, 0]]
                     # Repeat the 2D polygon in the z-direction
@@ -10496,15 +10327,6 @@ class Plots:
                     for i, z in enumerate(z_values):
                         vertices_3d[i * len(downsampled_contour):(i + 1) * len(downsampled_contour), :2] = downsampled_contour
                         vertices_3d[i * len(downsampled_contour):(i + 1) * len(downsampled_contour), 2] = z
-                    # Connect the vertices to form faces
-                    faces = []
-                    for i in range(num_z_layers - 1):
-                        for j in range(len(downsampled_contour)):
-                            a = i * len(downsampled_contour) + j
-                            b = i * len(downsampled_contour) + (j + 1) % len(downsampled_contour)
-                            c = (i + 1) * len(downsampled_contour) + (j + 1) % len(downsampled_contour)
-                            d = (i + 1) * len(downsampled_contour) + j
-                            faces.append([a, b, c, d])
                     # Plot XY connections with one color
                     for i in range(num_z_layers):
                         for j in range(len(downsampled_contour) - 1):
@@ -10553,7 +10375,6 @@ class Plots:
                 fig = plt.figure(figsize=figsize)
                 ax2d = fig.add_subplot(111)
             if number_masks > 0:
-                list_contours = Utilities().masks_to_contours(masks)
                 for index_mask in range(0, number_masks ):
                     downsampled_contour = list_contours[index_mask]
                     # swaping columns to rows
@@ -10611,7 +10432,6 @@ class Plots:
             if not y_range is None:
                 ax_img.set_ylim(y_range)
             if number_masks > 0:
-                list_contours = Utilities().masks_to_contours(masks)
                 for index_mask in range(0, number_masks ):
                     downsampled_contour = list_contours[index_mask]
                     ax_img.plot(downsampled_contour[:, 1], downsampled_contour[:, 0], color='r', linewidth=2, linestyle='-')
@@ -11347,8 +11167,6 @@ class Plots:
         # Create subplots if more than one color channel
         if number_color_channels > 1:
             _ , ax = plt.subplots(1, number_color_channels, figsize=figsize)
-            if number_color_channels == 1:
-                ax = [ax]  # Make ax iterable if only one subplot
         else:
             _ , ax = plt.subplots(figsize=figsize)
             ax = [ax]  # Make ax iterable for consistency     

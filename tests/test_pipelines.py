@@ -632,3 +632,69 @@ def test_wave_b_pipeline_regressions(tmp_path, monkeypatch):
     assert roi_res == (None, None)
 
 
+def test_wave_c_pipeline_dedup_regressions(tmp_path):
+    """Regressions for Wave C pipeline deduplication and gating fixes."""
+    import inspect
+
+    # 1. pipeline_FISH.load_images delegates to load_images_with_voxels and preserves 5-tuple return
+    fake_imgs = [np.zeros((1, 2, 8, 8, 1), dtype=np.uint16)]
+    with patch.object(
+        pipeline_FISH,
+        "load_images_with_voxels",
+        return_value=(fake_imgs, ["s0"], 130.0, 300.0, ["ch0"], [[300.0, 130.0]]),
+    ) as mock_liv:
+        res = pipeline_FISH.load_images(tmp_path, None, 130.0, 300.0)
+    mock_liv.assert_called_once_with(tmp_path, None, 130.0, 300.0)
+    assert res == (fake_imgs, ["s0"], 130.0, 300.0, ["ch0"])
+
+    # 2. pipeline_multicell_spot_detection skips wasted renders when save_pdf_report=False and save_individual_images=False
+    synth_fish = np.zeros((1, 3, 24, 24, 1), dtype=np.uint16)
+    tiff_path = tmp_path / "fish_synth.tif"
+    import tifffile
+    tifffile.imwrite(str(tiff_path), synth_fish)
+    mask_one = np.ones((24, 24), dtype=np.uint16)
+    with (
+        patch.object(pipeline_FISH, "render_raw_channels") as m_raw,
+        patch.object(pipeline_FISH, "render_segmentation") as m_seg,
+        patch.object(pipeline_FISH, "render_spots_overlay") as m_ov,
+        patch.object(pipeline_FISH, "render_all_cells_gallery") as m_gal,
+        patch.object(pipeline_FISH, "render_fov_overview") as m_fov,
+        patch.object(pipeline_FISH, "render_batch_summary_plot") as m_sum,
+        patch.object(pipeline_FISH, "render_spots_per_cell_boxplot") as m_box,
+    ):
+        pipeline_FISH.pipeline_multicell_spot_detection(
+            data_path=tiff_path,
+            results_folder_path=tmp_path / "fish_out",
+            input_axis_order=["T", "Z", "Y", "X", "C"],
+            pixel_size_xy_nm=130.0,
+            voxel_size_z_nm=300.0,
+            channels_spots=[0],
+            channel_cytosol=0,
+            threshold_for_spot_detection=[500.0],
+            preloaded_masks={"fish_synth": (None, mask_one)},
+            save_pdf_report=False,
+            save_individual_images=False,
+            save_masks=False,
+        )
+    for mock_fn in (m_raw, m_seg, m_ov, m_gal, m_fov, m_sum, m_box):
+        mock_fn.assert_not_called()
+
+    # 3. pipeline_FRAP.plot_frap_quantification accepts use_normalized_frap_int=True
+    t_vals = np.arange(10, dtype=float)
+    raw = np.linspace(100.0, 50.0, 10)
+    norm = raw / raw[0]
+    pipeline_FRAP.plot_frap_quantification(
+        t_vals, norm, raw, raw, raw * 0.5, raw * 0.1,
+        frap_time=2, save_plot=False, show_plot=False, use_normalized_frap_int=True,
+    )
+
+    # 4. pipeline_particle_tracking defaults MINIMAL_SNR to DEFAULT_MINIMAL_SNR
+    assert inspect.signature(pipeline_particle_tracking.pipeline_particle_tracking).parameters[
+        "MINIMAL_SNR"
+    ].default == pipeline_particle_tracking.DEFAULT_MINIMAL_SNR
+    assert inspect.signature(pipeline_particle_tracking.process_single_image).parameters[
+        "MINIMAL_SNR"
+    ].default == pipeline_particle_tracking.DEFAULT_MINIMAL_SNR
+
+
+

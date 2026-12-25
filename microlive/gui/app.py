@@ -1410,9 +1410,7 @@ class MicroLiveGUI(QMainWindow):
         self.correlation_max_percentile = 100.0
         self.remove_outliers = True
         self.merged_mode = False
-        self.ax_zoom = None  # initialize to None
         self.rect_zoom = None
-        self.zoom_layout = QVBoxLayout()
         self.channelDisplayParams = {}
         self.random_mode_enabled = True
         self.segmentation_mask = None
@@ -2474,7 +2472,6 @@ class MicroLiveGUI(QMainWindow):
         self,
         image_2d,
         channel_index,
-        quantize_after_filter=False,
         min_percentile=None,
         max_percentile=None,
         roi_bounds=None,
@@ -3742,7 +3739,6 @@ class MicroLiveGUI(QMainWindow):
                 img_to_show = self._normalize_2d_slice_for_display(
                     data_img,
                     self.current_channel,
-                    quantize_after_filter=False,
                     dtype=np.float32,
                 )
                 if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
@@ -5040,12 +5036,7 @@ class MicroLiveGUI(QMainWindow):
             return
         self.reg_roi_start = (int(event.xdata), int(event.ydata))
         # Remove old preview rectangle (may fail if axes were cleared)
-        if self.reg_roi_rect is not None:
-            try:
-                self.reg_roi_rect.remove()
-            except (NotImplementedError, ValueError):
-                pass
-            self.reg_roi_rect = None
+        self._clear_reg_roi_rect()
         # Clear stored ROI and refresh to remove old drawn rectangle
         if self.registration_roi is not None:
             self.registration_roi = None
@@ -5059,12 +5050,7 @@ class MicroLiveGUI(QMainWindow):
         x1, y1 = int(event.xdata), int(event.ydata)
         
         # Update rectangle preview (allow rectangles of any size)
-        if self.reg_roi_rect is not None:
-            try:
-                self.reg_roi_rect.remove()
-            except (NotImplementedError, ValueError):
-                pass
-            self.reg_roi_rect = None
+        self._clear_reg_roi_rect()
         rect_x = min(x0, x1)
         rect_y = min(y0, y1)
         rect_w = abs(x1 - x0)
@@ -5373,12 +5359,7 @@ class MicroLiveGUI(QMainWindow):
         self._registration_generation = getattr(self, '_registration_generation', 0) + 1
         self.statusBar().showMessage("Registration removed. Dependent masks and analysis results reset.")
         
-        if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
-            try:
-                self.reg_roi_rect.remove()
-            except (NotImplementedError, ValueError):
-                pass
-            self.reg_roi_rect = None
+        self._clear_reg_roi_rect()
         # Reset status labels
         if hasattr(self, 'roi_status_label'):
             self.roi_status_label.setText("⬜ ROI: Not Selected")
@@ -5389,6 +5370,16 @@ class MicroLiveGUI(QMainWindow):
         self.plot_segmentation()
         self.plot_tracking()
 
+    def _clear_reg_roi_rect(self):
+        """Remove the registration ROI preview rectangle if present."""
+        rect = getattr(self, 'reg_roi_rect', None)
+        if rect is not None:
+            try:
+                rect.remove()
+            except (NotImplementedError, ValueError):
+                pass
+            self.reg_roi_rect = None
+
     def reset_registration_state(self):
         """Reset all registration state. Called on new image load or close."""
         self.registered_image = None
@@ -5396,12 +5387,7 @@ class MicroLiveGUI(QMainWindow):
         self._registration_generation = 0
         self.segmentation_maxproj = None
         self._segmentation_maxproj_src_key = None
-        if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
-            try:
-                self.reg_roi_rect.remove()
-            except (NotImplementedError, ValueError):
-                pass
-            self.reg_roi_rect = None
+        self._clear_reg_roi_rect()
 
     def update_registration_channel(self, idx):
         """Update channel for registration tab and redraw."""
@@ -5410,17 +5396,8 @@ class MicroLiveGUI(QMainWindow):
 
     def reset_registration_tab(self):
         """Reset registration tab state and display."""
-        # Reset state variables
-        self.registered_image = None
-        self.registration_roi = None
-        self.segmentation_maxproj = None
-        self._segmentation_maxproj_src_key = None
-        if hasattr(self, 'reg_roi_rect') and self.reg_roi_rect is not None:
-            try:
-                self.reg_roi_rect.remove()
-            except (NotImplementedError, ValueError):
-                pass
-            self.reg_roi_rect = None
+        # Reset state variables (includes _registration_generation = 0)
+        self.reset_registration_state()
         self.reg_roi_start = None
         
         # Reset time slider
@@ -5502,11 +5479,7 @@ class MicroLiveGUI(QMainWindow):
     def _enter_manual_mode(self):
         """Connect manual click handler when Manual tab is selected."""
         # Disconnect any existing handler first
-        if hasattr(self, 'cid_manual') and self.cid_manual is not None:
-            try:
-                self.canvas_segmentation.mpl_disconnect(self.cid_manual)
-            except (AttributeError, KeyError, RuntimeError):
-                pass
+        self._exit_manual_mode()
         
         # Clear any existing mask from other segmentation methods (e.g., watershed)
         # This ensures the user starts with a clean canvas for manual drawing
@@ -6781,7 +6754,6 @@ class MicroLiveGUI(QMainWindow):
         normalized = self._normalize_2d_slice_for_display(
             img_slice,
             ch,
-            quantize_after_filter=False,
             dtype=float,
         )
         
@@ -7280,7 +7252,6 @@ class MicroLiveGUI(QMainWindow):
             normalized_image = self._normalize_2d_slice_for_display(
                 image_to_display,
                 ch,
-                quantize_after_filter=True,
                 dtype=np.float32,
             )
             cmap_used = cmap_list_imagej[ch % len(cmap_list_imagej)]
@@ -8210,14 +8181,6 @@ class MicroLiveGUI(QMainWindow):
         self.EDIT_MAX_UNDO_DEPTH = 10
         
         # Edit tool state (eraser and knife)
-        self.edit_current_tool = 'knife'  # 'eraser' or 'knife'
-        self.edit_brush_size = 10
-        self.edit_brush_shape = 'circle'
-        
-        # Knife tool state
-        self.knife_cut_start = None  # Start point of knife line
-        self.knife_preview_line = None  # For visual preview
-        
         # Mouse state for drawing
         self.edit_last_mouse_pos = None
         self.edit_is_drawing = False
@@ -8755,7 +8718,6 @@ class MicroLiveGUI(QMainWindow):
         normalized_image = self._normalize_2d_slice_for_display(
             image_to_display,
             ch,
-            quantize_after_filter=True,
             dtype=np.float32,
         )
         
@@ -9309,7 +9271,6 @@ class MicroLiveGUI(QMainWindow):
         )
         self.canvas_segmentation.draw()
         self.segmentation_mask = None
-        self.selected_points = []
         self.segmentation_current_channel = 0
         self.segmentation_current_frame = 0
         if hasattr(self, 'segmentation_time_slider'):
@@ -9354,12 +9315,7 @@ class MicroLiveGUI(QMainWindow):
             self.edit_instructions_group.setVisible(False)
         
         # Reset Manual segmentation mode state
-        if hasattr(self, 'cid_manual') and self.cid_manual is not None:
-            try:
-                self.canvas_segmentation.mpl_disconnect(self.cid_manual)
-            except (AttributeError, KeyError, RuntimeError):
-                pass
-            self.cid_manual = None
+        self._exit_manual_mode()
         # Clear polygon points
         self.manual_polygon_points = []
         if hasattr(self, 'btn_finish_polygon'):
@@ -11865,8 +11821,6 @@ class MicroLiveGUI(QMainWindow):
             self.populate_colocalization_channels()
             # Note: Verification subtabs (Verify Visual, Verify Distance) are already
             # reset at the start of perform_particle_tracking() via reset_colocalization_tab()
-            self.MIN_FRAMES_MSD = 20
-            self.MIN_PARTICLES_MSD = 10
 
             if hasattr(self, 'compute_colocalization'):
                 self.compute_colocalization()
@@ -12062,11 +12016,6 @@ class MicroLiveGUI(QMainWindow):
         self.detected_spots_frame = None
         self.df_random_spots = pd.DataFrame()
         self.correlation_results = []
-        self.current_total_plots = None
-        if hasattr(self, '_last_tracking_run_source_info'):
-            self._last_tracking_run_source_info = {}
-        if hasattr(self, '_last_tracking_run_channel'):
-            self._last_tracking_run_channel = None
         self._update_tracked_channels_list()
 
     def _bind_tracking_overlay_toggle(self, bar, checkbox, tooltip=None):
@@ -15157,17 +15106,7 @@ class MicroLiveGUI(QMainWindow):
     @pyqtSlot()
     def on_channel_selection_changed(self):
         self.correlation_results = []
-        self.current_total_plots = None
         self.display_correlation_plot()
-        self.figure_correlation.clear()
-        self.canvas_correlation.draw()
-        self.ax_correlation = self.figure_correlation.add_subplot(111)
-        self.ax_correlation.set_facecolor('black')
-        self.ax_correlation.axis('off')
-        self.ax_correlation.text(0.5, 0.5, 'Press "Run" to compute correlations.',
-                                 horizontalalignment='center', verticalalignment='center',
-                                 fontsize=12, color='white', transform=self.ax_correlation.transAxes)
-        self.canvas_correlation.draw()
 
     def compute_correlations(self):
         """Compute auto- and cross-correlation functions from tracked intensity data."""
@@ -16184,6 +16123,27 @@ class MicroLiveGUI(QMainWindow):
             self.linear_radio.setChecked(True)
             self.linear_radio.blockSignals(False)
 
+    def _plot_individual_correlation_traces(self, ax, r, color):
+        """Plot up to 100 individual correlation traces behind the mean curve."""
+        corr_array = r.get('correlations_array')
+        if corr_array is None or len(corr_array) == 0:
+            return
+        lags = np.array(r['lags'])
+        normalize = r.get('normalize_plot_with_g0', False)
+        start_lag = r.get('start_lag', 0)
+        n_traces = corr_array.shape[0]
+        max_traces_to_plot = 100
+        if n_traces > max_traces_to_plot:
+            indices = np.linspace(0, n_traces - 1, max_traces_to_plot, dtype=int)
+        else:
+            indices = np.arange(n_traces)
+        for trace_idx in indices:
+            trace = corr_array[trace_idx]
+            if normalize and len(trace) > start_lag and trace[start_lag] != 0:
+                trace = trace / trace[start_lag]
+            # lags already in seconds from Correlation.run()
+            ax.plot(lags, trace, color=color, alpha=0.15, linewidth=0.5)
+
     def display_correlation_plot(self):
         """Render auto- and cross-correlation results in the Correlation tab."""
         fig = self.figure_correlation
@@ -16223,29 +16183,8 @@ class MicroLiveGUI(QMainWindow):
             # Plot individual traces FIRST (behind mean) if enabled
             if show_traces:
                 for r in results:
-                    corr_array = r.get('correlations_array')
-                    if corr_array is None or len(corr_array) == 0:
-                        continue
-                    lags = np.array(r['lags'])
-                    step_size = r['step_size_in_sec']
-                    normalize = r.get('normalize_plot_with_g0', False)
-                    start_lag = r.get('start_lag', 0)
                     color = list_colors_default[r['channel'] % len(list_colors_default)]
-                    
-                    # Subsample if too many traces (performance guard)
-                    n_traces = corr_array.shape[0]
-                    max_traces_to_plot = 100
-                    if n_traces > max_traces_to_plot:
-                        indices = np.linspace(0, n_traces - 1, max_traces_to_plot, dtype=int)
-                    else:
-                        indices = np.arange(n_traces)
-                    
-                    for trace_idx in indices:
-                        trace = corr_array[trace_idx]
-                        if normalize and len(trace) > start_lag and trace[start_lag] != 0:
-                            trace = trace / trace[start_lag]
-                        # lags already in seconds from Correlation.run()
-                        ax.plot(lags, trace, color=color, alpha=0.15, linewidth=0.5)
+                    self._plot_individual_correlation_traces(ax, r, color)
             
             # Now plot the mean curves on top
             for idx, r in enumerate(results):
@@ -16333,27 +16272,7 @@ class MicroLiveGUI(QMainWindow):
                 show_traces = getattr(self, 'show_individual_traces_checkbox', None)
                 show_traces = show_traces.isChecked() if show_traces else False
                 if show_traces:
-                    corr_array = r.get('correlations_array')
-                    if corr_array is not None and len(corr_array) > 0:
-                        lags = np.array(r['lags'])
-                        step_size = r['step_size_in_sec']
-                        normalize = r.get('normalize_plot_with_g0', False)
-                        start_lag = r.get('start_lag', 0)
-                        
-                        # Subsample if too many traces
-                        n_traces = corr_array.shape[0]
-                        max_traces_to_plot = 100
-                        if n_traces > max_traces_to_plot:
-                            indices = np.linspace(0, n_traces - 1, max_traces_to_plot, dtype=int)
-                        else:
-                            indices = np.arange(n_traces)
-                        
-                        for trace_idx in indices:
-                            trace = corr_array[trace_idx]
-                            if normalize and len(trace) > start_lag and trace[start_lag] != 0:
-                                trace = trace / trace[start_lag]
-                            # lags already in seconds from Correlation.run()
-                            ax.plot(lags, trace, color=color, alpha=0.15, linewidth=0.5)
+                    self._plot_individual_correlation_traces(ax, r, color)
                 
                 # Plot mean on top
                 self.plots.plot_autocorrelation(
@@ -16628,12 +16547,12 @@ class MicroLiveGUI(QMainWindow):
             display_pct = mean_pct
             label_text = f"Per-Cell Average: {mean_pct:.2f}% ± {std_pct:.2f}% (n={len(per_cell_results)} cells)"
             # Combine all crops for display
-            display_crop, display_flags, display_pred = self._combine_percell_crops(per_cell_results, crop_size)
+            display_crop, display_flags, display_pred = self._combine_percell_crops(per_cell_results)
         else:
             # Pooled mode (default)
             display_pct = pooled_pct
             label_text = f"Pooled Colocalization: {pooled_pct:.2f}% ({total_coloc}/{total_spots} spots)"
-            display_crop, display_flags, display_pred = self._combine_percell_crops(per_cell_results, crop_size)
+            display_crop, display_flags, display_pred = self._combine_percell_crops(per_cell_results)
         
         self.colocalization_percentage_label.setText(label_text)
         
@@ -16820,7 +16739,7 @@ class MicroLiveGUI(QMainWindow):
         
         return flag_vector, pred_values
 
-    def _combine_percell_crops(self, per_cell_results, crop_size):
+    def _combine_percell_crops(self, per_cell_results):
         """Combine crops from all cells for display."""
         all_crops = []
         all_flags = []
@@ -17413,11 +17332,6 @@ class MicroLiveGUI(QMainWindow):
                 except Exception:
                     pass
                 setattr(self, cid_attr, None)
-        for ax in self.figure_colocalization.axes[1:]:
-            try:
-                ax.remove()
-            except Exception:
-                pass
         self.ax_inset = None
         self.figure_colocalization.clear()
         self.figure_colocalization.patch.set_facecolor('black')
@@ -19029,8 +18943,6 @@ class MicroLiveGUI(QMainWindow):
             mean_crop=display_crop,
             crop_size=crop_size,
             flag_vector=display_flags,
-            stats_label=self.verify_visual_stats_label,
-            num_channels=2,
             channels=(ch1, ch2)
         )
         
@@ -19334,8 +19246,6 @@ class MicroLiveGUI(QMainWindow):
             mean_crop=display_crop,
             crop_size=crop_size,
             flag_vector=display_flags,
-            stats_label=self.verify_distance_stats_label,
-            num_channels=image.shape[-1] if image.ndim == 5 else 1,
             channels=(ch0, ch1)
         )
         
@@ -19417,8 +19327,8 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Export Failed", f"Error exporting data:\n{str(e)}")
 
-    def _create_verification_crops(self, scroll_area, checkboxes_list_attr, mean_crop, 
-                                     crop_size, flag_vector, stats_label, num_channels, channels):
+    def _create_verification_crops(self, scroll_area, checkboxes_list_attr, mean_crop,
+                                     crop_size, flag_vector, channels):
         """Create spot crop thumbnails with checkboxes for verification subtabs."""
         scale_factor = getattr(self, 'coloc_thumbnail_scale', 4)
         num_spots = mean_crop.shape[0] // crop_size
@@ -21161,12 +21071,11 @@ class MicroLiveGUI(QMainWindow):
         except Exception as e:
             print(f"Failed to export intensity image: {e}")
 
-    def _export_time_course_image(self, file_path):
-        if self.image_stack is None or self.df_tracking.empty:
-            return
+    def _export_figure_with_enlarged_fonts(self, figure, file_path, error_label):
+        """Temporarily enlarge axis fonts, save figure at 300 DPI, and restore original sizes."""
         saved_fonts = []
         try:
-            for ax in self.figure_time_course.axes:
+            for ax in figure.axes:
                 x_ticks = ax.get_xticklabels()
                 y_ticks = ax.get_yticklabels()
                 saved_fonts.append((
@@ -21181,10 +21090,10 @@ class MicroLiveGUI(QMainWindow):
                 ax.xaxis.label.set_size(18)
                 ax.yaxis.label.set_size(18)
                 ax.tick_params(axis='both', labelsize=16)
-            self.figure_time_course.tight_layout()
-            self.figure_time_course.savefig(file_path, dpi=300)
+            figure.tight_layout()
+            figure.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export time courses image: {e}")
+            print(f"Failed to export {error_label}: {e}")
         finally:
             for ax, t_sz, x_sz, y_sz, xt_sz, yt_sz in saved_fonts:
                 ax.title.set_fontsize(t_sz)
@@ -21195,39 +21104,15 @@ class MicroLiveGUI(QMainWindow):
                 if yt_sz is not None:
                     ax.tick_params(axis='y', labelsize=yt_sz)
 
+    def _export_time_course_image(self, file_path):
+        if self.image_stack is None or self.df_tracking.empty:
+            return
+        self._export_figure_with_enlarged_fonts(self.figure_time_course, file_path, "time courses image")
+
     def _export_correlation_image(self, file_path):
         if self.image_stack is None or not getattr(self, 'correlation_results', None):
             return
-        saved_fonts = []
-        try:
-            for ax in self.figure_correlation.axes:
-                x_ticks = ax.get_xticklabels()
-                y_ticks = ax.get_yticklabels()
-                saved_fonts.append((
-                    ax,
-                    ax.title.get_fontsize(),
-                    ax.xaxis.label.get_fontsize(),
-                    ax.yaxis.label.get_fontsize(),
-                    x_ticks[0].get_fontsize() if x_ticks else None,
-                    y_ticks[0].get_fontsize() if y_ticks else None,
-                ))
-                ax.title.set_fontsize(18)
-                ax.xaxis.label.set_size(18)
-                ax.yaxis.label.set_size(18)
-                ax.tick_params(axis='both', labelsize=16)
-            self.figure_correlation.tight_layout()
-            self.figure_correlation.savefig(file_path, dpi=300)
-        except Exception as e:
-            print(f"Failed to export correlation image: {e}")
-        finally:
-            for ax, t_sz, x_sz, y_sz, xt_sz, yt_sz in saved_fonts:
-                ax.title.set_fontsize(t_sz)
-                ax.xaxis.label.set_size(x_sz)
-                ax.yaxis.label.set_size(y_sz)
-                if xt_sz is not None:
-                    ax.tick_params(axis='x', labelsize=xt_sz)
-                if yt_sz is not None:
-                    ax.tick_params(axis='y', labelsize=yt_sz)
+        self._export_figure_with_enlarged_fonts(self.figure_correlation, file_path, "correlation image")
 
     def _export_colocalization_image(self, file_path):
         if not getattr(self, 'colocalization_results', None):
@@ -21948,19 +21833,6 @@ class MicroLiveGUI(QMainWindow):
         if vis_stack is None:
             QMessageBox.warning(self, "No Image", "No image loaded.")
             return
-        default_filename = self.get_default_export_filename(prefix="tracking_visualization_video", extension="avi")
-        options = QFileDialog.Options()
-        file_path, selected_filter = QFileDialog.getSaveFileName(
-            self, "Export Tracking Visualization Video", default_filename,
-            "AVI Video (*.avi);;MP4 Video (*.mp4);;GIF (*.gif)", options=options
-        )
-        file_path = _ensure_dialog_extension(file_path, selected_filter, "avi")
-        if not file_path:
-            return
-        ext = Path(file_path).suffix.lower()
-        if ext not in (".gif", ".mp4", ".avi"):
-            QMessageBox.warning(self, "Export Error", "Unsupported file extension. Please choose .avi, .mp4, or .gif")
-            return
 
         def _get_vis_percentiles(ci):
             params = self._get_channel_display_params(ci)
@@ -21976,53 +21848,28 @@ class MicroLiveGUI(QMainWindow):
             )
             return (min_p, max_p)
 
-        Z = vis_stack.shape[1] if vis_stack.ndim == 5 else 1
-        C = vis_stack.shape[-1] if vis_stack.ndim in (4, 5) else 1
-        locked_bounds = self._compute_locked_video_contrast_bounds(
-            vis_stack,
-            list(range(C)),
-            Z,
-            _get_vis_percentiles,
-            zoom_roi=self.tracking_vis_zoom_roi,
-            apply_active_mask=False,
-        )
+        def _build_bounds(stack):
+            Z = stack.shape[1] if stack.ndim == 5 else 1
+            C = stack.shape[-1] if stack.ndim in (4, 5) else 1
+            return self._compute_locked_video_contrast_bounds(
+                stack,
+                list(range(C)),
+                Z,
+                _get_vis_percentiles,
+                zoom_roi=self.tracking_vis_zoom_roi,
+                apply_active_mask=False,
+            )
 
-        total_frames = int(vis_stack.shape[0])
-        frames = []
-        saved_frame = self.current_frame
-        try:
-            self._is_exporting_video = True
-            self._video_export_locked_contrast = locked_bounds
-            for i in range(total_frames):
-                self.current_frame = i
-                self._sync_tyx_masks_for_frame(i)
-                self.display_tracking_visualization()
-                self.canvas_tracking_vis.draw()
-                frame_rgb = np.asarray(self.canvas_tracking_vis.buffer_rgba())[:, :, :3].copy()
-                frames.append(frame_rgb)
-        finally:
-            self._is_exporting_video = False
-            self._video_export_locked_contrast = None
-            self.current_frame = saved_frame
-            self._sync_tyx_masks_for_frame(saved_frame)
-            self.display_tracking_visualization()
-        if not frames:
-            QMessageBox.critical(self, "Export Failed", "No video frames were rendered.")
-            return
-        try:
-            if ext == ".gif":
-                imageio.mimsave(file_path, frames, duration=0.1)
-            elif ext in (".mp4", ".avi"):
-                if not _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
-                    QMessageBox.critical(self, "Export Failed", f"Could not open video writer for:\n{file_path}")
-                    return
-            out_p = Path(file_path)
-            if not out_p.is_file() or out_p.stat().st_size == 0:
-                QMessageBox.critical(self, "Export Failed", f"Video file was not created:\n{file_path}")
-                return
-            QMessageBox.information(self, "Export Video", f"Tracking video exported successfully to:\n{file_path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Failed", f"An error occurred while exporting video:\n{e}")
+        self._export_canvas_video(
+            dialog_title="Export Tracking Visualization Video",
+            default_prefix="tracking_visualization_video",
+            plot_fn=self.display_tracking_visualization,
+            ax=getattr(self, 'ax_tracking_vis', None),
+            canvas=self.canvas_tracking_vis,
+            done_label="Tracking video",
+            source_stack=vis_stack,
+            locked_contrast_builder=_build_bounds,
+        )
 
     def setup_export_tab(self):
         """

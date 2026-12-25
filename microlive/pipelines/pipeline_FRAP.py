@@ -153,14 +153,12 @@ def find_frap_coordinates(image_TXY, frap_time, stable_FRAP_channel, min_diamete
     tuple
         Coordinates of the ROI center and its radius if a suitable region is found, else None.
     """
-    z = 0  # Use first Z-slice, adjust if needed
-    channel = stable_FRAP_channel  # The channel to use for detection
     if frap_time <= 0:
         raise ValueError("frap_time must be greater than 0 to compare frames.")
 
     # Extract frames before and after FRAP
-    image_before_frap = image_TXY[frap_time - 1] #, :, :, channel]
-    image_after_frap = image_TXY[frap_time]#, :, :, channel]
+    image_before_frap = image_TXY[frap_time - 1]
+    image_after_frap = image_TXY[frap_time]
 
     # Compute the difference image
     diff_image = image_after_frap.astype(np.float32) - image_before_frap.astype(np.float32)
@@ -199,8 +197,7 @@ def find_frap_coordinates(image_TXY, frap_time, stable_FRAP_channel, min_diamete
 
     # Return the coordinates and radius if a suitable region was found
     if best_region:
-        #print(best_region.centroid[1], best_region.centroid[0] )
-        return best_region.centroid[1], best_region.centroid[0] 
+        return best_region.centroid[1], best_region.centroid[0]
     else:
         return None, None
 
@@ -242,7 +239,6 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
     # Helper function to run Cellpose with MPS sparse CPU retry (preserving exact model weights)
     def _run_cellpose_eval(model_holder, key, image, model_spec, **kwargs):
         """Run Cellpose evaluation with MPS sparse CPU retry; propagate real errors."""
-        nonlocal use_gpu
         model = model_holder[key]
         try:
             with PatchMPSFloat64():
@@ -267,7 +263,6 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
                     else:
                         cpu_model = models.CellposeModel(gpu=False, model_type=spec_val)
                     model_holder[key] = cpu_model
-                    use_gpu = False
                     kwargs.pop('resample', None)
                     return cpu_model.eval(image, **kwargs)[0]
             logger.error(f"Cellpose RuntimeError: {e}")
@@ -326,17 +321,14 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         # Get unique mask labels (excluding background)
         mask_labels = np.unique(masks_frap)
         mask_labels = mask_labels[mask_labels != 0]
-        if mask_labels is not None:
-            for label in mask_labels:
-                mask = masks_frap == label
-                image_TXY_masked = image_TXY * mask
-                x_coord_frap_roi, y_coord_frap_roi = find_frap_coordinates(image_TXY_masked, frap_time, stable_FRAP_channel, min_diameter=min_diameter)
-                if x_coord_frap_roi is not None:
-                    selected_mask_frap = mask
-                    selected_mask_frap = binary_dilation(selected_mask_frap, iterations=num_pixels_to_dilate).astype('int')
-                    break
-            else:
-                selected_mask_frap = None
+        for label in mask_labels:
+            mask = masks_frap == label
+            image_TXY_masked = image_TXY * mask
+            x_coord_frap_roi, y_coord_frap_roi = find_frap_coordinates(image_TXY_masked, frap_time, stable_FRAP_channel, min_diameter=min_diameter)
+            if x_coord_frap_roi is not None:
+                selected_mask_frap = mask
+                selected_mask_frap = binary_dilation(selected_mask_frap, iterations=num_pixels_to_dilate).astype('int')
+                break
         else:
             selected_mask_frap = None
     else:
@@ -433,13 +425,10 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
 
     # Create pseudo-cytosol masks
     pseudo_cytosol_masks_TXY = np.zeros_like(masks_TXY)
-    # Dilate the nucleus masks
-    dilated_nucleus_masks = binary_dilation(masks_TXY, iterations=5)
-    for i in range(masks_TXY.shape[0]):   
-        dilated_nucleus_masks[i] = binary_dilation(masks_TXY[i], iterations=pixel_dilation_pseudo_cytosol).astype('int') 
-        # Subtract the dilated nucleus masks from the sum of all masks
-        temp_pseudo_cytosol_masks_TXY =  dilated_nucleus_masks[i] - masks_TXY[i] 
-        pseudo_cytosol_masks_TXY[i] = temp_pseudo_cytosol_masks_TXY > 0
+    for i in range(masks_TXY.shape[0]):
+        dilated_frame = binary_dilation(masks_TXY[i], iterations=pixel_dilation_pseudo_cytosol).astype('int')
+        # Subtract the nucleus mask from the dilated mask
+        pseudo_cytosol_masks_TXY[i] = (dilated_frame - masks_TXY[i]) > 0
     pseudo_cytosol_masks_TXY = pseudo_cytosol_masks_TXY.astype('int')
     return masks_TXY, background_mask, pseudo_cytosol_masks_TXY
 
@@ -453,7 +442,6 @@ def create_image_arrays(list_concatenated_images, selected_image=0, FRAP_channel
     
     
     image_TXY = image_TZXYC[:,0,:,:,FRAP_channel_to_quantify] # shape (T X Y)
-    image_TXY_8bit = _scale_to_255(image_TXY)
 
     # Determine stable reference channel for segmentation
     num_channels = image_TZXYC.shape[-1]
@@ -740,7 +728,7 @@ def detect_roi_by_difference(
         edges = canny(neg, sigma=2)
         r = int(round(min_diameter/2))
         hres = hough_circle(edges, [r])
-        acc, cx, cy, rad = hough_circle_peaks(hres, [r], total_num_peaks=1)
+        _, cx, cy, _ = hough_circle_peaks(hres, [r], total_num_peaks=1)
         if cx.size:
             candidates = [(1.0, (cy[0], cx[0]))]
 
@@ -754,13 +742,6 @@ def detect_roi_by_difference(
         # build track
         coords = np.tile([cx, cy], (T,1))
 
-        # clamp displacements
-        if max_roi_displacement_px is not None:
-            deltas = np.diff(coords, axis=0)
-            too_big = np.sum(deltas**2, axis=1) > max_roi_displacement_px**2
-            for idx in np.where(too_big)[0] + 1:
-                coords[idx] = coords[idx-1]
-
         # sample intensity trace
         roi_int = get_roi_pixel_values(
             image_TZXYC=image_TZXYC_masked,
@@ -772,9 +753,8 @@ def detect_roi_by_difference(
 
         # validate: stable before bleach
         base   = roi_int[:frap_time]
-        baseline, pre_std = base.mean(), base.std()
+        baseline = base.mean()
         drop      = roi_int[frap_time+1]
-        recovery  = roi_int[-1] - roi_int[frap_time]
 
         if drop <= baseline * roi_drop_threshold:
             # success
@@ -813,8 +793,6 @@ def detect_roi_by_tracking(
         # Use similar logic as in find_frap_roi's else branch
         list_max_percentile = np.linspace(95, 100, 5, dtype=int)
         list_binary_iterations = np.linspace(1, 10, 5, dtype=int)
-        num_frames = image_TZXYC.shape[0]
-        break_condition_met = False
         for max_percentile in list_max_percentile:
             for binary_iterations in list_binary_iterations:
                 try:
@@ -946,9 +924,6 @@ def find_frap_roi(
             selected_color_channel=FRAP_channel_to_quantify,
             mask_intensity_background=mask_intensity_background,
         )
-        # Reject if the ROI’s average intensity is too low
-        # if np.mean(mean_roi_frap) < 10:
-        #     return None, None, None, None
         mean_roi_frap_normalized = mean_roi_frap / np.mean(mean_roi_frap[:frap_time])
         return mean_roi_frap, mean_roi_frap_normalized, coordinates_roi, df_selected_trajectory
     else:
@@ -1021,7 +996,6 @@ def plot_images_frap(image_TZXYC, list_selected_frames=None, subtitle= None, sho
                 # plot the frame numbers as integers
             else:
                 current_ax.set_title(f'Frame index ({int(frame)})', fontsize=10)
-            #current_ax.set_title(f'Frame ({frame})', fontsize=10)
             if i == 0:
                 current_ax.set_ylabel(f'Ch {ch}' if selected_color_channel is None else f'Selected Ch {selected_color_channel}', fontsize=10)
             if show_grid:
@@ -1049,9 +1023,8 @@ def plot_images_frap(image_TZXYC, list_selected_frames=None, subtitle= None, sho
         plt.close(fig)
 
 
-def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_frap, mask_intensity_nucleus, mask_intensity_pseudo_cytosol, mask_intensity_background, frap_time,save_plot=False, plot_name='temp.png', show_plot=True):
-    use_normalized_frap_int = False
-    # plot the intensity of the mask for all frames. 
+def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_frap, mask_intensity_nucleus, mask_intensity_pseudo_cytosol, mask_intensity_background, frap_time,save_plot=False, plot_name='temp.png', show_plot=True, use_normalized_frap_int=False):
+    # plot the intensity of the mask for all frames.
     fig, ax = plt.subplots(1, 4, figsize=(10, 2.5))
     sliding_window = 5
     if use_normalized_frap_int:

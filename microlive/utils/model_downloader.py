@@ -164,20 +164,15 @@ def download_url_to_file(
         logger.info(f"Successfully downloaded model to {dst_path}")
 
     except (ValueError, URLError, HTTPError):
-        if f is not None and not f.closed:
-            f.close()
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-            tmp_path = None
         raise
     except Exception as e:
-        if f is not None and not f.closed:
-            f.close()
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-            tmp_path = None
         raise RuntimeError(f"Download failed: {e}")
     finally:
+        if f is not None and not f.closed:
+            try:
+                f.close()
+            except Exception:
+                pass
         if u is not None:
             try:
                 u.close()

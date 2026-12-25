@@ -1489,3 +1489,114 @@ def test_wave_b_engine_and_ml_regressions(tmp_path):
     assert captured_rgb and float(np.max(captured_rgb[0][..., 0])) == 0.0 and float(np.max(captured_rgb[0][..., 1])) > 0.0  # red (Ch1) stays 0, green (Ch0) nonzero
 
 
+def test_wave_c_dedup_and_cleanup_regressions(tmp_path, caplog):
+    """Regressions for Wave C deduplication, temp-file cleanup, and dead-code removal."""
+    from microlive.utils import model_downloader
+
+    # 1. _list_labeled_crop_paths raises on empty dir and sorts/labels PNGs consistently
+    empty_dir = tmp_path / "empty_wc"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="No PNG crops"):
+        ML._list_labeled_crop_paths(empty_dir)
+
+    crop_dir = tmp_path / "crops_wc"
+    crop_dir.mkdir()
+    (crop_dir / "b_particle.png").write_bytes(b"x")
+    (crop_dir / "a_no_particle.png").write_bytes(b"x")
+    files, labels = ML._list_labeled_crop_paths(crop_dir)
+    assert [Path(p).name for p in files] == ["a_no_particle.png", "b_particle.png"]
+    assert labels == [0, 1]
+
+    # 2. download_url_to_file closes & removes temp file even on BaseException (KeyboardInterrupt)
+    dst_dir = tmp_path / "dl"
+    dst_dir.mkdir()
+    dst_file = dst_dir / "model.pt"
+
+    class _AbortStream:
+        def __init__(self):
+            self.calls = 0
+            self.closed = False
+
+        def info(self):
+            return SimpleNamespace(get_all=lambda _k: None)
+
+        def read(self, _n):
+            self.calls += 1
+            if self.calls == 1:
+                return b"partial"
+            raise KeyboardInterrupt("simulated abort")
+
+        def close(self):
+            self.closed = True
+
+    fake_stream = _AbortStream()
+    with patch.object(model_downloader, "urlopen", return_value=fake_stream):
+        with pytest.raises(KeyboardInterrupt, match="simulated abort"):
+            model_downloader.download_url_to_file("https://example.invalid/m.pt", dst_file, progress=False)
+    assert fake_stream.closed is True
+    assert list(dst_dir.iterdir()) == []
+
+    # 3. _sanitize_spot_detection_image preserves native dtypes and cleans NaN/Inf
+    u16 = np.array([[0, 10]], dtype=np.uint16)
+    assert mi._sanitize_spot_detection_image(u16).dtype == np.uint16
+    f32 = np.array([[1.0, np.nan, np.inf, -np.inf, 5.0]], dtype=np.float32)
+    f32_clean = mi._sanitize_spot_detection_image(f32)
+    assert f32_clean.dtype == np.float32 and np.all(np.isfinite(f32_clean))
+    assert f32_clean[0, 1] == pytest.approx(3.0)
+    assert f32_clean[0, 2] == pytest.approx(5.0)
+    assert f32_clean[0, 3] == pytest.approx(1.0)
+
+    # 4. Photobleaching._build_roi_mask works and malformed precalculated_list_decay_rates logs warning
+    mov_pb = np.zeros((6, 1, 16, 16, 1), dtype=np.float32)
+    for t in range(6):
+        mov_pb[t, :, :, :, 0] = 100.0 * np.exp(-0.15 * t)
+    mask_pb = np.ones((16, 16), dtype=bool)
+    pb = mi.Photobleaching(
+        mov_pb, mask_YX=mask_pb, mode="inside_cell",
+        precalulated_list_decay_rates=["bad", "entry"], show_plot=False,
+    )
+    assert pb._build_roi_mask().shape == (16, 16)
+    with caplog.at_level(logging.WARNING):
+        pb.apply_photobleaching_correction()
+    assert any("malformed decay rate" in rec.message for rec in caplog.records)
+
+    # 5. Correlation linear vs multi-tau lag-0 parity after _prepare_sample_pair extraction
+    rng = np.random.default_rng(7)
+    arr_c = 10.0 + rng.normal(0.0, 1.5, size=(6, 40))
+    c_lin, _, lags_lin, _, _ = mi.Correlation(
+        arr_c, max_lag=10, multi_tau=False, return_full=False,
+        use_linear_projection_for_lag_0=False, nan_handling="ignore", show_plot=False
+    ).run()
+    c_mt, _, lags_mt, _, _ = mi.Correlation(
+        arr_c, max_lag=10, multi_tau=True, return_full=False,
+        use_linear_projection_for_lag_0=False, nan_handling="ignore", show_plot=False
+    ).run()
+    assert lags_lin[0] == 0 and lags_mt[0] == 0
+    assert c_lin[0] == pytest.approx(c_mt[0], rel=1e-6, abs=1e-6)
+
+    # 6. Plots.plot_trajectories_and_mask reuses contours without mutating 2D/image subplots
+    img_tm = np.zeros((1, 2, 20, 20, 1), dtype=np.uint16)
+    m_tm = np.zeros((20, 20), dtype=np.uint16)
+    m_tm[5:12, 6:15] = 1
+    df_tm = pd.DataFrame([
+        {"frame": 0, "particle": 1, "cell_id": 1, "z": 1, "y": 8.0, "x": 10.0},
+        {"frame": 1, "particle": 1, "cell_id": 1, "z": 1, "y": 9.0, "x": 11.0},
+    ])
+    with patch.object(mi.Utilities, "masks_to_contours", wraps=mi.Utilities().masks_to_contours) as spy_c:
+        mi.Plots().plot_trajectories_and_mask(
+            df_tm, m_tm, filtered_image=img_tm, plot_type="both", show_plot=False
+        )
+    plt.close("all")
+    assert spy_c.call_count == 1
+
+    # 7. Plots.plot_image_pixel_intensity_distribution handles 1-channel and 2-channel cleanly
+    mi.Plots().plot_image_pixel_intensity_distribution(
+        np.arange(100, dtype=np.float32).reshape(10, 10, 1), show_plot=False
+    )
+    mi.Plots().plot_image_pixel_intensity_distribution(
+        np.arange(200, dtype=np.float32).reshape(10, 10, 2), show_plot=False
+    )
+    plt.close("all")
+
+
+

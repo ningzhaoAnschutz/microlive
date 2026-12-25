@@ -61,7 +61,7 @@ def pipeline_particle_tracking(
     z_spot_size_in_px=2,
     maximum_spots_cluster=4,
     cluster_radius_nm=500,
-    MINIMAL_SNR=0.5,
+    MINIMAL_SNR=DEFAULT_MINIMAL_SNR,
     diameter_cytosol=300,
     diameter_nucleus=200,
     segmentation_selection_metric='max_area',
@@ -198,9 +198,9 @@ def pipeline_particle_tracking(
         pixel_xy_um,
         voxel_z_um,
         channel_names,
-        number_color_channels,
+        _,
         list_time_intervals,
-        bit_depth,
+        _,
         *_,
     ) = reader.read()
 
@@ -225,6 +225,48 @@ def pipeline_particle_tracking(
     else:
         selected_indices = range(len(list_names))
 
+    common_kwargs = dict(
+        data_folder_path=data_folder_path,
+        channels_spots=channels_spots,
+        max_spots_for_threshold=max_spots_for_threshold,
+        show_plot=show_plot,
+        channels_cytosol=channels_cytosol,
+        channels_nucleus=channels_nucleus,
+        min_length_trajectory=min_length_trajectory,
+        yx_spot_size_in_px=yx_spot_size_in_px,
+        z_spot_size_in_px=z_spot_size_in_px,
+        maximum_spots_cluster=maximum_spots_cluster,
+        cluster_radius_nm=cluster_radius_nm,
+        MINIMAL_SNR=MINIMAL_SNR,
+        diameter_cytosol=diameter_cytosol,
+        diameter_nucleus=diameter_nucleus,
+        segmentation_selection_metric=segmentation_selection_metric,
+        list_images=list_images_complete,
+        list_names=list_names,
+        channel_names=channel_names,
+        recalculate_mask=recalculate_mask,
+        optimization_segmentation_method=optimization_segmentation_method,
+        pretrained_model_cyto_segmentation=pretrained_model_cyto_segmentation,
+        use_watershed=use_watershed,
+        apply_photobleaching_correction=apply_photobleaching_correction,
+        photobleaching_mode=photobleaching_mode,
+        use_maximum_projection=use_maximum_projection,
+        max_lag_for_MSD=max_lag_for_MSD,
+        step_size_in_sec=step_size_in_sec,
+        separate_clusters_and_spots=separate_clusters_and_spots,
+        maximum_range_search_pixels=maximum_range_search_pixels,
+        max_percentage_empty_data_in_trajectory=max_percentage_empty_data_in_trajectory,
+        memory=memory,
+        particle_detection_threshold=particle_detection_threshold,
+        results_folder_path=results_folder_path,
+        calculate_MSD=calculate_MSD,
+        calculate_correlations=calculate_correlations,
+        save_croparray=save_croparray,
+        link_particles=link_particles,
+        fast_gaussian_fit=fast_gaussian_fit,
+        snr_method=snr_method,
+    )
+
     # Batch processing: process all images if selected_image is None
     if selected_image is None:
         list_df = []
@@ -238,49 +280,11 @@ def pipeline_particle_tracking(
             scene_pixel_xy_um, scene_voxel_z_um = _scene_voxels_um(idx)
 
             df, masks, image, diffusion_coefficient = process_single_image(
-                data_folder_path=data_folder_path,
                 selected_image=idx,
-                channels_spots=channels_spots,
-                max_spots_for_threshold=max_spots_for_threshold,
-                show_plot=show_plot,
-                channels_cytosol=channels_cytosol,
-                channels_nucleus=channels_nucleus,
-                min_length_trajectory=min_length_trajectory,
-                yx_spot_size_in_px=yx_spot_size_in_px,
-                z_spot_size_in_px=z_spot_size_in_px,
-                maximum_spots_cluster=maximum_spots_cluster,
-                cluster_radius_nm=cluster_radius_nm,
-                MINIMAL_SNR=MINIMAL_SNR,
-                diameter_cytosol=diameter_cytosol,
-                diameter_nucleus=diameter_nucleus,
-                segmentation_selection_metric=segmentation_selection_metric,
-                list_images=list_images_complete,
-                list_names=list_names,
                 pixel_xy_um=scene_pixel_xy_um,
                 voxel_z_um=scene_voxel_z_um,
-                channel_names=channel_names,
                 image_time_interval=list_time_intervals[idx],
-                recalculate_mask=recalculate_mask,
-                optimization_segmentation_method=optimization_segmentation_method,
-                pretrained_model_cyto_segmentation=pretrained_model_cyto_segmentation,
-                use_watershed=use_watershed,
-                apply_photobleaching_correction=apply_photobleaching_correction,
-                photobleaching_mode=photobleaching_mode,
-                use_maximum_projection=use_maximum_projection,
-                max_lag_for_MSD=max_lag_for_MSD,
-                step_size_in_sec=step_size_in_sec,
-                separate_clusters_and_spots=separate_clusters_and_spots,
-                maximum_range_search_pixels=maximum_range_search_pixels,
-                max_percentage_empty_data_in_trajectory=max_percentage_empty_data_in_trajectory,
-                memory=memory,
-                particle_detection_threshold=particle_detection_threshold,
-                results_folder_path=results_folder_path,
-                calculate_MSD=calculate_MSD,
-                calculate_correlations=calculate_correlations,
-                save_croparray=save_croparray,
-                link_particles=link_particles,
-                fast_gaussian_fit=fast_gaussian_fit,
-                snr_method=snr_method,
+                **common_kwargs,
             )
 
             # Skip empty results
@@ -308,49 +312,11 @@ def pipeline_particle_tracking(
         # Single image processing
         scene_pixel_xy_um, scene_voxel_z_um = _scene_voxels_um(selected_image)
         df, masks, image, diffusion_coefficient = process_single_image(
-            data_folder_path=data_folder_path,
             selected_image=selected_image,
-            channels_spots=channels_spots,
-            max_spots_for_threshold=max_spots_for_threshold,
-            show_plot=show_plot,
-            channels_cytosol=channels_cytosol,
-            channels_nucleus=channels_nucleus,
-            min_length_trajectory=min_length_trajectory,
-            yx_spot_size_in_px=yx_spot_size_in_px,
-            z_spot_size_in_px=z_spot_size_in_px,
-            maximum_spots_cluster=maximum_spots_cluster,
-            cluster_radius_nm=cluster_radius_nm,
-            MINIMAL_SNR=MINIMAL_SNR,
-            diameter_cytosol=diameter_cytosol,
-            diameter_nucleus=diameter_nucleus,
-            segmentation_selection_metric=segmentation_selection_metric,
-            list_images=list_images_complete,
-            list_names=list_names,
             pixel_xy_um=scene_pixel_xy_um,
             voxel_z_um=scene_voxel_z_um,
-            channel_names=channel_names,
             image_time_interval=list_time_intervals[selected_image],
-            recalculate_mask=recalculate_mask,
-            optimization_segmentation_method=optimization_segmentation_method,
-            pretrained_model_cyto_segmentation=pretrained_model_cyto_segmentation,
-            use_watershed=use_watershed,
-            apply_photobleaching_correction=apply_photobleaching_correction,
-            photobleaching_mode=photobleaching_mode,
-            use_maximum_projection=use_maximum_projection,
-            max_lag_for_MSD=max_lag_for_MSD,
-            step_size_in_sec=step_size_in_sec,
-            separate_clusters_and_spots=separate_clusters_and_spots,
-            maximum_range_search_pixels=maximum_range_search_pixels,
-            max_percentage_empty_data_in_trajectory=max_percentage_empty_data_in_trajectory,
-            memory=memory,
-            particle_detection_threshold=particle_detection_threshold,
-            results_folder_path=results_folder_path,
-            calculate_MSD=calculate_MSD,
-            calculate_correlations=calculate_correlations,
-            save_croparray=save_croparray,
-            link_particles=link_particles,
-            fast_gaussian_fit=fast_gaussian_fit,
-            snr_method=snr_method,
+            **common_kwargs,
         )
 
         return df, [df], [masks], [image], [diffusion_coefficient]
@@ -374,7 +340,7 @@ def process_single_image(
     z_spot_size_in_px=2,
     maximum_spots_cluster=4,
     cluster_radius_nm=500,
-    MINIMAL_SNR=0.5,
+    MINIMAL_SNR=DEFAULT_MINIMAL_SNR,
     diameter_cytosol=300,
     diameter_nucleus=200,
     segmentation_selection_metric='max_area',
@@ -507,8 +473,6 @@ def process_single_image(
     current_dir = pathlib.Path().absolute()
 
     if results_folder_path is not None:
-        if not isinstance(results_folder_path, pathlib.Path):
-            results_folder_path = pathlib.Path(results_folder_path)
         results_folder = results_folder_path.joinpath(results_name)
     else:
         results_folder = current_dir.joinpath('results_live_cell', results_name)
@@ -714,7 +678,7 @@ def process_single_image(
     # Plot histograms for SNR
     selected_field = 'snr'
     plot_name_snr = results_folder.joinpath(f'spots_{selected_field}.png')
-    mean_snr = mi.Plots().plot_histograms_from_df(
+    mi.Plots().plot_histograms_from_df(
         df_tracking,
         selected_field=selected_field,
         figsize=(8, 2),
@@ -729,7 +693,7 @@ def process_single_image(
     # Plot histograms for spot intensity
     selected_field = 'spot_int'
     plot_name_int = results_folder.joinpath(f'spots_{selected_field}.png')
-    mean_int = mi.Plots().plot_histograms_from_df(
+    mi.Plots().plot_histograms_from_df(
         df_tracking,
         selected_field=selected_field,
         figsize=(8, 2),
@@ -838,7 +802,7 @@ def process_single_image(
     filtered_image = mi.Utilities().gaussian_laplace_filter_image(
         corrected_image, list_spot_size_px, list_voxels
     )
-    croparray_filtered, mean_crop_filtered, first_appearance, crop_size, _ = mi.CropArray(
+    croparray_filtered, mean_crop_filtered, _, crop_size, _ = mi.CropArray(
         image=filtered_image,
         df_crops=df_tracking,
         crop_size=crop_size,
@@ -946,13 +910,7 @@ def process_single_image(
         )
 
         plot_name_AC_ch0 = results_folder.joinpath('AC_plot_ch0.png')
-        (
-            mean_correlation_ch0,
-            std_correlation_ch0,
-            lags_ch0,
-            correlations_array_ch0,
-            dwell_time_ch0
-        ) = mi.Correlation(
+        mi.Correlation(
             primary_data=intensity_array_ch0_short,
             max_lag=None,
             nan_handling='ignore',
@@ -969,13 +927,7 @@ def process_single_image(
 
         if array_ch1 is not None:
             plot_name_AC_ch1 = results_folder.joinpath('AC_plot_ch1.png')
-            (
-                mean_correlation_ch1,
-                std_correlation_ch1,
-                lags_ch1,
-                correlations_array_ch1,
-                dwell_time_ch1
-            ) = mi.Correlation(
+            mi.Correlation(
                 primary_data=intensity_array_ch1_short,
                 max_lag=None,
                 nan_handling='ignore',
@@ -992,13 +944,7 @@ def process_single_image(
 
             # Plot cross-correlation
             plot_name_cross_correlation = results_folder.joinpath('cross_correlation.png')
-            (
-                mean_cross_correlation,
-                std_cross_correlation,
-                lags_cross_correlation,
-                cross_correlations_array,
-                max_lag
-            ) = mi.Correlation(
+            mi.Correlation(
                 primary_data=intensity_array_ch0_short,
                 secondary_data=intensity_array_ch1_short,
                 max_lag=None,

@@ -2682,4 +2682,58 @@ def test_wave_b_gui_regressions(design_window, monkeypatch):
     assert "0.100 µm/s" in stats_text
 
 
+def test_wave_c_gui_dedup_regressions(design_window, tmp_path):
+    """Regressions for Wave C GUI deduplication and cleanup fixes."""
+    win = design_window
+
+    # 1. reset_registration_tab delegates to reset_registration_state (resets _registration_generation & clears reg_roi_rect)
+    win._registration_generation = 7
+    dummy_rect = SimpleNamespace(remove=lambda: None)
+    win.reg_roi_rect = dummy_rect
+    win.registered_image = np.zeros((2, 1, 8, 8, 1), dtype=np.uint16)
+    win.reset_registration_tab()
+    assert win._registration_generation == 0
+    assert win.reg_roi_rect is None
+    assert win.registered_image is None
+
+    # 2. export_tracking_visualization_video delegates to _export_canvas_video
+    win.image_stack = np.zeros((2, 1, 16, 16, 1), dtype=np.uint16)
+    win.df_tracking = pd.DataFrame({
+        "frame": [0, 1], "particle": [0, 0], "cell_id": [1, 1],
+        "spot_type": [0, 0], "x": [8.0, 8.0], "y": [8.0, 8.0],
+    })
+    with patch.object(win, "_export_canvas_video") as m_export:
+        win.export_tracking_visualization_video()
+    m_export.assert_called_once()
+    assert m_export.call_args.kwargs["default_prefix"] == "tracking_visualization_video"
+
+    # 3. _export_time_course_image & _export_correlation_image restore original axis font sizes
+    ax_tc = win.figure_time_course.add_subplot(111)
+    ax_tc.plot([0, 1], [1, 2])
+    ax_tc.set_title("TC", fontsize=9)
+    ax_tc.set_xlabel("X", fontsize=8)
+    ax_tc.set_ylabel("Y", fontsize=7)
+    ax_tc.tick_params(axis="both", labelsize=6)
+    out_tc = tmp_path / "tc_export.png"
+    win._export_time_course_image(str(out_tc))
+    assert out_tc.exists() and out_tc.stat().st_size > 0
+    assert ax_tc.title.get_fontsize() == pytest.approx(9.0)
+    assert ax_tc.xaxis.label.get_fontsize() == pytest.approx(8.0)
+    assert ax_tc.yaxis.label.get_fontsize() == pytest.approx(7.0)
+
+    win.correlation_results = [{"type": "autocorrelation"}]
+    ax_corr = win.figure_correlation.add_subplot(111)
+    ax_corr.plot([0, 1], [1, 0.5])
+    ax_corr.set_title("Corr", fontsize=10)
+    ax_corr.set_xlabel("Lag", fontsize=9)
+    ax_corr.set_ylabel("G", fontsize=8)
+    out_corr = tmp_path / "corr_export.png"
+    win._export_correlation_image(str(out_corr))
+    assert out_corr.exists() and out_corr.stat().st_size > 0
+    assert ax_corr.title.get_fontsize() == pytest.approx(10.0)
+    assert ax_corr.xaxis.label.get_fontsize() == pytest.approx(9.0)
+    assert ax_corr.yaxis.label.get_fontsize() == pytest.approx(8.0)
+
+
+
 

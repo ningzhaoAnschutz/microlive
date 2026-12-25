@@ -87,65 +87,10 @@ def load_images(data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm):
             - voxel_z_nm: float
             - channel_names: list[str] or None
     """
-    data_path = Path(data_path).expanduser()
-    if not data_path.exists():
-        raise FileNotFoundError(f"Data path does not exist: {data_path}")
-
-    # --- LIF file ---
-    if data_path.is_file() and data_path.suffix.lower() in LIF_SUFFIXES:
-        return load_bioio(mi.ReadLif, data_path, pixel_size_xy_nm, voxel_size_z_nm)
-
-    # --- CZI file ---
-    if data_path.is_file() and data_path.suffix.lower() in CZI_SUFFIXES:
-        return load_bioio(mi.ReadCzi, data_path, pixel_size_xy_nm, voxel_size_z_nm)
-
-    # --- Single TIFF ---
-    if data_path.is_file() and data_path.suffix.lower() in TIFF_SUFFIXES:
-        img = load_single_tiff(data_path, input_axis_order)
-        return [img], [data_path.stem], pixel_size_xy_nm, voxel_size_z_nm, None
-
-    # --- Folder: mix of TIFF / LIF / CZI accepted ---
-    if data_path.is_dir():
-        all_suffixes = TIFF_SUFFIXES | LIF_SUFFIXES | CZI_SUFFIXES
-        file_paths = sorted([p for p in data_path.iterdir()
-                             if p.is_file() and not p.name.startswith('.')
-                             and p.suffix.lower() in all_suffixes])
-        if not file_paths:
-            raise FileNotFoundError(
-                f"No TIFF/LIF/CZI files found in directory: {data_path}"
-            )
-        images, names = [], []
-        pixel_xy_nm, voxel_z_nm = pixel_size_xy_nm, voxel_size_z_nm
-        channel_names = None
-        for p in file_paths:
-            suf = p.suffix.lower()
-            # Include the file extension in the fallback name so that
-            # ``sample.tif`` and ``sample.lif`` in the same folder land in
-            # distinct output sub-folders instead of overwriting each other.
-            base = f"{p.stem}_{p.suffix.lstrip('.').lower()}"
-            if suf in TIFF_SUFFIXES:
-                images.append(load_single_tiff(p, input_axis_order))
-                names.append(base)
-            else:
-                reader_cls = mi.ReadLif if suf in LIF_SUFFIXES else mi.ReadCzi
-                sub_images, sub_names, sub_xy, sub_z, sub_chn = load_bioio(
-                    reader_cls, p, pixel_size_xy_nm, voxel_size_z_nm
-                )
-                images.extend(sub_images)
-                # Multi-scene files: prefix with stem + '__<scene>'; single
-                # scene: use the extension-qualified base.
-                names.extend([f"{p.stem}__{n}" if len(sub_names) > 1 else base
-                              for n in sub_names])
-                # First multi-scene file wins for pixel size + channel names
-                if channel_names is None and sub_chn is not None:
-                    channel_names = sub_chn
-                    pixel_xy_nm, voxel_z_nm = sub_xy, sub_z
-        return images, names, pixel_xy_nm, voxel_z_nm, channel_names
-
-    raise ValueError(
-        f"Unsupported data_path: {data_path}. Expected a .tif/.tiff, .lif, "
-        "or .czi file, or a directory containing any of these."
+    images, names, pixel_xy_nm, voxel_z_nm, channel_names, _ = load_images_with_voxels(
+        data_path, input_axis_order, pixel_size_xy_nm, voxel_size_z_nm
     )
+    return images, names, pixel_xy_nm, voxel_z_nm, channel_names
 
 
 _WIN_RESERVED_NAMES = {
@@ -2160,12 +2105,12 @@ def pipeline_multicell_spot_detection(
                     )
 
         # --- Iterate ---
+        render_for_output = bool(save_pdf_report or save_individual_images)
         all_spots_df = []
         all_cells_df = []
         overlay_paths = []
         overlay_labels = []
         extra_pages_per_image = []
-        cell_dirs_per_image = []
         processed = []
         rejected = []
         thresholds_per_image = {}
@@ -2209,11 +2154,13 @@ def pipeline_multicell_spot_detection(
                     print(f"    segmentation: {n_cells} cells")
 
                 # --- Visualize inputs and segmentation (to temp dir) ---
-                render_raw_channels(image_TZYXC, channel_names,
-                                     tmp_image_dir / 'raw_channels.png')
-                render_segmentation(image_TZYXC, mask_cyto, mask_nuc, mask_cno,
-                                     channel_cytosol, channel_nucleus,
-                                     tmp_image_dir / 'segmentation.png')
+                if render_for_output:
+                    render_raw_channels(image_TZYXC, channel_names,
+                                         tmp_image_dir / 'raw_channels.png')
+                if save_individual_images:
+                    render_segmentation(image_TZYXC, mask_cyto, mask_nuc, mask_cno,
+                                         channel_cytosol, channel_nucleus,
+                                         tmp_image_dir / 'segmentation.png')
 
                 if save_masks and mask_cyto is not None:
                     tifffile.imwrite(str(image_dir / 'mask_cytosol.tif'),
@@ -2237,7 +2184,7 @@ def pipeline_multicell_spot_detection(
                     yx_spot_size_in_px, z_spot_size_in_px, scene_voxels,
                     max_spots_for_threshold,
                     save_plot_prefix=(tmp_image_dir / 'threshold_elbow')
-                    if any(t is None for t in thresholds) else None,
+                    if (render_for_output and any(t is None for t in thresholds)) else None,
                     threshold_sensitivity=threshold_sensitivity,
                     threshold_method=threshold_method,
                     mask_cytosol=mask_cyto,
@@ -2282,17 +2229,8 @@ def pipeline_multicell_spot_detection(
                     df_cells.to_csv(image_dir / 'cells.csv', index=False)
                     all_cells_df.append(df_cells)
 
-                # --- Render overlays (to temp dir) ---
-                overlay_path = tmp_image_dir / 'spots_overlay.png'
-                render_spots_overlay(image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                                      channels_spots, overlay_path,
-                                      visualization_z_slice=visualization_z_slice)
-                overlay_paths.append(overlay_path)
-                overlay_labels.append(name)
-
-                # --- Per-cell crops and galleries (to temp dir) ---
+                # --- Render overlays, per-cell crops, and galleries ---
                 image_extra_pages = []
-                image_cell_dir = None
                 pixel_size_um = scene_pixel_xy_nm / 1000.0
 
                 # Render per-cell crops only when explicitly requested
@@ -2304,38 +2242,47 @@ def pipeline_multicell_spot_detection(
                         crop_padding_px=crop_padding_px, crop_mode=crop_mode,
                         pixel_size_um=pixel_size_um,
                     )
-                    image_cell_dir = disk_cell_dir
 
-                gallery_path = tmp_image_dir / 'all_cells_gallery.png'
-                render_all_cells_gallery(
-                    image_TZYXC, df_spots, mask_cyto, mask_nuc,
-                    channels_spots, gallery_path,
-                    crop_padding_px=crop_padding_px, crop_mode=crop_mode,
-                    pixel_size_um=pixel_size_um,
-                )
+                if render_for_output:
+                    overlay_path = tmp_image_dir / 'spots_overlay.png'
+                    render_spots_overlay(image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                                          channels_spots, overlay_path,
+                                          visualization_z_slice=visualization_z_slice)
+                    overlay_paths.append(overlay_path)
+                    overlay_labels.append(name)
 
-                fov_path = tmp_image_dir / 'fov_overview.png'
-                render_fov_overview(
-                    image_TZYXC, mask_cyto, mask_nuc,
-                    channel_nucleus, channels_spots,
-                    fov_path, pixel_size_um=pixel_size_um,
-                )
+                    gallery_path = tmp_image_dir / 'all_cells_gallery.png'
+                    render_all_cells_gallery(
+                        image_TZYXC, df_spots, mask_cyto, mask_nuc,
+                        channels_spots, gallery_path,
+                        crop_padding_px=crop_padding_px, crop_mode=crop_mode,
+                        pixel_size_um=pixel_size_um,
+                    )
 
-                # Build PDF extra pages: raw channels first, then gallery pages
-                # (segmentation and FOV overview are excluded from PDF)
-                image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
-                # Gallery pages: each page contains up to 4 cell-rows
-                gallery_pages = sorted(
-                    tmp_image_dir.glob('gallery_page_*.png'),
-                    key=lambda p: int(m.group(1)) if (m := re.search(r'(\d+)$', p.stem)) else 0,
-                )
-                for gp in gallery_pages:
-                    page_num = gp.stem.replace('gallery_page_', '')
-                    image_extra_pages.append(
-                        (f'All cells gallery (page {page_num})', gp))
-                threshold_pngs = sorted(tmp_image_dir.glob('threshold_*.png'))
-                for thr_png in threshold_pngs:
-                    image_extra_pages.append(('Threshold selection', thr_png))
+                if save_individual_images:
+                    fov_path = tmp_image_dir / 'fov_overview.png'
+                    render_fov_overview(
+                        image_TZYXC, mask_cyto, mask_nuc,
+                        channel_nucleus, channels_spots,
+                        fov_path, pixel_size_um=pixel_size_um,
+                    )
+
+                if render_for_output:
+                    # Build PDF extra pages: raw channels first, then gallery pages
+                    # (segmentation and FOV overview are excluded from PDF)
+                    image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
+                    # Gallery pages: each page contains up to 4 cell-rows
+                    gallery_pages = sorted(
+                        tmp_image_dir.glob('gallery_page_*.png'),
+                        key=lambda p: int(m.group(1)) if (m := re.search(r'(\d+)$', p.stem)) else 0,
+                    )
+                    for gp in gallery_pages:
+                        page_num = gp.stem.replace('gallery_page_', '')
+                        image_extra_pages.append(
+                            (f'All cells gallery (page {page_num})', gp))
+                    threshold_pngs = sorted(tmp_image_dir.glob('threshold_*.png'))
+                    for thr_png in threshold_pngs:
+                        image_extra_pages.append(('Threshold selection', thr_png))
 
                 # Optionally copy all intermediate PNGs to permanent disk location
                 if save_individual_images:
@@ -2343,7 +2290,6 @@ def pipeline_multicell_spot_detection(
                                     dirs_exist_ok=True)
 
                 extra_pages_per_image.append(image_extra_pages)
-                cell_dirs_per_image.append(image_cell_dir)
 
                 processed.append(name)
 
@@ -2368,10 +2314,10 @@ def pipeline_multicell_spot_detection(
             df_all_cells.to_csv(results_folder_path / 'summary_cells.csv', index=False)
 
         summary_png = tmp_dir / 'summary_spot_counts.png'
-        render_batch_summary_plot(df_all_cells, channels_spots, summary_png)
-
         boxplot_png = tmp_dir / 'summary_spots_per_cell_boxplot.png'
-        render_spots_per_cell_boxplot(df_all_cells, channels_spots, boxplot_png)
+        if render_for_output:
+            render_batch_summary_plot(df_all_cells, channels_spots, summary_png)
+            render_spots_per_cell_boxplot(df_all_cells, channels_spots, boxplot_png)
 
         if save_individual_images:
             for png in [summary_png, boxplot_png]:
@@ -2440,7 +2386,6 @@ def pipeline_multicell_spot_detection(
                 results_folder_path / 'summary_report.pdf',
                 overlay_paths, overlay_labels, summary_png,
                 per_image_extra_pages=extra_pages_per_image,
-                per_image_cell_dirs=cell_dirs_per_image,
                 overview_pages=overview_pages,
             )
 
