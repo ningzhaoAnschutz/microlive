@@ -1,0 +1,51 @@
+cff-version: 1.2.0
+message: "If you use MicroLive in your research, please cite it using the metadata below."
+title: "MicroLive"
+type: software
+version: "1.0.44"
+license: "GPL-3.0-or-later"
+url: "https://github.com/ningzhaoAnschutz/microlive"
+repository-code: "https://github.com/ningzhaoAnschutz/microlive"
+authors:
+  - family-names: "Aguilera"
+    given-names: "Luis U."
+  - family-names: "Raymond"
+    given-names: "William S."
+  - family-names: "Sears"
+    given-names: "Rhiannon M."
+  - family-names: "Nowling"
+    given-names: "Nathan L."
+  - family-names: "Munsky"
+    given-names: "Brian"
+  - family-names: "Zhao"
+    given-names: "Ning"
+abstract: "A Python-based desktop GUI and library for live-cell microscopy image analysis, cell segmentation, particle tracking, colocalization, MSD, correlation, and single-molecule quantification."
+keywords:
+  - microscopy
+  - live-cell
+  - single-molecule
+  - particle-tracking
+  - cellpose
+  - colocalization
+  - image-analysis
+  - bioimaging
+preferred-citation:
+  type: article
+  title: "MicroLive: An Image Processing Toolkit for Quantifying Live-cell Single-Molecule Microscopy"
+  authors:
+    - family-names: "Aguilera"
+      given-names: "Luis U."
+    - family-names: "Raymond"
+      given-names: "William S."
+    - family-names: "Sears"
+      given-names: "Rhiannon M."
+    - family-names: "Nowling"
+      given-names: "Nathan L."
+    - family-names: "Munsky"
+      given-names: "Brian"
+    - family-names: "Zhao"
+      given-names: "Ning"
+  journal: "Bioinformatics Advances"
+  year: 2026
+  pages: "vbag095"
+  doi: "10.1093/bioadv/vbag095"

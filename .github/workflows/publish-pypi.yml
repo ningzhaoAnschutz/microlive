@@ -1,0 +1,168 @@
+# Publish MicroLive to PyPI via OpenID Connect Trusted Publishing (environment: pypi).
+# One-time setup: add GitHub Trusted Publisher on PyPI (ningzhaoAnschutz/microlive,
+# workflow publish-pypi.yml, environment pypi) and create the 'pypi' environment in GitHub.
+
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify distributions
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install build and validation tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build>=1.2" "twine>=6.0"
+
+      - name: Verify release tag matches package and CITATION.cff versions
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          init_text = Path("microlive/__init__.py").read_text(encoding="utf-8")
+          ver_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.MULTILINE)
+          if not ver_match:
+              raise SystemExit("Could not read __version__ from microlive/__init__.py")
+          pkg_version = ver_match.group(1)
+
+          tag_version = os.environ["RELEASE_TAG"].removeprefix("v")
+          if pkg_version != tag_version:
+              raise SystemExit(
+                  f"microlive/__init__.py version ({pkg_version!r}) does not match release tag ({tag_version!r})"
+              )
+
+          cff_text = Path("CITATION.cff").read_text(encoding="utf-8")
+          cff_match = re.search(r'^version:\s*"?([^"\s]+)"?\s*$', cff_text, re.MULTILINE)
+          if not cff_match or cff_match.group(1) != pkg_version:
+              raise SystemExit(
+                  f"CITATION.cff version ({cff_match.group(1) if cff_match else None!r}) does not match {pkg_version!r}"
+              )
+          print(f"Verified release tag v{tag_version} matches package and CITATION.cff.")
+          PY
+
+      - name: Build sdist and wheel
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Verify wheel and sdist contents
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+
+          required_wheel = {
+              "microlive/data/models/spot_detection_cnn.pth",
+              "microlive/data/icons/icon_aurora_app.icns",
+              "microlive/data/icons/icon_aurora_app.ico",
+              "microlive/data/icons/icon_aurora_app.png",
+              "microlive/data/icons/icon_gui.png",
+              "microlive/data/icons/icon_micro.png",
+          }
+          forbidden_tokens = (
+              "security_app.py",
+              "software_distribution/",
+              "notebooks/",
+              "tests/",
+              ".env",
+              ".p12",
+              ".pfx",
+          )
+
+          whls = glob.glob("dist/microlive-*.whl")
+          sdists = glob.glob("dist/microlive-*.tar.gz")
+          assert len(whls) == 1 and len(sdists) == 1, f"Unexpected artifacts: {whls}, {sdists}"
+
+          with zipfile.ZipFile(whls[0]) as zf:
+              wnames = zf.namelist()
+          missing = sorted(required_wheel - set(wnames))
+          assert not missing, f"Wheel missing required assets: {missing}"
+          bad_whl = [n for n in wnames if any(tok in n for tok in forbidden_tokens)]
+          assert not bad_whl, f"Wheel contains forbidden entries: {bad_whl}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              snames = tf.getnames()
+          bad_sdist = [
+              n for n in snames
+              if any(tok in n for tok in forbidden_tokens)
+              or "/docs/" in n
+              or "/artifacts/" in n
+              or "/releases/" in n
+          ]
+          assert not bad_sdist, f"Sdist contains forbidden entries: {bad_sdist}"
+
+          print(f"Verified wheel ({len(wnames)} files) and sdist ({len(snames)} files).")
+          PY
+
+      - name: Smoke-test built wheel in a fresh venv
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libglib2.0-0 libdbus-1-3 libfontconfig1 libxkbcommon0 \
+            libxcb-xinerama0 libxkbcommon-x11-0
+          WHEEL_VENV="$(mktemp -d)"
+          trap 'rm -rf "$WHEEL_VENV"' EXIT
+          python -m venv "$WHEEL_VENV"
+          "$WHEEL_VENV/bin/python" -m pip install --upgrade pip
+          "$WHEEL_VENV/bin/python" -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.2,<2.6"
+          "$WHEEL_VENV/bin/python" -m pip install dist/microlive-*.whl
+          "$WHEEL_VENV/bin/microlive" --version
+          "$WHEEL_VENV/bin/microlive" --verify-runtime
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/microlive
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

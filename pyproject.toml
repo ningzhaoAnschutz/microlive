@@ -96,6 +96,7 @@ dependencies = [
     "pydantic>=2.0",
     "natsort",
     "psutil",
+    "truststore>=0.10,<1",
     "ipython",
     "ipywidgets>=8.0",
     
@@ -149,6 +150,7 @@ Changelog = "https://github.com/ningzhaoAnschutz/microlive/releases"
 path = "microlive/__init__.py"
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["microlive"]
 artifacts = [
     "microlive/data/models/spot_detection_cnn.pth",
@@ -168,6 +170,7 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 include = [
     "/microlive",
     "/README.md",
@@ -191,6 +194,10 @@ exclude = [
     "/installation",
     "/scripts",
     "/tests",
+    "/software_distribution",
+    "/artifacts",
+    "/releases",
+    "/docs",
     "/temp",
     "/test_gui",
     "/writing",

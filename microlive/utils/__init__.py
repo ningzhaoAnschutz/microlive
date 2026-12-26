@@ -1,6 +1,6 @@
 """Utility modules for MicroLive."""
 
-from .resources import get_icon_path, get_model_path
+from .resources import get_aurora_app_icon_path, get_icon_path, get_model_path
 from .model_downloader import (
     get_frap_nuclei_model_path,
     cache_model,
@@ -35,6 +35,7 @@ __all__ = [
     "is_mps_available",
     "get_device_info",
     "check_gpu_status",
+    "get_aurora_app_icon_path",
     "get_icon_path",
     "get_model_path",
     # Model downloader

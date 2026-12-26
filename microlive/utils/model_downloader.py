@@ -32,6 +32,11 @@ try:
 except ImportError:
     certifi = None
 
+try:
+    import truststore
+except ImportError:
+    truststore = None
+
 logger = logging.getLogger(__name__)
 
 # =============================================================================
@@ -101,8 +106,10 @@ def download_url_to_file(
 
     file_size = None
 
-    # Always verify HTTPS certificates; never fall back to unverified TLS.
-    if certifi is not None:
+    # Always verify HTTPS certificates; prefer OS native trust store when available.
+    if truststore is not None:
+        ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    elif certifi is not None:
         ssl_context = ssl.create_default_context(cafile=certifi.where())
     else:
         ssl_context = ssl.create_default_context()

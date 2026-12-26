@@ -9,6 +9,15 @@
 .netrc
 *credentials*.json
 *secret*.json
+*.p8
+*.cer
+*.crt
+*.csr
+*.mobileprovision
+*.notary*
+*.jks
+*.keystore
+software_distribution/local_signing.env
 
 # === OS Files ===
 .DS_Store
@@ -29,8 +38,24 @@ __pycache__/
 dist/
 build/
 *.whl
+software_distribution/**/build/
+software_distribution/**/dist/
+software_distribution/**/work/
+*.dmg
+*.dmg.sha256
+*.rw.dmg
+*.pkg
+*.app/
+*.exe
+*.msi
+*.AppImage
+*-SHA256SUMS.txt
+*.sha256
+/artifacts/
+/releases/
 
 # === Development ===
+microlive/gui/security_app.py
 .vscode/
 .idea/
 *.log

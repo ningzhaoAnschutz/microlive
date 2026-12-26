@@ -97,6 +97,7 @@ from pystackreg import StackReg
 import xml.etree.ElementTree as ET
 import torch
 from microlive.utils.device import is_gpu_available, is_mps_available
+from microlive.utils.runtime import is_frozen_bundle
         
 
 
@@ -2753,6 +2754,10 @@ class Cellpose():
                 # Evaluate parameter combinations (skip process spawning when GPU model is active)
                 if self.NUMBER_OF_CORES <= 1 or use_gpu:
                     results = [evaluate_masks(params) for params in param_grid]
+                elif is_frozen_bundle():
+                    results = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
+                        delayed(evaluate_masks)(params) for params in param_grid
+                    )
                 else:
                     results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
                         delayed(evaluate_masks)(params) for params in param_grid
@@ -3841,6 +3846,10 @@ class CellSegmentation():
                 # Process slices (sequential when GPU is active or single core to avoid spawn/VRAM issues)
                 if self.NUMBER_OF_CORES <= 1 or is_gpu_available():
                     results = [process_slice(idx_value) for idx_value in list_idx]
+                elif is_frozen_bundle():
+                    results = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
+                        delayed(process_slice)(idx_value) for idx_value in list_idx
+                    )
                 else:
                     results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
                         delayed(process_slice)(idx_value) for idx_value in list_idx

@@ -17,22 +17,24 @@ import hashlib
 import html
 from pathlib import Path
 
-# Suppress macOS native warnings
+# Suppress macOS native warnings and configure bundled Qt plugins before cv2 loads
 if sys.platform == 'darwin':
     os.environ['QT_MAC_WANTS_LAYER'] = '1'
     os.environ['QT_LOGGING_RULES'] = '*.debug=false;qt.qpa.*=false'
 elif sys.platform == 'win32':
     # Import PyQt5 before cv2 (via microlive.imports) so OpenCV's DLL path setup
     # cannot interfere with Qt's platform plugin discovery on Windows.
-    import PyQt5
-    if not os.environ.get('QT_PLUGIN_PATH') and not os.environ.get('QT_QPA_PLATFORM_PLUGIN_PATH'):
-        _qt_plugins = Path(PyQt5.__file__).parent / 'Qt5' / 'plugins'
-        if _qt_plugins.is_dir():
-            os.environ['QT_PLUGIN_PATH'] = str(_qt_plugins)
+    import PyQt5  # noqa: F401
+from microlive.utils.runtime import configure_frozen_qt_plugins
+configure_frozen_qt_plugins()
 
 # Package-aware imports (pip packaging compatible)
 from microlive.imports import *
 from microlive.utils.frame_range import FrameRange
+from microlive.utils.resources import (
+    get_aurora_app_icon_path as _get_aurora_app_icon_path,
+    get_icon_path,
+)
 # PyQt5 imports
 from PyQt5.QtCore import (
     Qt,
@@ -275,15 +277,19 @@ def configure_logging_and_styles():
     if not root_logger.handlers:
         log_dir = Path.home() / '.microlive'
         log_file = log_dir / 'micro_gui.log'
-        handlers = [logging.StreamHandler()]
+        handlers = []
+        stderr_name = getattr(sys.stderr, 'name', None)
+        if sys.stderr is not None and stderr_name != os.devnull:
+            handlers.append(logging.StreamHandler())
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             handlers.insert(0, logging.FileHandler(log_file, encoding='utf-8'))
         except OSError as exc:
-            print(
-                f"Warning: Could not open log file '{log_file}': {exc}. Continuing with console logging only.",
-                file=sys.stderr,
-            )
+            if sys.stderr is not None and stderr_name != os.devnull:
+                print(
+                    f"Warning: Could not open log file '{log_file}': {exc}. Continuing with console logging only.",
+                    file=sys.stderr,
+                )
         logging.basicConfig(
             level=logging.INFO,
             format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -22051,17 +22057,7 @@ class MicroLiveGUI(QMainWindow):
 
 def get_aurora_app_icon_path():
     """Return Aurora's native Dock/window icon, with a safe fallback."""
-    icon_dir = Path(__file__).resolve().parents[1] / "data" / "icons"
-    if sys.platform == "darwin":
-        native_icon_path = icon_dir / "icon_aurora_app.icns"
-        if native_icon_path.exists():
-            return native_icon_path
-    if sys.platform == "win32":
-        native_icon_path = icon_dir / "icon_aurora_app.ico"
-        if native_icon_path.exists():
-            return native_icon_path
-    icon_path = icon_dir / "icon_aurora_app.png"
-    return icon_path if icon_path.exists() else get_icon_path()
+    return _get_aurora_app_icon_path()
 
 
 
@@ -22892,9 +22888,9 @@ class GUI(AuroraV4GUI):
 
     def _apply_gui_header_icon(self):
         """Use Aurora's compact microscope mark in v5's dark header only."""
-        icon_gui_path = Path(__file__).resolve().parents[1] / "data" / "icons" / "icon_gui.png"
+        icon_gui_path = get_icon_path("icon_gui.png")
         logo = self.findChild(QLabel, "auroraLogo")
-        if logo is None or not icon_gui_path.exists():
+        if logo is None or icon_gui_path is None or not icon_gui_path.exists():
             return
         pixmap = QPixmap(str(icon_gui_path))
         if not pixmap.isNull():

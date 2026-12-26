@@ -2,7 +2,7 @@
 
 **Authors:** Luis U. Aguilera, William S. Raymond, Rhiannon M. Sears, Nathan L. Nowling, Brian Munsky, Ning Zhao
 
-[![PyPI version](https://img.shields.io/pypi/v/microlive.svg)](https://pypi.org/project/microlive/) [![Documentation](https://img.shields.io/badge/docs-available-brightgreen.svg)](docs/user_guide.md) [![Tutorial](https://img.shields.io/badge/tutorial-step--by--step-orange.svg)](docs/tutorial.md) [![API Reference](https://img.shields.io/badge/API-reference-blue.svg)](docs/api_reference.md) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0) [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/) [![PyQt5](https://img.shields.io/badge/GUI-PyQt5-green.svg)](https://pypi.org/project/PyQt5/)
+[![CI](https://github.com/ningzhaoAnschutz/microlive/actions/workflows/verify.yml/badge.svg)](https://github.com/ningzhaoAnschutz/microlive/actions/workflows/verify.yml) [![PyPI version](https://img.shields.io/pypi/v/microlive.svg)](https://pypi.org/project/microlive/) [![GitHub Release](https://img.shields.io/github/v/release/ningzhaoAnschutz/microlive)](https://github.com/ningzhaoAnschutz/microlive/releases) [![Documentation](https://img.shields.io/badge/docs-available-brightgreen.svg)](docs/user_guide.md) [![Tutorial](https://img.shields.io/badge/tutorial-step--by--step-orange.svg)](docs/tutorial.md) [![API Reference](https://img.shields.io/badge/API-reference-blue.svg)](docs/api_reference.md) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0) [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/) [![PyQt5](https://img.shields.io/badge/GUI-PyQt5-green.svg)](https://pypi.org/project/PyQt5/)
 
 ## About
 
@@ -16,19 +16,19 @@
 
 ## Features
 
-- **Image I/O**: Load .lif, .czi, .tif, .ome.tif with metadata extraction and dimension mapping
+- **Image I/O**: Load `.lif`, `.czi`, `.tif`, and `.ome.tif` with metadata extraction and dimension mapping
 - **Registration**: Drift correction via phase correlation
-- **Segmentation**: Cellpose (GPU), watershed, manual ROI, or external mask import
-- **Photobleaching correction**: Exponential decay modeling
-- **Particle tracking**: 2D (TrackPy) and 3D (Big-FISH) detection with multi-channel support
+- **Segmentation**: Multi-cell and multi-compartment (`cytosol` + `nucleus`) segmentation via Cellpose v3 (GPU), watershed, manual ROI editor, or external static (`YX`) / dynamic (`TYX`) mask import with reversible filters and preserved Fiji label mapping
+- **Photobleaching correction**: Deterministic global exponential decay modeling from raw image intensities
+- **Particle tracking**: 2D (TrackPy) and 3D (Big-FISH) detection with multi-channel support, frame-aware overlays, and movie-wide random-control cell identity mapping
 - **Automated threshold detection**: Foreground-masked 2-pass clipped upper-MAD (`AutoThreshold`) in LoG space with fixed-threshold mode for inhibitor experiments
-- **Trajectory linking**: Nearest-neighbor with memory and cluster analysis
-- **Intensity quantification**: Background subtraction, PSF fitting, SNR calculation
-- **Colocalization**: CNN-based, distance-based, and manual verification
-- **MSD analysis**: Per-cell diffusion coefficient calculation
-- **Correlation**: Auto- and cross-correlation with exponential/linear fitting
-- **Export**: PNG, TIFF, CSV, MP4/GIF with full metadata logging
-- **Filtered LIF export**: Export analyzed scenes once as renamed OME-TIFF/AVI files with an original-to-new-name manifest
+- **Trajectory linking**: Nearest-neighbor linking with memory, cluster analysis, and minimum-lifetime filtering
+- **Intensity quantification**: Background subtraction, PSF fitting, SNR calculation, and missing-observation-safe smoothing
+- **Colocalization**: CNN-based, distance-based, and non-destructive manual Visual/Distance verification (`is_colocalized_distance_manual` alongside untouched automated frame-level results) with pooled and per-cell multi-cell summaries
+- **MSD & Correlation**: Per-cell diffusion coefficient calculation, auto-/cross-correlation with exponential/linear fitting, and distinct multi-cell color plotting
+- **Tracking visualization**: 2D/3D PSF visualization with toggleable `Show 3D Profile` and frame-aware background removal
+- **Cross-platform Aurora GUI**: High-DPI Dark/Light theme desktop interface with equal-aspect spot-ring rendering on macOS Retina and Windows 10/11
+- **Export & Diagnostics**: PNG, TIFF, CSV, MP4/GIF with atomic metadata logging, filtered LIF export (renamed OME-TIFF/AVI + manifest), and CLI checks (`microlive --version`, `microlive --verify-runtime`, `microlive --verify-ui`)
 
 ---
 
@@ -37,12 +37,36 @@
 - **[User Guide](docs/user_guide.md)** — Complete guide to using MicroLive
 - **[Tutorial](docs/tutorial.md)** — Step-by-step tutorials for all workflows
 - **[API Reference](docs/api_reference.md)** — Technical documentation for developers
+- **[Desktop Packaging & Release Guide](software_distribution/README.md)** — Building, auditing, signing, and releasing installers
 
 ---
 
 ## Installation
 
-### Quick Install (Recommended)
+### Option 1: Standalone Desktop Installers (Recommended for GUI Users)
+
+Prebuilt, self-contained installers are published on [GitHub Releases](https://github.com/ningzhaoAnschutz/microlive/releases) — no Python or Conda setup required:
+
+| Platform | Download Asset | GPU Support |
+| --- | --- | --- |
+| **macOS Apple Silicon (`arm64`)** | `MicroLive-<version>-macOS-arm64.dmg` | Built-in Apple Silicon **MPS** GPU |
+| **Windows 10/11 (`x64`)** | `MicroLive-<version>-Windows-x64-Setup.exe` | **CPU** (for NVIDIA CUDA, see Option 3) |
+
+Verify downloads against the matching `*-SHA256SUMS.txt` file:
+
+```bash
+# macOS
+shasum -a 256 -c MicroLive-<version>-macOS-arm64-SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\MicroLive-<version>-Windows-x64-Setup.exe -Algorithm SHA256
+```
+
+### Option 2: Python / Conda (`pip install microlive`)
+
+Recommended for scripting, Jupyter notebooks, Linux, or Intel macOS:
 
 ```bash
 # Create and activate conda environment
@@ -56,14 +80,12 @@ pip install microlive
 microlive
 ```
 
-That's it! MicroLive will launch with GPU acceleration automatically enabled:
-
-- **macOS (Apple Silicon)**: MPS GPU acceleration works automatically
-- **Linux/Windows (CPU)**: Works out of the box
+- **macOS (Apple Silicon)**: MPS GPU acceleration works automatically.
+- **Linux/Windows (CPU)**: Works out of the box.
 
 ---
 
-### GPU Acceleration for NVIDIA (Windows/Linux)
+### Option 3: GPU Acceleration for NVIDIA (Windows/Linux)
 
 For NVIDIA GPU acceleration, install PyTorch with CUDA support **before** installing MicroLive:
 
@@ -177,11 +199,16 @@ pip install microlive
 
 ## Usage
 
-### GUI Application
+### GUI Application & Diagnostics
 
 ```bash
 conda activate microlive
 microlive
+
+# Optional runtime diagnostics
+microlive --version
+microlive --verify-runtime
+microlive --verify-ui ./ui_checks ./ui_checks/report.json
 ```
 
 ### Programmatic API
@@ -219,44 +246,43 @@ df_spots, _, _ = spots.get_dataframe()
 
 ## Project Structure
 
+The repository separates the **distributed package** (shipped on PyPI and inside desktop installers) from **repository-only** resources (research notebooks, tests, CI, and packaging scripts).
+
 ```text
 microlive/
-├── microlive/                    # Core package (pip installable)
-│   ├── microscopy.py             # Main analysis classes
+├── microlive/                    # [DISTRIBUTED] Core package (PyPI & desktop installers)
+│   ├── microscopy.py             # Main analysis engine
 │   ├── imports.py                # Central import management
 │   ├── ml_spot_detection.py      # ML-based spot detection
-│   ├── gui/                      # GUI application
+│   ├── gui/                      # Aurora PyQt5 GUI application
 │   │   ├── app.py                # Main GUI window
 │   │   ├── plots.py              # Correlation & colocalization plotting helpers
 │   │   ├── metadata.py           # Atomic Metadata report writer
 │   │   ├── styles.py             # Aurora palette, QSS stylesheet & icon cache
-│   │   └── main.py               # CLI entry point
+│   │   ├── ui_smoke.py           # Automated 12-tab offscreen UI smoke verifier
+│   │   └── main.py               # CLI entry point (--version, --verify-runtime, --verify-ui)
 │   ├── utils/                    # Utility modules
-│   │   ├── device.py             # GPU detection
+│   │   ├── device.py             # GPU detection (CUDA/MPS/CPU)
 │   │   ├── frame_range.py        # Frame-range slicing helpers
-│   │   ├── model_downloader.py   # ML model provisioning
-│   │   └── resources.py          # Resource paths
-│   ├── data/                     # ML models and resources
+│   │   ├── model_downloader.py   # Verified HTTPS ML model provisioning (truststore/certifi)
+│   │   ├── resources.py          # Frozen-safe icon & model resource paths
+│   │   └── runtime.py            # Bundle detection, Qt plugins & safe stdio helpers
+│   ├── data/                     # Bundled CNN weights (508 KB) and app icons
 │   └── pipelines/                # Analysis pipeline modules
-├── tests/                        # Automated pytest suite
-├── simulations/                  # Spot simulation & validation (not in pip)
-│   ├── spot_simulator.py         # Multi-cell simulation engine
-│   ├── run_simulation.py         # CLI runner
-│   ├── visualize_results.py      # Visualization tools
-│   ├── config_*.yaml             # Configuration examples
-│   └── tests/                    # 9-test validation suite (100% pass)
-├── docs/                         # Documentation
-│   ├── user_guide.md             # User manual
-│   ├── tutorial.md               # Step-by-step tutorials
-│   └── api_reference.md          # API documentation
-├── modeling/                     # Research/development (not in pip package)
-├── notebooks/                    # Example Jupyter notebooks
-├── installation/                 # Environment files
-│   ├── microlive.yml             # Conda env (macOS / CPU)
-│   └── microlive_cuda.yml        # Conda env (NVIDIA GPU)
-├── pyproject.toml                # Package configuration
+├── .github/workflows/            # [REPO ONLY] CI verification & OIDC PyPI publishing
+├── software_distribution/        # [REPO ONLY] PyInstaller specs, signing & Inno Setup scripts
+├── tests/                        # [REPO ONLY] Automated pytest suite
+├── simulations/                  # [REPO ONLY] Spot simulation & 9-check validation suite
+├── docs/                         # [REPO ONLY] User guide, tutorial & API reference
+├── modeling/                     # [REPO ONLY] TASEP, ML training & Cellpose FRAP model weights
+├── notebooks/                    # [REPO ONLY] Example Jupyter notebooks & scripts
+├── installation/                 # [REPO ONLY] Conda environment files (CPU & CUDA)
+├── CITATION.cff                  # [REPO ONLY] Machine-readable citation metadata
+├── pyproject.toml                # Package & build configuration
 └── LICENSE                       # GPL v3 License
 ```
+
+Local signing certificates, keys, `software_distribution/local_signing.env`, built installers (`*.dmg`, `*.exe`), checksums, build outputs, and experimental datasets are gitignored and never committed or bundled into PyPI packages.
 
 ---
 
