@@ -928,3 +928,26 @@ def test_wave2_frap_unshifted_option_a_and_fallback(monkeypatch):
 
 
 
+
+
+def test_frap_segment_image_forwards_max_size_fraction():
+    """Verify pipeline_FRAP.segment_image forwards max_size_fraction=1.0 on both nuc and cyto eval calls."""
+    mov_frap = np.ones((4, 32, 32), dtype=np.uint8) * 100
+    m_center = np.zeros((32, 32), dtype=np.int32)
+    m_center[10:22, 10:22] = 1
+    seen_msf = []
+
+    class _FakeCP:
+        def __init__(self, **_kw):
+            pass
+
+        def eval(self, *_a, **kw):
+            seen_msf.append(kw.get("max_size_fraction"))
+            return (m_center.copy(), None, None)
+
+    with patch.object(pipeline_FRAP.models, "CellposeModel", _FakeCP):
+        pipeline_FRAP.segment_image(
+            mov_frap, step_size=2, pretrained_model_segmentation=None, frap_time=None
+        )
+    assert len(seen_msf) >= 2
+    assert all(v == pytest.approx(1.0) for v in seen_msf)

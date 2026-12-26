@@ -2047,3 +2047,158 @@ def test_wave_b_flow04_cellpose_min_frames_sampled_and_flow07_unique_particle():
 
 
 
+
+
+def test_cellpose_v3_max_size_fraction_denoise_bypass_and_auto_diameter():
+    """Verify Cellpose v3 fixes: max_size_fraction=1.0, cyto3_no_denoise, denoiser forwarding, auto-diameter."""
+    from unittest.mock import MagicMock
+
+    img = np.zeros((32, 32), dtype=np.uint16)
+
+    # 1. Default max_size_fraction=1.0 and forwarding through Cellpose -> models.CellposeModel for cyto3_no_denoise
+    mock_cp = MagicMock()
+    mock_cp.eval.return_value = (np.ones((32, 32), dtype=np.int32), None, None)
+    with (
+        patch("microlive.microscopy.models.CellposeModel", return_value=mock_cp) as mock_cls,
+        patch("microlive.microscopy.is_gpu_available", return_value=False),
+    ):
+        cp = mi.Cellpose(
+            image=img,
+            diameter=120,
+            model_type="cyto3_no_denoise",
+            selection_method=None,
+            max_size_fraction=0.85,
+        )
+        out = cp.calculate_masks()
+    assert out.shape == (32, 32)
+    mock_cls.assert_called_once_with(gpu=False, model_type="cyto3")
+    assert mock_cp.eval.call_args.kwargs["max_size_fraction"] == pytest.approx(0.85)
+    assert mock_cp.eval.call_args.kwargs["diameter"] == 120
+
+    # 2. Real isinstance(..., denoise.CellposeDenoiseModel) path calls dn.eval + cp.eval with max_size_fraction
+    class _FakeDN:
+        diam_mean = 30.0
+        ratio = 1.0
+
+        def __init__(self):
+            self.called = False
+
+        def eval(self, x, **kwargs):
+            self.called = True
+            self.last_kwargs = kwargs
+            return np.zeros((32, 32, 2), dtype=np.float32)
+
+    class _FakeCPSeg:
+        def __init__(self):
+            self.called = False
+
+        def eval(self, x, **kwargs):
+            self.called = True
+            self.last_kwargs = kwargs
+            return (np.ones((32, 32), dtype=np.int32), None, None)
+
+    class _FakeDenoiseModel(mi.denoise.CellposeDenoiseModel):
+        def __init__(self, *args, **kwargs):
+            self.dn = _FakeDN()
+            self.cp = _FakeCPSeg()
+
+        def eval(self, *args, **kwargs):
+            raise AssertionError("Must not call CellposeDenoiseModel.eval directly")
+
+    with (
+        patch("microlive.microscopy.denoise.CellposeDenoiseModel", _FakeDenoiseModel),
+        patch("microlive.microscopy.is_gpu_available", return_value=False),
+    ):
+        mi.Cellpose(
+            image=img,
+            diameter=350,
+            model_type="cyto3",
+            selection_method=None,
+        ).calculate_masks()
+    # Grab the created instance via a factory wrapper
+    created = []
+    class _SpyDenoiseModel(_FakeDenoiseModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    with (
+        patch("microlive.microscopy.denoise.CellposeDenoiseModel", _SpyDenoiseModel),
+        patch("microlive.microscopy.is_gpu_available", return_value=False),
+    ):
+        mi.Cellpose(
+            image=img,
+            diameter=350,
+            model_type="cyto3",
+            selection_method=None,
+        ).calculate_masks()
+    assert len(created) == 1
+    assert created[0].dn.called
+    assert created[0].cp.called
+    assert created[0].cp.last_kwargs["max_size_fraction"] == pytest.approx(1.0)
+    assert created[0].cp.last_kwargs["diameter"] == 350
+
+    # 3. diameter=0 -> auto-diameter (None), min_size=15, optimization grid deduplicated to 3 flow thresholds
+    mock_auto = MagicMock()
+    mock_auto.eval.return_value = (np.ones((32, 32), dtype=np.int32), None, None)
+    with (
+        patch("microlive.microscopy.models.Cellpose", return_value=mock_auto),
+        patch("microlive.microscopy.is_gpu_available", return_value=False),
+    ):
+        cp_auto = mi.Cellpose(
+            image=img,
+            diameter=0,
+            model_type="cyto2",
+            selection_method="max_cells_and_area",
+        )
+        assert cp_auto.MINIMUM_CELL_AREA == 15
+        cp_auto.calculate_masks()
+    assert mock_auto.eval.call_count == 3
+    assert all(c.kwargs["diameter"] is None for c in mock_auto.eval.call_args_list)
+    assert all(c.kwargs["min_size"] == 15 for c in mock_auto.eval.call_args_list)
+    assert all(c.kwargs["max_size_fraction"] == pytest.approx(1.0) for c in mock_auto.eval.call_args_list)
+
+    # 4. Optimization preserves winning 0.5*diameter mask at final artifact filter
+    small_mask = np.zeros((100, 100), dtype=np.int32)
+    small_mask[35:65, 35:65] = 1  # area=900 (>min_area(60)=707, <min_area(120)=2827)
+    def _eval_by_diam(x, **kwargs):
+        if kwargs["diameter"] == 60:
+            return (small_mask.copy(), None, None)
+        return (np.zeros((100, 100), dtype=np.int32), None, None)
+
+    mock_opt = MagicMock()
+    mock_opt.eval.side_effect = _eval_by_diam
+    with (
+        patch("microlive.microscopy.models.Cellpose", return_value=mock_opt),
+        patch("microlive.microscopy.is_gpu_available", return_value=False),
+    ):
+        res = mi.Cellpose(
+            image=np.zeros((100, 100), dtype=np.uint16),
+            diameter=120,
+            model_type="cyto2",
+            selection_method="max_cells_and_area",
+        ).calculate_masks()
+    assert int(np.max(res)) == 1
+    assert int(np.sum(res > 0)) == 900
+
+    # 5. CellSegmentation & CellposeTimeSeries forward max_size_fraction
+    captured = []
+    def _fake_cp_init(self, *args, **kwargs):
+        captured.append(kwargs.get("max_size_fraction"))
+        self.calculate_masks = lambda: np.zeros((16, 16), dtype=np.int32)
+
+    with patch.object(mi.Cellpose, "__init__", _fake_cp_init), patch.object(mi.Cellpose, "calculate_masks", return_value=np.zeros((16, 16), dtype=np.int32)):
+        mi.CellSegmentation(
+            np.zeros((1, 16, 16, 1), dtype=np.uint16),
+            channels_cytosol=[0],
+            show_plot=False,
+            selection_metric=None,
+            max_size_fraction=0.92,
+        ).calculate_masks()
+        mi.CellposeTimeSeries(
+            np.zeros((2, 1, 16, 16, 1), dtype=np.uint16),
+            channels_cytosol=0,
+            max_timepoints=1,
+            max_size_fraction=0.77,
+        ).calculate_tyx_masks()
+    assert captured == [0.92, 0.77]

@@ -239,6 +239,7 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
     # Helper function to run Cellpose with MPS sparse CPU retry (preserving exact model weights)
     def _run_cellpose_eval(model_holder, key, image, model_spec, **kwargs):
         """Run Cellpose evaluation with MPS sparse CPU retry; propagate real errors."""
+        kwargs.setdefault('max_size_fraction', 1.0)
         model = model_holder[key]
         try:
             with PatchMPSFloat64():

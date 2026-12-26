@@ -3475,3 +3475,71 @@ def test_wave_d_gui_flow08_flow09_flow13_flow14(design_window, tmp_path):
 
 
 
+
+
+def test_cellpose_v3_gui_controls_and_projection_modes(design_window):
+    """Verify cyto3_no_denoise dropdown, Mean-T checkbox reset, and T+Z / Mean-T projection dispatch."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        cyto_items = [win.cellpose_cyto_model_input.itemText(i) for i in range(win.cellpose_cyto_model_input.count())]
+        nuc_items = [win.cellpose_nuc_model_input.itemText(i) for i in range(win.cellpose_nuc_model_input.count())]
+        assert "cyto3_no_denoise" in cyto_items and cyto_items[0] == "cyto3"
+        assert "cyto3_no_denoise" in nuc_items and nuc_items[0] == "nuclei"
+        assert hasattr(win, "chk_cellpose_mean_t_proj")
+
+        # Reset clears Mean-T checkbox cleanly
+        win.chk_cellpose_mean_t_proj.setChecked(True)
+        win.reset_cellpose_tab()
+        assert not win.chk_cellpose_mean_t_proj.isChecked()
+
+        # Synthetic 5D stack (T=3, Z=2, Y=16, X=16, C=1) with distinct per-frame intensities
+        stack = np.zeros((3, 2, 16, 16, 1), dtype=np.uint16)
+        stack[0, 1] = 10
+        stack[1, 1] = 20
+        stack[2, 1] = 60
+        win.image_stack = stack
+        win.source_image_stack = stack
+        win.registered_image = None
+        win.segmentation_maxproj = None
+        win.segmentation_current_frame = 0
+        win.segmentation_current_channel = 0
+        win.segmentation_current_z = -1
+        win.num_masks_slider.setValue(1)
+        win.cellpose_cyto_model_input.setCurrentText("cyto3_no_denoise")
+
+        captured = {}
+
+        class _CaptureSeg:
+            def __init__(self, image, **kwargs):
+                captured["image"] = np.asarray(image).copy()
+                captured["kwargs"] = kwargs
+
+            def calculate_masks(self):
+                m = np.ones((16, 16), dtype=np.int32)
+                return m, None, None
+
+        # 1. T+Z Max Projection mode
+        win.use_max_proj_for_segmentation = True
+        win.chk_cellpose_mean_t_proj.setChecked(False)
+        with (
+            patch.object(mi, "CellSegmentation", _CaptureSeg),
+            patch.object(win, "synchronize_and_plot_cellpose"),
+        ):
+            win._run_cellpose_compartment("cyto")
+        assert captured["image"].shape == (16, 16, 1)
+        assert float(captured["image"].mean()) == pytest.approx(60.0)
+        assert captured["kwargs"]["model_cyto_segmentation"] == "cyto3_no_denoise"
+
+        # 2. Temporal Mean-T of Z-max mode (overrides max-proj and single-frame)
+        win.chk_cellpose_mean_t_proj.setChecked(True)
+        with (
+            patch.object(mi, "CellSegmentation", _CaptureSeg),
+            patch.object(win, "synchronize_and_plot_cellpose"),
+        ):
+            win._run_cellpose_compartment("cyto")
+        assert captured["image"].shape == (16, 16, 1)
+        assert float(captured["image"].mean()) == pytest.approx(30.0)

@@ -2519,8 +2519,12 @@ class Cellpose():
         image: Image array with shape [Y, X, C] or [Z, Y, X, C].
         num_iterations: Number of optimization iterations. Defaults to 3.
         channels: Cellpose channel specification [cytosol, nucleus]. Defaults to [0, 0].
-        diameter: Expected cell diameter in pixels. Defaults to 120.
-        model_type: Cellpose model ('cyto', 'cyto3', or 'nuclei'). Defaults to 'cyto3'.
+        diameter: Expected cell diameter in pixels. Use None or <= 0 to auto-estimate.
+            Defaults to 120.
+        model_type: Cellpose model ('cyto', 'cyto2', 'cyto3', 'cyto3_no_denoise', or
+            'nuclei'). 'cyto3' wraps CellposeDenoiseModel (denoise_cyto3);
+            'cyto3_no_denoise' runs plain CellposeModel(model_type='cyto3').
+            Defaults to 'cyto3'.
         selection_method: Optimization target. Options:
             - 'max_cells': Maximize number of detected cells
             - 'max_area': Maximize total cell area  
@@ -2529,9 +2533,17 @@ class Cellpose():
         NUMBER_OF_CORES: CPU cores for parallel optimization. Defaults to 1.
         pretrained_model: Path to custom pretrained model. Defaults to None.
         selection_metric: Metric for best parameter selection. Defaults to 'max_cells'.
+        max_size_fraction: Maximum mask area as a fraction of the image (0..1].
+            Defaults to 1.0 so large single cells (>40% FOV) are not dropped.
     """
     
-    def __init__(self, image:np.ndarray, num_iterations:int = 3, channels:list = None, diameter:float = 120, model_type:str = 'cyto3', selection_method:str = 'max_cells_and_area', NUMBER_OF_CORES:int=1,pretrained_model=None,selection_metric='max_cells'):
+    @staticmethod
+    def _min_area_for_diameter(diameter):
+        if diameter is None or diameter <= 0:
+            return 15
+        return max(15, int(round(np.pi * (float(diameter) / 4.0) ** 2)))
+
+    def __init__(self, image:np.ndarray, num_iterations:int = 3, channels:list = None, diameter:float = 120, model_type:str = 'cyto3', selection_method:str = 'max_cells_and_area', NUMBER_OF_CORES:int=1,pretrained_model=None,selection_metric='max_cells', max_size_fraction:float = 1.0):
         if channels is None:
             channels = [0, 0]
         self.image = image
@@ -2540,13 +2552,14 @@ class Cellpose():
         self.maximum_flow_threshold = 0.5
         self.channels = channels
         self.diameter = diameter
-        self.model_type = model_type # options are 'cyto' or 'nuclei'
+        self.model_type = model_type # options are 'cyto', 'cyto2', 'cyto3', 'cyto3_no_denoise', or 'nuclei'
         self.selection_method = selection_method # options are 'max_area' or 'max_cells'
         self.NUMBER_OF_CORES = NUMBER_OF_CORES
         self.default_flow_threshold = 0.4 # default is 0.4
-        self.MINIMUM_CELL_AREA = np.pi*(diameter/4)**2 #1000  # using half of the diameter to calculate area.
+        self.MINIMUM_CELL_AREA = self._min_area_for_diameter(diameter)
         self.BATCH_SIZE = 80
         self.pretrained_model=pretrained_model
+        self.max_size_fraction = float(max_size_fraction)
     
     def calculate_masks(self):
         """Run Cellpose segmentation with optional parameter optimization.
@@ -2565,9 +2578,15 @@ class Cellpose():
                     loaded_model = denoise.CellposeDenoiseModel(
                         gpu=gpu_flag, model_type="cyto3", restore_type="denoise_cyto3"
                     )
-                    logging.debug('Cellpose: Model cyto3 loaded')
+                    logging.debug('Cellpose: Model cyto3 (with denoise_cyto3) loaded')
                     return loaded_model
-                return models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto' or 'nuclei'
+                if self.model_type == 'cyto3_no_denoise':
+                    loaded_model = models.CellposeModel(
+                        gpu=gpu_flag, model_type="cyto3"
+                    )
+                    logging.debug('Cellpose: Model cyto3 (no denoise) loaded')
+                    return loaded_model
+                return models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto', 'cyto2', or 'nuclei'
             pretrained = (
                 os.fspath(Path(self.pretrained_model).expanduser())
                 if isinstance(self.pretrained_model, os.PathLike)
@@ -2582,43 +2601,89 @@ class Cellpose():
         model = _build_cellpose_model(use_gpu)
 
         if self.selection_method is not None:
-             # Define parameter ranges
+            # Define parameter ranges
             flow_thresholds = [0.25, 0.45, 0.8]
-            diameter_ratios = np.array([0.5, 1.0, 1.5])
-            
-            diameters = self.diameter * diameter_ratios
-            diameters = diameters.astype(int)
+            if self.diameter is None or self.diameter <= 0:
+                diameters = [None]
+            else:
+                diameter_ratios = np.array([0.5, 1.0, 1.5])
+                diameters = [int(d) for d in (self.diameter * diameter_ratios)]
             # Create grid of parameter combinations
             param_grid = [(flow, dia) for flow in flow_thresholds for dia in diameters]
         # Initialize variables to store the best results
         best_metric = -np.inf
         best_masks = None
         best_params = None
+        best_min_area = self.MINIMUM_CELL_AREA
 
         # Ensure image is float32 for MPS compatibility
         image_input = self.image.astype(np.float32)
 
-        # Ensure logging is available
-
+        def _eval_model(m, flow_threshold, diameter, min_size, resample=True):
+            eff_diam = None if (diameter is None or diameter <= 0) else diameter
+            if denoise is not None and isinstance(m, denoise.CellposeDenoiseModel):
+                # Cellpose 3.1.1.3 CellposeDenoiseModel.eval() omits max_size_fraction;
+                # run its denoiser and segmenter directly so max_size_fraction is honored.
+                img_restore = m.dn.eval(
+                    image_input,
+                    batch_size=self.BATCH_SIZE,
+                    channels=self.channels,
+                    normalize=True,
+                    diameter=eff_diam,
+                )
+                channels_new = (
+                    ([0, 0] if self.channels[0] == 0 else [1, 2])
+                    if self.channels is not None
+                    else None
+                )
+                cp_diam = m.dn.diam_mean if m.dn.ratio > 1 else eff_diam
+                z_axis = (
+                    0
+                    if (
+                        not isinstance(img_restore, list)
+                        and img_restore.ndim > 3
+                        and img_restore.shape[0] > 0
+                    )
+                    else None
+                )
+                eval_kw = dict(
+                    batch_size=self.BATCH_SIZE,
+                    channels=channels_new,
+                    channel_axis=-1,
+                    z_axis=z_axis,
+                    normalize=True,
+                    diameter=cp_diam,
+                    flow_threshold=flow_threshold,
+                    min_size=min_size,
+                    max_size_fraction=self.max_size_fraction,
+                )
+                if not resample:
+                    eval_kw['resample'] = False
+                return m.cp.eval(img_restore, **eval_kw)[0]
+            eval_kw = dict(
+                batch_size=self.BATCH_SIZE,
+                normalize=True,
+                flow_threshold=flow_threshold,
+                diameter=eff_diam,
+                min_size=min_size,
+                channels=self.channels,
+                max_size_fraction=self.max_size_fraction,
+            )
+            if not resample:
+                eval_kw['resample'] = False
+            return m.eval(image_input, **eval_kw)[0]
 
         def run_cellpose(flow_threshold, diameter):
             nonlocal model
+            min_area = self._min_area_for_diameter(diameter)
             gpu_status = getattr(model, 'gpu', 'unknown')
             logging.debug(f"Cellpose: Running with flow_threshold={flow_threshold}, diameter={diameter}, gpu={gpu_status}")
             try:
                 with PatchMPSFloat64():
-                    masks = model.eval(
-                        image_input,
-                        batch_size=self.BATCH_SIZE,
-                        normalize=True,
-                        flow_threshold=flow_threshold,
-                        diameter=diameter,
-                        min_size=self.MINIMUM_CELL_AREA,
-                        channels=self.channels,
-                    )[0]
+                    masks = _eval_model(model, flow_threshold, diameter, min_area)
                 logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
                 # Removing artifacts
-                masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
+                masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
             except Exception as e:
                 err_msg = str(e)
                 is_mps_error = is_mps_available() and (
@@ -2630,34 +2695,17 @@ class Cellpose():
                     try:
                         # Retry on GPU with resample=False
                         with PatchMPSFloat64():
-                            masks = model.eval(
-                                image_input,
-                                batch_size=self.BATCH_SIZE,
-                                normalize=True,
-                                flow_threshold=flow_threshold,
-                                diameter=diameter,
-                                min_size=self.MINIMUM_CELL_AREA,
-                                channels=self.channels,
-                                resample=False
-                            )[0]
+                            masks = _eval_model(model, flow_threshold, diameter, min_area, resample=False)
                         logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
-                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
+                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
                     except Exception as e2:
                         logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
                         # Re-initialize on CPU (preserving custom pretrained_model if set)
                         model = _build_cellpose_model(False)
                         # Retry on CPU (with default resample=True)
-                        masks = model.eval(
-                            image_input,
-                            batch_size=self.BATCH_SIZE,
-                            normalize=True,
-                            flow_threshold=flow_threshold,
-                            diameter=diameter,
-                            min_size=self.MINIMUM_CELL_AREA,
-                            channels=self.channels,
-                        )[0]
+                        masks = _eval_model(model, flow_threshold, diameter, min_area)
                         logging.info(f"Retry on CPU finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
-                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
+                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
                 else:
                     logging.error(f"Error during cellpose_max_cells evaluation: {e}")
                     logging.error(traceback.format_exc())
@@ -2677,15 +2725,7 @@ class Cellpose():
             logging.debug("Cellpose: Running (no optimization)")
             try:
                 with PatchMPSFloat64():
-                    selected_masks = model.eval(
-                        image_input,
-                        batch_size=self.BATCH_SIZE,
-                        normalize=True,
-                        flow_threshold=self.default_flow_threshold,
-                        diameter=self.diameter,
-                        min_size=self.MINIMUM_CELL_AREA,
-                        channels=self.channels,
-                    )[0]
+                    selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA)
                 logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
             except Exception as e:
                 err_msg = str(e)
@@ -2698,31 +2738,14 @@ class Cellpose():
                     try:
                         # Retry on GPU with resample=False
                         with PatchMPSFloat64():
-                            selected_masks = model.eval(
-                                image_input,
-                                batch_size=self.BATCH_SIZE,
-                                normalize=True,
-                                flow_threshold=self.default_flow_threshold,
-                                diameter=self.diameter,
-                                min_size=self.MINIMUM_CELL_AREA,
-                                channels=self.channels,
-                                resample=False
-                            )[0]
+                            selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA, resample=False)
                         logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
                     except Exception as e2:
                         logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
                         # Re-initialize on CPU (preserving custom pretrained_model if set)
                         model = _build_cellpose_model(False)
                         # Retry on CPU
-                        selected_masks = model.eval(
-                            image_input,
-                            batch_size=self.BATCH_SIZE,
-                            normalize=True,
-                            flow_threshold=self.default_flow_threshold,
-                            diameter=self.diameter,
-                            min_size=self.MINIMUM_CELL_AREA,
-                            channels=self.channels,
-                        )[0]
+                        selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA)
                         logging.info(f"Retry on CPU finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
                 else:
                     logging.error(f"Error during cellpose evaluation: {e}")
@@ -2741,6 +2764,7 @@ class Cellpose():
                     best_metric = metric
                     best_masks = masks
                     best_params = params
+                    best_min_area = self._min_area_for_diameter(params[1])
             if best_masks is not None and np.max(best_masks) > 0:
                 selected_masks = best_masks
             else:
@@ -2749,7 +2773,7 @@ class Cellpose():
                     selected_masks = np.zeros_like(self.image[:, :, 0])
                 else:
                     selected_masks = np.zeros_like(self.image)
-        selected_masks = Utilities().remove_artifacts_from_mask_image(selected_masks, minimal_mask_area_size=self.MINIMUM_CELL_AREA)
+        selected_masks = Utilities().remove_artifacts_from_mask_image(selected_masks, minimal_mask_area_size=best_min_area)
         return selected_masks
 
 
@@ -2804,7 +2828,8 @@ class CellposeTimeSeries:
         progress_callback=None,
         selection_metric_cyto: str = None,
         selection_metric_nuc: str = None,
-        min_frames: int = 1
+        min_frames: int = 1,
+        max_size_fraction: float = 1.0
     ):
         if image.ndim != 5:
             raise ValueError("Image must be 5D with shape [T, Z, Y, X, C]")
@@ -2825,6 +2850,7 @@ class CellposeTimeSeries:
         self.selection_metric_cyto = selection_metric_cyto
         self.selection_metric_nuc = selection_metric_nuc
         self.min_frames = max(1, int(min_frames))
+        self.max_size_fraction = float(max_size_fraction)
     
     def calculate_tyx_masks(self):
         """
@@ -2914,7 +2940,8 @@ class CellposeTimeSeries:
                     diameter_cytosol=diameter,
                     selection_metric=self.selection_metric_cyto,
                     show_plot=False,
-                    model_cyto_segmentation=model_type
+                    model_cyto_segmentation=model_type,
+                    max_size_fraction=self.max_size_fraction
                 )
                 mask, _, _ = segmenter.calculate_masks()
             else:  # nucleus
@@ -2925,7 +2952,8 @@ class CellposeTimeSeries:
                     diameter_nucleus=diameter,
                     selection_metric=self.selection_metric_nuc,
                     show_plot=False,
-                    model_nuc_segmentation=model_type
+                    model_nuc_segmentation=model_type,
+                    max_size_fraction=self.max_size_fraction
                 )
                 _, mask, _ = segmenter.calculate_masks()
             
@@ -3559,7 +3587,7 @@ class CellSegmentation():
             Each is a labeled mask [Y, X] with 0=background, N=cell ID.
     """
     
-    def __init__(self, image:np.ndarray, channels_cytosol = None, channels_nucleus= None, diameter_cytosol:float = 150, diameter_nucleus:float = 100, optimization_segmentation_method='default', remove_fragmented_cells:bool=False, show_plot: bool = True, image_name = None,NUMBER_OF_CORES=1, running_in_pipeline = False, model_nuc_segmentation= 'nuclei', model_cyto_segmentation = 'cyto3',pretrained_model_nuc_segmentation=None, pretrained_model_cyto_segmentation=None,selection_metric='max_cells_and_area', num_iterations=5):
+    def __init__(self, image:np.ndarray, channels_cytosol = None, channels_nucleus= None, diameter_cytosol:float = 150, diameter_nucleus:float = 100, optimization_segmentation_method='default', remove_fragmented_cells:bool=False, show_plot: bool = True, image_name = None,NUMBER_OF_CORES=1, running_in_pipeline = False, model_nuc_segmentation= 'nuclei', model_cyto_segmentation = 'cyto3',pretrained_model_nuc_segmentation=None, pretrained_model_cyto_segmentation=None,selection_metric='max_cells_and_area', num_iterations=5, max_size_fraction:float=1.0):
         self.image = image
         self.channels_cytosol = channels_cytosol
         self.channels_nucleus = channels_nucleus
@@ -3585,6 +3613,7 @@ class CellSegmentation():
         # For Z-slice optimization, use a default mode if selection_metric is None
         self.selection_metric_for_zslice = selection_metric if selection_metric is not None else 'max_cells_and_area'
         self.num_iterations = num_iterations
+        self.max_size_fraction = float(max_size_fraction)
         
 
     @staticmethod
@@ -3720,11 +3749,11 @@ class CellSegmentation():
             if diameter_nucleus is None:
                 diameter_nucleus = self.diameter_nucleus
             if not (self.channels_cytosol in (None,[None])):
-                masks_cyto = Cellpose(image[:, :, self.channels_cytosol],diameter = diameter_cytosol, model_type = self.model_cyto_segmentation, selection_method = self.selection_metric ,NUMBER_OF_CORES=self.NUMBER_OF_CORES,pretrained_model=self.pretrained_model_cyto_segmentation, num_iterations=self.num_iterations).calculate_masks()
+                masks_cyto = Cellpose(image[:, :, self.channels_cytosol],diameter = diameter_cytosol, model_type = self.model_cyto_segmentation, selection_method = self.selection_metric ,NUMBER_OF_CORES=self.NUMBER_OF_CORES,pretrained_model=self.pretrained_model_cyto_segmentation, num_iterations=self.num_iterations, max_size_fraction=self.max_size_fraction).calculate_masks()
             else:
                 masks_cyto = np.zeros_like(image[:, :, 0])
             if not (self.channels_nucleus in (None,[None])):
-                masks_nuclei = Cellpose(image[:, :, self.channels_nucleus],  diameter = diameter_nucleus, model_type = self.model_nuc_segmentation, selection_method = self.selection_metric,NUMBER_OF_CORES=self.NUMBER_OF_CORES,pretrained_model=self.pretrained_model_nuc_segmentation, num_iterations=self.num_iterations).calculate_masks()
+                masks_nuclei = Cellpose(image[:, :, self.channels_nucleus],  diameter = diameter_nucleus, model_type = self.model_nuc_segmentation, selection_method = self.selection_metric,NUMBER_OF_CORES=self.NUMBER_OF_CORES,pretrained_model=self.pretrained_model_nuc_segmentation, num_iterations=self.num_iterations, max_size_fraction=self.max_size_fraction).calculate_masks()
             else:
                 masks_nuclei= np.zeros_like(image[:, :, 0])
             if not (self.channels_cytosol in (None,[None])) and not(self.channels_nucleus in (None,[None])):

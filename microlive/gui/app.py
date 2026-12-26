@@ -6326,13 +6326,41 @@ class MicroLiveGUI(QMainWindow):
                 self.statusBar().showMessage(f"TYX {noun_low} masks calculated: {max_tp} timepoints")
             else:
                 current_z = getattr(self, 'segmentation_current_z', -1)
+                use_mean_t = (
+                    getattr(self, 'chk_cellpose_mean_t_proj', None) is not None
+                    and self.chk_cellpose_mean_t_proj.isChecked()
+                    and image_to_use.ndim == 5
+                    and image_to_use.shape[0] > 1
+                )
                 if image_to_use.ndim == 5:
-                    if 0 <= current_z < image_to_use.shape[1]:
+                    if use_mean_t:
+                        if 0 <= current_z < image_to_use.shape[1]:
+                            z_stack = image_to_use[:, current_z, :, :, :]
+                            proj_label = f"Mean-T, Z={current_z}"
+                        else:
+                            z_stack = np.max(image_to_use, axis=1)
+                            proj_label = "Mean-T + Max-Z"
+                        img = np.mean(z_stack, axis=0, dtype=np.float32)
+                    elif getattr(self, 'use_max_proj_for_segmentation', False):
+                        maxproj = self._ensure_segmentation_maxproj()
+                        if maxproj is not None:
+                            img = maxproj
+                            proj_label = "Max Projection (T+Z)"
+                        elif 0 <= current_z < image_to_use.shape[1]:
+                            img = image_to_use[self.segmentation_current_frame, current_z:current_z+1, :, :, :]
+                            proj_label = f"Z={current_z}"
+                        else:
+                            img = image_to_use[self.segmentation_current_frame, :, :, :, :]
+                            proj_label = "Max Projection"
+                    elif 0 <= current_z < image_to_use.shape[1]:
                         img = image_to_use[self.segmentation_current_frame, current_z:current_z+1, :, :, :]
+                        proj_label = f"Z={current_z}"
                     else:
                         img = image_to_use[self.segmentation_current_frame, :, :, :, :]
+                        proj_label = "Max Projection"
                 else:
                     img = image_to_use
+                    proj_label = "2D"
 
                 seg_kwargs = dict(
                     channels_cytosol=[channel] if is_cyto else None,
@@ -6387,9 +6415,10 @@ class MicroLiveGUI(QMainWindow):
             self.segmentation_mask = None
             self.segmentation_z_used_for_mask = getattr(self, 'segmentation_current_z', -1)
 
-            z_info = f"Z={self.segmentation_current_z}" if self.segmentation_current_z >= 0 else "Max Projection"
             n_found = int(np.max(masks_to_check)) if masks_to_check is not None else 0
-            self.statusBar().showMessage(f"{noun_cap} segmented: {n_found} {plural_low} found (Ch{channel}, {z_info})")
+            if 'proj_label' not in locals():
+                proj_label = f"Z={self.segmentation_current_z}" if getattr(self, 'segmentation_current_z', -1) >= 0 else "Max Projection"
+            self.statusBar().showMessage(f"{noun_cap} segmented: {n_found} {plural_low} found (Ch{channel}, {proj_label})")
 
             if hasattr(self, slider_attr):
                 slider = getattr(self, slider_attr)
@@ -7526,6 +7555,7 @@ class MicroLiveGUI(QMainWindow):
         
         Cellpose Sub-Tab Features (shares the segmentation canvas and time controls):
             • Cytosol/Nucleus segmentation controls with model selection
+            • Optional temporal mean projection (Mean-T) for noisy multi-frame movies
             • Time-varying masks options
             • Improve segmentation options (border cells, expand/shrink sliders)
         
@@ -7534,6 +7564,7 @@ class MicroLiveGUI(QMainWindow):
             segmentation_current_channel (int)
             use_max_proj_for_segmentation (bool)
             segmentation_maxproj (Optional[np.ndarray])
+            chk_cellpose_mean_t_proj (QCheckBox)
             figure_segmentation (matplotlib.figure.Figure)
             ax_segmentation (matplotlib.axes.Axes)
             canvas_segmentation (FigureCanvas)
@@ -7954,13 +7985,20 @@ class MicroLiveGUI(QMainWindow):
         cyto_layout = QFormLayout()
         
         self.cellpose_cyto_model_input = QComboBox()
-        self.cellpose_cyto_model_input.addItems(['cyto3', 'cyto2', 'cyto'])
+        self.cellpose_cyto_model_input.addItems(['cyto3', 'cyto3_no_denoise', 'cyto2', 'cyto'])
         self.cellpose_cyto_model_input.setCurrentText('cyto3')
+        self.cellpose_cyto_model_input.setToolTip(
+            "'cyto3' runs CellposeDenoiseModel (denoise_cyto3, best for noisy single frames).\n"
+            "'cyto3_no_denoise' runs plain CellposeModel(model_type='cyto3') (often cleaner on bright or Mean-T cytosol)."
+        )
         cyto_layout.addRow("Model:", self.cellpose_cyto_model_input)
         
         self.cellpose_cyto_diameter_input = QDoubleSpinBox()
         self.cellpose_cyto_diameter_input.setRange(0, 1000)
         self.cellpose_cyto_diameter_input.setValue(350)
+        self.cellpose_cyto_diameter_input.setToolTip(
+            "Expected cell diameter in pixels (0 = auto-estimate)."
+        )
         cyto_layout.addRow("Diameter (px):", self.cellpose_cyto_diameter_input)
         
         self.chk_optimize_cyto = QCheckBox("Optimize Parameters")
@@ -7998,13 +8036,20 @@ class MicroLiveGUI(QMainWindow):
         nuc_layout = QFormLayout()
         
         self.cellpose_nuc_model_input = QComboBox()
-        self.cellpose_nuc_model_input.addItems(['nuclei', 'cyto3', 'cyto2', 'cyto'])
+        self.cellpose_nuc_model_input.addItems(['nuclei', 'cyto3', 'cyto3_no_denoise', 'cyto2', 'cyto'])
         self.cellpose_nuc_model_input.setCurrentText('nuclei')
+        self.cellpose_nuc_model_input.setToolTip(
+            "'cyto3' runs CellposeDenoiseModel (denoise_cyto3).\n"
+            "'cyto3_no_denoise' runs plain CellposeModel(model_type='cyto3')."
+        )
         nuc_layout.addRow("Model:", self.cellpose_nuc_model_input)
         
         self.cellpose_nuc_diameter_input = QDoubleSpinBox()
         self.cellpose_nuc_diameter_input.setRange(0, 1000)
         self.cellpose_nuc_diameter_input.setValue(60)
+        self.cellpose_nuc_diameter_input.setToolTip(
+            "Expected nucleus diameter in pixels (0 = auto-estimate)."
+        )
         nuc_layout.addRow("Diameter (px):", self.cellpose_nuc_diameter_input)
         
         self.chk_optimize_nuc = QCheckBox("Optimize Parameters")
@@ -8040,6 +8085,14 @@ class MicroLiveGUI(QMainWindow):
         # Time-Varying Masks Group (TYX)
         tyx_group = QGroupBox("Time-Varying Masks")
         tyx_main_layout = QVBoxLayout()
+        
+        self.chk_cellpose_mean_t_proj = QCheckBox("Use temporal mean projection (Mean-T)")
+        self.chk_cellpose_mean_t_proj.setChecked(False)
+        self.chk_cellpose_mean_t_proj.setToolTip(
+            "Average Z-max frames across time before running single-frame Cellpose (Num Masks = 1).\n"
+            "Reduces shot noise on multi-frame movies; ignored when Num Masks > 1 (TYX mode)."
+        )
+        tyx_main_layout.addWidget(self.chk_cellpose_mean_t_proj)
         
         # Number of Frames to Calculate Masks slider
         num_frames_layout = QVBoxLayout()
@@ -9611,6 +9664,10 @@ class MicroLiveGUI(QMainWindow):
             self.cellpose_nuc_diameter_input.setValue(60)
         if hasattr(self, 'chk_optimize_nuc'):
             self.chk_optimize_nuc.setChecked(False)
+        if hasattr(self, 'chk_cellpose_mean_t_proj'):
+            self.chk_cellpose_mean_t_proj.blockSignals(True)
+            self.chk_cellpose_mean_t_proj.setChecked(False)
+            self.chk_cellpose_mean_t_proj.blockSignals(False)
         
         # Reset Improve Segmentation checkboxes
         if hasattr(self, 'chk_remove_border_cells'):
