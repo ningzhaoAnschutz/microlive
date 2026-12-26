@@ -18,7 +18,6 @@ Author: Luis Aguilera
 
 import argparse
 import re
-import sys
 import logging
 from pathlib import Path
 
@@ -563,12 +562,13 @@ def export_montage_from_data(
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
         writer = cv2.VideoWriter(str(avi_path), fourcc, fps,
                                  (avi_w, avi_h), isColor=True)
-        if not writer.isOpened():
+        try:
+            if not writer.isOpened():
+                raise RuntimeError(f"Could not open VideoWriter for {avi_path}")
+            for frm in rendered:
+                writer.write(cv2.cvtColor(frm, cv2.COLOR_RGB2BGR))
+        finally:
             writer.release()
-            raise RuntimeError(f"Could not open VideoWriter for {avi_path}")
-        for frm in rendered:
-            writer.write(cv2.cvtColor(frm, cv2.COLOR_RGB2BGR))
-        writer.release()
         print(f"\n✅ AVI → {avi_path}")
         print(f"   {len(rendered)} frames, {avi_w}×{avi_h}, {fps} fps")
 
@@ -1089,7 +1089,7 @@ Examples
         try:
             idx = int(args.series)
         except ValueError:
-            parser.error(f"--series must be an integer or 'all'.")
+            parser.error("--series must be an integer or 'all'.")
         export_montage(
             lif_path=args.lif_path, series_index=idx, **export_kwargs)
 

@@ -1,7 +1,8 @@
 """MicroLive Aurora desktop application.
 
-This single module contains the complete microscopy-analysis implementation
-and the Aurora presentation layer used by the final :class:`GUI` window.
+Contains the main microscopy-analysis GUI (:class:`MicroLiveGUI`) and the
+Aurora presentation layer (:class:`GUI`), composed with sibling modules
+``microlive.gui.plots``, ``microlive.gui.metadata``, and ``microlive.gui.styles``.
 """
 
 # =============================================================================
@@ -49,7 +50,6 @@ from PyQt5.QtGui import (
     QKeySequence,
     QPainter,
     QPixmap,
-    QPalette,
     QColor,
     QGuiApplication,
 )
@@ -232,7 +232,7 @@ def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
         out.release()
         out = None
         if tmp_path is not None:
-            os.replace(tmp_path, native_path)
+            shutil.move(tmp_path, native_path)
             tmp_path = None
         return True
     finally:
@@ -243,6 +243,25 @@ def _write_video_frames_cv2(file_path, frames, ext, fps=10, is_color=True):
                 Path(tmp_path).unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _release_gpu_memory():
+    """Release cached PyTorch CUDA/MPS allocator blocks if available."""
+    try:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            return
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+        elif (
+            hasattr(torch_mod, "mps")
+            and hasattr(torch_mod.mps, "empty_cache")
+            and hasattr(torch_mod.backends, "mps")
+            and torch_mod.backends.mps.is_available()
+        ):
+            torch_mod.mps.empty_cache()
+    except Exception:
+        pass
 
 
 # Warnings and logging configuration
@@ -1813,12 +1832,15 @@ class MicroLiveGUI(QMainWindow):
         elif index == 1:  # Registration
             self.plot_registration_panels()
         elif index == 2:  # Segmentation (includes Cellpose sub-tab)
-            # Check which sub-tab is active
             if hasattr(self, 'segmentation_method_tabs'):
                 current_subtab = self.segmentation_method_tabs.currentIndex()
-                if current_subtab == 1 or current_subtab == 3:  # Cellpose or Import sub-tab
+                if current_subtab in (1, 3):  # Cellpose or Import sub-tab
                     self.plot_cellpose_results()
-                else:
+                elif current_subtab == 2:  # Manual polygon sub-tab
+                    self._update_polygon_display()
+                elif current_subtab == 4:  # Edit sub-tab
+                    self.plot_edit_mode()
+                else:  # Watershed sub-tab
                     if not self._auto_compute_watershed_if_needed():
                         self.plot_segmentation()
             else:
@@ -2535,6 +2557,8 @@ class MicroLiveGUI(QMainWindow):
         )
         if converted is None:
             return 'cancelled'
+        if raw is not converted:
+            del raw
 
         def _is_valid_pos(val):
             try:
@@ -2665,6 +2689,8 @@ class MicroLiveGUI(QMainWindow):
         if converted is None:
             self._clear_loaded_image_ui_state()
             return 'cancelled'
+        if raw5d is not converted:
+            del raw5d
 
         T_new, Z_new = int(converted.shape[0]), int(converted.shape[1])
         # Refresh physical calibration strictly from the newly active scene (never inherit Scene 0's Z onto a 2D scene).
@@ -2873,8 +2899,13 @@ class MicroLiveGUI(QMainWindow):
         )
 
     def _on_display_canvas_click(self, event):
-        """Handle mouse clicks on display canvas - double-click to reset zoom."""
-        if event.dblclick:
+        """Handle mouse clicks on display canvas - left double-click resets zoom."""
+        if (
+            event.dblclick
+            and getattr(event, 'button', 1) == 1
+            and event.inaxes == getattr(self, 'ax_display', None)
+            and self.display_zoom_roi is not None
+        ):
             self._reset_display_zoom()
 
     def _reset_display_zoom(self):
@@ -2905,7 +2936,7 @@ class MicroLiveGUI(QMainWindow):
                     if merged_img is not None:
                         img_to_show = merged_img
                         if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                            mask = (self.active_mask > 0).astype(float)
+                            mask = (self.active_mask > 0).astype(np.float32)
                             img_to_show = img_to_show * mask[..., None]
                 else:
                     plane_idx = int(z_val)
@@ -2913,11 +2944,11 @@ class MicroLiveGUI(QMainWindow):
                     plane_img = frame_image[plane_idx]
                     Y, X, channels = plane_img.shape if plane_img.ndim == 3 else (*plane_img.shape, 1)
                     if channels < 2:
-                        img_to_show = plane_img.astype(float)
+                        img_to_show = plane_img.astype(np.float32)
                     else:
                         img_to_show = self._merge_rgb_channels_2d(plane_img, use_brightness_slider=False)
                     if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                        mask = (self.active_mask > 0).astype(float)
+                        mask = (self.active_mask > 0).astype(np.float32)
                         img_to_show = img_to_show * (mask[..., None] if img_to_show.ndim == 3 else mask)
             else:
                 image_channel = display_stack[self.current_frame, :, :, :, self.current_channel]  # shape: (Z, Y, X)
@@ -2932,7 +2963,7 @@ class MicroLiveGUI(QMainWindow):
                     dtype=np.float32,
                 )
                 if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
-                    mask = (self.active_mask > 0).astype(float)
+                    mask = (self.active_mask > 0).astype(np.float32)
                     img_to_show = img_to_show * mask
                 cmap_imagej = cmap_list_imagej[self.current_channel % len(cmap_list_imagej)]
 
@@ -4190,8 +4221,13 @@ class MicroLiveGUI(QMainWindow):
         self.time_slider_reg.setValue(next_frame)
 
     def on_reg_mouse_press(self, event):
-        """Start drawing square ROI on mouse press."""
-        if event.inaxes != self.ax_reg_original or event.xdata is None:
+        """Start drawing square ROI on left mouse press."""
+        if (
+            self.image_stack is None
+            or getattr(event, 'button', None) != 1
+            or event.inaxes != self.ax_reg_original
+            or event.xdata is None
+        ):
             return
         self.reg_roi_start = (int(event.xdata), int(event.ydata))
         # Remove old preview rectangle (may fail if axes were cleared)
@@ -4203,7 +4239,13 @@ class MicroLiveGUI(QMainWindow):
 
     def on_reg_mouse_move(self, event):
         """Update ROI rectangle preview during drag."""
-        if self.reg_roi_start is None or event.inaxes != self.ax_reg_original or event.xdata is None:
+        if self.image_stack is None or self.reg_roi_start is None or event.inaxes != self.ax_reg_original or event.xdata is None:
+            return
+        gui_ev = getattr(event, 'guiEvent', None)
+        if gui_ev is not None and hasattr(gui_ev, 'buttons') and not (gui_ev.buttons() & Qt.LeftButton):
+            self._clear_reg_roi_rect()
+            self.canvas_reg_original.draw_idle()
+            self.reg_roi_start = None
             return
         x0, y0 = self.reg_roi_start
         x1, y1 = int(event.xdata), int(event.ydata)
@@ -4223,7 +4265,9 @@ class MicroLiveGUI(QMainWindow):
         """Finalize ROI rectangle on mouse release."""
         if self.reg_roi_start is None:
             return
-        if event.xdata is None or event.inaxes != self.ax_reg_original:
+        if self.image_stack is None or event.xdata is None or event.inaxes != self.ax_reg_original:
+            self._clear_reg_roi_rect()
+            self.canvas_reg_original.draw_idle()
             self.reg_roi_start = None
             return
         
@@ -4245,7 +4289,9 @@ class MicroLiveGUI(QMainWindow):
         
         area = (x_max - x_min) * (y_max - y_min)
         if area < 20:
-            # Silently reject too-small ROI
+            # Silently reject too-small ROI and clear preview box
+            self._clear_reg_roi_rect()
+            self.canvas_reg_original.draw_idle()
             self.reg_roi_start = None
             return
         
@@ -4675,6 +4721,9 @@ class MicroLiveGUI(QMainWindow):
         - Double-click anywhere (with at least 3 points)
         - Click near the first point (within 15 pixels, with at least 3 points)
         """
+        tb = getattr(self, 'toolbar_segmentation', None)
+        if tb is not None and getattr(tb, 'mode', ''):
+            return
         if event.inaxes != self.ax_segmentation:
             return
         if event.xdata is None or event.ydata is None:
@@ -5420,6 +5469,7 @@ class MicroLiveGUI(QMainWindow):
             self._analysis_busy = False
             if progress is not None:
                 progress.close()
+            _release_gpu_memory()
 
     def run_cellpose_cyto(self):
         """Run Cellpose cytoplasm segmentation on the current image."""
@@ -8021,13 +8071,15 @@ class MicroLiveGUI(QMainWindow):
         # Disconnect any existing handlers
         self._disconnect_edit_mouse_events()
         
-        # Connect press, release, and motion events
+        # Connect press, release, motion, and leave events
         self._edit_cid_press = self.canvas_segmentation.mpl_connect(
             'button_press_event', self._on_edit_mouse_press)
         self._edit_cid_release = self.canvas_segmentation.mpl_connect(
             'button_release_event', self._on_edit_mouse_release)
         self._edit_cid_motion = self.canvas_segmentation.mpl_connect(
             'motion_notify_event', self._on_edit_mouse_motion)
+        self._edit_cid_leave = self.canvas_segmentation.mpl_connect(
+            'figure_leave_event', self._on_edit_mouse_release)
 
     def _disconnect_edit_mouse_events(self):
         """Disconnect mouse event handlers for edit mode."""
@@ -8040,6 +8092,9 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, '_edit_cid_motion') and self._edit_cid_motion:
             self.canvas_segmentation.mpl_disconnect(self._edit_cid_motion)
             self._edit_cid_motion = None
+        if hasattr(self, '_edit_cid_leave') and self._edit_cid_leave:
+            self.canvas_segmentation.mpl_disconnect(self._edit_cid_leave)
+            self._edit_cid_leave = None
 
     def _resolve_edit_event_xy(self, event, allow_outside_margin_px=18):
         """Resolve a Matplotlib mouse event into clamped (x, y) mask coordinates.
@@ -8126,16 +8181,27 @@ class MicroLiveGUI(QMainWindow):
         
         # Knife uses click-based interaction, no motion handling needed
         if current_tool == 'eraser':
-            if not self.edit_is_drawing:
+            if not self.edit_mode_active or not self.edit_is_drawing or self.edit_working_mask is None:
+                return
+            gui_ev = getattr(event, 'guiEvent', None)
+            qt_left_down = (
+                bool(gui_ev.buttons() & Qt.LeftButton)
+                if (gui_ev is not None and hasattr(gui_ev, 'buttons'))
+                else True
+            )
+            tb = getattr(self, 'toolbar_segmentation', None)
+            if not qt_left_down or getattr(event, 'button', None) != 1 or (tb is not None and getattr(tb, 'mode', '')):
+                self.edit_is_drawing = False
+                self.edit_last_mouse_pos = None
+                self._update_edit_buttons_state()
                 return
             if event.inaxes != self.ax_segmentation:
                 return
             if event.xdata is None or event.ydata is None:
                 return
-            if self.edit_working_mask is None:
-                return
-            
-            x, y = int(event.xdata), int(event.ydata)
+            h, w = self.edit_working_mask.shape
+            x = max(0, min(w - 1, int(round(float(event.xdata)))))
+            y = max(0, min(h - 1, int(round(float(event.ydata)))))
             self._apply_eraser_at(x, y)
             
             if self.edit_last_mouse_pos:
@@ -10203,8 +10269,13 @@ class MicroLiveGUI(QMainWindow):
         self._handle_canvas_zoom_select(eclick, erelease, 'tracking_zoom_roi', self.plot_tracking)
 
     def _on_tracking_canvas_click(self, event):
-        """Handle mouse clicks on tracking canvas - double-click to reset zoom."""
-        if event.dblclick:
+        """Handle mouse clicks on tracking canvas - left double-click resets zoom."""
+        if (
+            event.dblclick
+            and getattr(event, 'button', 1) == 1
+            and event.inaxes == getattr(self, 'ax_tracking', None)
+            and self.tracking_zoom_roi is not None
+        ):
             self._reset_tracking_zoom()
 
     def _reset_tracking_zoom(self):
@@ -10454,7 +10525,7 @@ class MicroLiveGUI(QMainWindow):
                         marker='o', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
                     )
-                    legend_labels.append(f"Spots: 0")
+                    legend_labels.append("Spots: 0")
                     legend_handles.append(self.ax_tracking.scatter([], [],
                                                                    s=legend_marker_s,
                                                                    marker='o', linewidth=1.2,
@@ -10480,15 +10551,16 @@ class MicroLiveGUI(QMainWindow):
                     x_min, x_max, y_min, y_max = self.tracking_zoom_roi
                     df_to_label = df_frame[(df_frame['x'] >= x_min) & (df_frame['x'] <= x_max) &
                                           (df_frame['y'] >= y_min) & (df_frame['y'] <= y_max)]
-                for _, row in df_to_label.iterrows():
-                    # Use channel-specific color when showing all channels
-                    if show_all_channels and 'spot_type' in row.index:
-                        label_color = channel_colors[int(row['spot_type']) % len(channel_colors)]
-                    else:
-                        label_color = 'white'
+                xs_lbl = df_to_label['x'].to_numpy()
+                ys_lbl = df_to_label['y'].to_numpy()
+                cs_lbl = df_to_label['cluster_size'].to_numpy()
+                has_st = show_all_channels and 'spot_type' in df_to_label.columns
+                st_lbl = df_to_label['spot_type'].to_numpy() if has_st else None
+                for i_lbl in range(len(xs_lbl)):
+                    label_color = channel_colors[int(st_lbl[i_lbl]) % len(channel_colors)] if has_st else 'white'
                     # Position: bottom-right of spot to avoid overlap with particle ID
-                    self.ax_tracking.text(row['x'] + 2, row['y'] + 2,
-                                           f"{int(row['cluster_size'])}",
+                    self.ax_tracking.text(xs_lbl[i_lbl] + 2, ys_lbl[i_lbl] + 2,
+                                           f"{int(cs_lbl[i_lbl])}",
                                            color=label_color, fontsize=7,
                                            ha='left', va='top')
             if self.show_intensity_checkbox.isChecked():
@@ -10498,26 +10570,24 @@ class MicroLiveGUI(QMainWindow):
                     x_min, x_max, y_min, y_max = self.tracking_zoom_roi
                     df_to_label = df_frame[(df_frame['x'] >= x_min) & (df_frame['x'] <= x_max) &
                                           (df_frame['y'] >= y_min) & (df_frame['y'] <= y_max)]
-                for _, row in df_to_label.iterrows():
-                    # Always use the spot's own detection channel for intensity
-                    if 'spot_type' in row.index:
-                        ch = int(row['spot_type'])
-                    else:
-                        ch = self.current_channel
-                    # Build column name and check existence
+                xs_lbl = df_to_label['x'].to_numpy()
+                ys_lbl = df_to_label['y'].to_numpy()
+                has_st_col = 'spot_type' in df_to_label.columns
+                st_lbl = df_to_label['spot_type'].to_numpy() if has_st_col else None
+                cols_lbl = df_to_label.columns
+                int_arrays = {col: df_to_label[col].to_numpy() for col in cols_lbl if col.startswith('spot_int_ch_')}
+                for i_lbl in range(len(xs_lbl)):
+                    ch = int(st_lbl[i_lbl]) if has_st_col else self.current_channel
                     int_col = f'spot_int_ch_{ch}'
-                    if int_col not in df_to_label.columns:
+                    arr_int = int_arrays.get(int_col)
+                    if arr_int is None:
                         break  # No intensity data (e.g., Single Frame mode)
-                    val = row[int_col]
+                    val = arr_int[i_lbl]
                     if pd.notna(val) and val != 0:
-                        # Use channel-specific color when showing all channels
-                        if show_all_channels and 'spot_type' in row.index:
-                            label_color = channel_colors[ch % len(channel_colors)]
-                        else:
-                            label_color = 'white'
+                        label_color = channel_colors[ch % len(channel_colors)] if (show_all_channels and has_st_col) else 'white'
                         # Position: bottom-left of spot to avoid overlap with
                         # cluster size (bottom-right) and particle ID (top-left)
-                        self.ax_tracking.text(row['x'] - 2, row['y'] + 2,
+                        self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] + 2,
                                                f"{int(val)}",
                                                color=label_color, fontsize=6,
                                                ha='right', va='top')
@@ -10528,15 +10598,16 @@ class MicroLiveGUI(QMainWindow):
                     x_min, x_max, y_min, y_max = self.tracking_zoom_roi
                     df_to_label = df_frame[(df_frame['x'] >= x_min) & (df_frame['x'] <= x_max) &
                                           (df_frame['y'] >= y_min) & (df_frame['y'] <= y_max)]
-                for _, row in df_to_label.iterrows():
-                    # Use channel-specific color when showing all channels
-                    if show_all_channels and 'spot_type' in row.index:
-                        label_color = channel_colors[int(row['spot_type']) % len(channel_colors)]
-                    else:
-                        label_color = 'white'
+                xs_lbl = df_to_label['x'].to_numpy()
+                ys_lbl = df_to_label['y'].to_numpy()
+                pids_lbl = df_to_label['particle'].to_numpy()
+                has_st = show_all_channels and 'spot_type' in df_to_label.columns
+                st_lbl = df_to_label['spot_type'].to_numpy() if has_st else None
+                for i_lbl in range(len(xs_lbl)):
+                    label_color = channel_colors[int(st_lbl[i_lbl]) % len(channel_colors)] if has_st else 'white'
                     # Position: top-left of spot to avoid overlap with cluster size
-                    self.ax_tracking.text(row['x'] - 2, row['y'] - 2,
-                                           f"{int(row['particle'])}",
+                    self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] - 2,
+                                           f"{int(pids_lbl[i_lbl])}",
                                            color=label_color, fontsize=6,
                                            ha='right', va='bottom')
             # Only show legend when viewing full image (not zoomed)
@@ -13519,7 +13590,7 @@ class MicroLiveGUI(QMainWindow):
             ax.set_facecolor('black')
             self.figure_distribution.patch.set_facecolor('black')
             ax.axis('off')
-            ax.text(0.5, 0.5, f'No data for selected tracking channel.',
+            ax.text(0.5, 0.5, 'No data for selected tracking channel.',
                     horizontalalignment='center', verticalalignment='center',
                     fontsize=12, color='white', transform=ax.transAxes)
             self.canvas_distribution.draw()
@@ -15981,6 +16052,8 @@ class MicroLiveGUI(QMainWindow):
             self.display_colocalization_results(display_crop, crop_size, display_flags, ch1, ch2, auto_columns=True)
         self.extract_colocalization_data(save_df=False)
         self._apply_colocalization_to_tracking()
+        if method_used == "ML":
+            _release_gpu_memory()
 
     def _apply_colocalization_to_tracking(self):
         """Merge colocalization flags into df_tracking as 'is_colocalized' column.
@@ -16193,6 +16266,8 @@ class MicroLiveGUI(QMainWindow):
                          If False (default), use current spinbox value.
         """
         self.figure_colocalization.clear()
+        self.ax_inset = None
+        self.rect_zoom = None
         title = f"Colocalization: {self.colocalization_results['colocalization_percentage']:.2f}%"
         
         # Determine number of columns to use
@@ -16219,11 +16294,6 @@ class MicroLiveGUI(QMainWindow):
             number_columns=num_cols,
             plot_title=title
         )
-        try:
-            self.plot_image()          
-            self.plot_segmentation() 
-        except Exception:
-            pass
         self.canvas_colocalization.draw()
 
     def _calculate_optimal_coloc_columns(self, n_spots):
@@ -16777,6 +16847,11 @@ class MicroLiveGUI(QMainWindow):
         self.cid_leave_coloc = self.canvas_colocalization.mpl_connect('figure_leave_event', self.on_colocalization_leave)
 
     def on_colocalization_hover(self, event):
+        tb = getattr(self, 'toolbar_colocalization', None)
+        if tb is not None and getattr(tb, 'mode', ''):
+            if getattr(self, 'ax_inset', None) is not None or getattr(self, 'rect_zoom', None) is not None:
+                self.on_colocalization_leave(event)
+            return
         # If no axes or no xdata/ydata, do nothing
         if event.inaxes is None or event.xdata is None or event.ydata is None:
             return
@@ -16809,7 +16884,7 @@ class MicroLiveGUI(QMainWindow):
         zoom_w = max(1, int(region_w * zoom_scale))
         zoom_h = max(1, int(region_h * zoom_scale))
         region_zoomed = cv2.resize(region, (zoom_w, zoom_h), interpolation=cv2.INTER_NEAREST)
-        if self.ax_inset is None or self.ax_inset.figure is not self.figure_colocalization:
+        if self.ax_inset is None or self.ax_inset not in self.figure_colocalization.axes:
             self.ax_inset = inset_axes(ax_main, width=1.3, height=1.3, loc='upper right', borderpad=0.8)
             self.ax_inset.set_xticks([])
             self.ax_inset.set_yticks([])
@@ -17376,8 +17451,13 @@ class MicroLiveGUI(QMainWindow):
         )
 
     def _on_dist_coloc_canvas_click(self, event):
-        """Handle mouse clicks on distance coloc canvas - double-click to reset zoom."""
-        if event.dblclick:
+        """Handle mouse clicks on distance coloc canvas - left double-click resets zoom."""
+        if (
+            event.dblclick
+            and getattr(event, 'button', 1) == 1
+            and event.inaxes == getattr(self, 'ax_dist_coloc', None)
+            and self.dist_coloc_zoom_roi is not None
+        ):
             self._reset_dist_coloc_zoom()
 
     def _reset_dist_coloc_zoom(self):
@@ -17713,7 +17793,6 @@ class MicroLiveGUI(QMainWindow):
         ch0 = results['channel_0']
         ch1 = results['channel_1']
         threshold = results['threshold_distance_px']
-        cell_selection = results.get('cell_selection')  # None or int
         use_3d = results.get('use_3d', False)
         
         # Compute voxel scale for 3D (same logic as ColocalizationDistance)
@@ -17983,6 +18062,8 @@ class MicroLiveGUI(QMainWindow):
             ax.text(0.5, 0.5, 'Run distance colocalization to see results.',
                     horizontalalignment='center', verticalalignment='center',
                     fontsize=12, color='#666666', transform=ax.transAxes)
+            self.ax_dist_coloc = ax
+            self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
             fig.tight_layout(pad=0)
             self.canvas_dist_coloc.draw()
             return
@@ -18176,8 +18257,8 @@ class MicroLiveGUI(QMainWindow):
             ax.set_ylim(y_max, y_min)  # Inverted for image coordinates
         
         # Filter spots by current frame using the original tracking dataframe
-        # Get all spots for this frame from the tracking dataframe
-        df_track = self.df_tracking.copy()
+        # Read-only slicing avoids duplicating large tracking DataFrames on redraw.
+        df_track = self.df_tracking
         df_frame = df_track[df_track['frame'] == frame_idx]
         
         # Filter by cell selection if a specific cell is selected
@@ -18199,22 +18280,26 @@ class MicroLiveGUI(QMainWindow):
         df_ch0_frame = df_frame[df_frame['spot_type'] == ch0]
         df_ch1_frame = df_frame[df_frame['spot_type'] == ch1]
         
-        spots_ch0_only = []
-        spots_ch1_only = []
-        spots_colocalized = []
-        
         has_coloc_col = 'is_colocalized_distance' in df_frame.columns
-        
-        for _, row in df_ch0_frame.iterrows():
-            if has_coloc_col and row.get('is_colocalized_distance') == True:
-                spots_colocalized.append((row['x'], row['y']))
-            else:
-                spots_ch0_only.append((row['x'], row['y']))
-        
-        for _, row in df_ch1_frame.iterrows():
-            if not (has_coloc_col and row.get('is_colocalized_distance') == True):
-                spots_ch1_only.append((row['x'], row['y']))
-            # Note: colocalized spots already added from ch0
+        if has_coloc_col:
+            ch0_coloc_mask = df_ch0_frame['is_colocalized_distance'].eq(True)
+            ch1_coloc_mask = df_ch1_frame['is_colocalized_distance'].eq(True)
+            spots_colocalized = list(zip(
+                df_ch0_frame.loc[ch0_coloc_mask, 'x'].to_numpy(),
+                df_ch0_frame.loc[ch0_coloc_mask, 'y'].to_numpy(),
+            ))
+            spots_ch0_only = list(zip(
+                df_ch0_frame.loc[~ch0_coloc_mask, 'x'].to_numpy(),
+                df_ch0_frame.loc[~ch0_coloc_mask, 'y'].to_numpy(),
+            ))
+            spots_ch1_only = list(zip(
+                df_ch1_frame.loc[~ch1_coloc_mask, 'x'].to_numpy(),
+                df_ch1_frame.loc[~ch1_coloc_mask, 'y'].to_numpy(),
+            ))
+        else:
+            spots_colocalized = []
+            spots_ch0_only = list(zip(df_ch0_frame['x'].to_numpy(), df_ch0_frame['y'].to_numpy()))
+            spots_ch1_only = list(zip(df_ch1_frame['x'].to_numpy(), df_ch1_frame['y'].to_numpy()))
         
         # Calculate dynamic marker size based on zoom level (V-curve pattern from Tracking tab)
         # This makes markers smaller at full view, larger when zoomed in
@@ -18625,19 +18710,25 @@ class MicroLiveGUI(QMainWindow):
 
             df_particle = df_ch0_copy[df_ch0_copy[particle_col] == particle_id]
             min_dist_all = np.nan
-            for _, row in df_particle.iterrows():
+            p_cells = df_particle['cell_id'].to_numpy() if has_cell else None
+            p_frames = df_particle['frame'].to_numpy() if has_frame else None
+            p_ys = df_particle['y'].to_numpy()
+            p_xs = df_particle['x'].to_numpy()
+            p_zs = df_particle['z'].to_numpy() if 'z' in df_particle.columns else None
+            for r_idx in range(len(p_xs)):
                 key_parts = []
                 if has_cell:
-                    key_parts.append(int(row['cell_id']))
+                    key_parts.append(int(p_cells[r_idx]))
                 if has_frame:
-                    key_parts.append(int(row['frame']))
+                    key_parts.append(int(p_frames[r_idx]))
                 ch1_scaled = ch1_by_key.get(tuple(key_parts))
                 if ch1_scaled is None or len(ch1_scaled) == 0:
                     continue
                 if use_3d and ch1_scaled.shape[1] == 3:
-                    spot_coord = np.array([[float(row.get('z', 0.0)) * z_scale, float(row['y']), float(row['x'])]])
+                    z_val = float(p_zs[r_idx]) if p_zs is not None else 0.0
+                    spot_coord = np.array([[z_val * z_scale, float(p_ys[r_idx]), float(p_xs[r_idx])]])
                 else:
-                    spot_coord = np.array([[float(row['y']), float(row['x'])]])
+                    spot_coord = np.array([[float(p_ys[r_idx]), float(p_xs[r_idx])]])
                 obs_min_dist = float(np.min(cdist(spot_coord, ch1_scaled, metric='euclidean')))
                 if not np.isfinite(min_dist_all) or obs_min_dist < min_dist_all:
                     min_dist_all = obs_min_dist
@@ -19599,8 +19690,14 @@ class MicroLiveGUI(QMainWindow):
         )
 
     def _on_tracking_vis_canvas_click(self, event):
-        """Handle mouse clicks on visualization canvas - double-click to reset zoom."""
-        if event.dblclick:
+        """Handle mouse clicks on visualization canvas - left double-click on main image resets zoom."""
+        main_ax = getattr(self, 'ax_tracking_vis_main', getattr(self, 'ax_tracking_vis', None))
+        if (
+            event.dblclick
+            and getattr(event, 'button', 1) == 1
+            and event.inaxes == main_ax
+            and self.tracking_vis_zoom_roi is not None
+        ):
             self._reset_tracking_vis_zoom()
 
     def _reset_tracking_vis_zoom(self):
@@ -19890,9 +19987,9 @@ class MicroLiveGUI(QMainWindow):
         base_file_name = re.sub(r'\.ome$', '', Path(raw_base).stem, flags=re.IGNORECASE) or raw_base.split('.')[0]
         # Selected image name if available
         selected_image_name = getattr(self, 'selected_image_name', '') or ''
-        # Sanitize strings (strip Windows-illegal trailing dots/spaces)
-        safe_base_file_name = re.sub(r'[^\w\-_\. ]', '_', base_file_name).strip(' .')
-        safe_image_name = re.sub(r'[^\w\-_\. ]', '_', str(selected_image_name)).strip(' .')
+        # Sanitize strings (collapse '..' traversal sequences and strip Windows-illegal trailing dots/spaces)
+        safe_base_file_name = re.sub(r'\.{2,}', '_', re.sub(r'[^\w\-_\. ]', '_', base_file_name)).strip(' .')
+        safe_image_name = re.sub(r'\.{2,}', '_', re.sub(r'[^\w\-_\. ]', '_', str(selected_image_name))).strip(' .')
         # Build dataset stem and bound length for Windows MAX_PATH safety
         dataset_parts = []
         if safe_base_file_name:
@@ -19912,7 +20009,7 @@ class MicroLiveGUI(QMainWindow):
         fr = getattr(self, 'active_frame_range', None)
         if fr is not None and not fr.is_full:
             name_components.append(f"frames_{fr.start:03d}-{fr.end:03d}")
-        final_name = '_'.join([comp for comp in name_components if comp]).strip(' .') or 'tracking_data'
+        final_name = re.sub(r'\.{2,}', '_', '_'.join([comp for comp in name_components if comp])).strip(' .') or 'tracking_data'
         # Neutralize Win32 reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
         if final_name.split('.')[0].upper() in _WIN_RESERVED_STEMS:
             final_name = f"_{final_name}"
@@ -20069,7 +20166,7 @@ class MicroLiveGUI(QMainWindow):
                             logging.error("Error exporting MSD data: %s", e)
                             failed_exports.append(f"{label_text}: {e}")
                     else:
-                        print("No MSD data to export. Run MSD calculation first.")
+                        logging.warning("No MSD data to export. Run MSD calculation first.")
 
                 elif label_text == "Export MSD Fit Summary":
                     if getattr(self, 'msd_fit_summary', None) is not None:
@@ -20081,7 +20178,7 @@ class MicroLiveGUI(QMainWindow):
                             logging.error("Error exporting MSD fit summary: %s", e)
                             failed_exports.append(f"{label_text}: {e}")
                     else:
-                        print("No MSD fit summary to export. Run MSD calculation first.")
+                        logging.warning("No MSD fit summary to export. Run MSD calculation first.")
 
                 elif label_text == "Export MSD Image":
                     if hasattr(self, 'figure_msd') and self.msd_data is not None:
@@ -20093,7 +20190,7 @@ class MicroLiveGUI(QMainWindow):
                             logging.error("Error exporting MSD image: %s", e)
                             failed_exports.append(f"{label_text}: {e}")
                     else:
-                        print("No MSD plot to export. Run MSD calculation first.")
+                        logging.warning("No MSD plot to export. Run MSD calculation first.")
 
                 elif label_text == "Export Distributions Image":
                     default_filename = self.get_default_export_filename(prefix="distribution", extension="png")
@@ -20436,7 +20533,7 @@ class MicroLiveGUI(QMainWindow):
         try:
             self.figure_photobleaching.savefig(file_path, dpi=300)
         except Exception as e:
-            print(f"Failed to export photobleaching image: {e}")
+            self._record_export_error("Export Photobleaching Image", e)
 
     def _apply_manual_distance_verification_to_tracking(self):
         """Write Verify Distance decisions to nullable 'is_colocalized_distance_manual'.
@@ -20651,22 +20748,26 @@ class MicroLiveGUI(QMainWindow):
                         sorted_flags = [flags_list[i] for i in sort_indices]
                         
                         # Create new figure
-                        fig = Figure()
-                        # Add (Sorted) to title to indicate modification
-                        pct = self.colocalization_results.get('colocalization_percentage', 0.0)
-                        title = f"Colocalization: {pct:.2f}% (Sorted)"
-                        
-                        self.plots.plot_matrix_pair_crops(
-                            mean_crop=sorted_crop,
-                            crop_size=crop_size,
-                            flag_vector=sorted_flags,
-                            selected_channels=(ch1, ch2),
-                            figure=fig,
-                            crop_spacing=5,
-                            number_columns=self.columns_spinbox.value() if hasattr(self, 'columns_spinbox') else 20,
-                            plot_title=title
-                        )
-                        fig.savefig(file_path, dpi=300)
+                        fig = None
+                        try:
+                            fig = Figure()
+                            # Add (Sorted) to title to indicate modification
+                            pct = self.colocalization_results.get('colocalization_percentage', 0.0)
+                            title = f"Colocalization: {pct:.2f}% (Sorted)"
+                            self.plots.plot_matrix_pair_crops(
+                                mean_crop=sorted_crop,
+                                crop_size=crop_size,
+                                flag_vector=sorted_flags,
+                                selected_channels=(ch1, ch2),
+                                figure=fig,
+                                crop_spacing=5,
+                                number_columns=self.columns_spinbox.value() if hasattr(self, 'columns_spinbox') else 20,
+                                plot_title=title
+                            )
+                            fig.savefig(file_path, dpi=300)
+                        finally:
+                            if fig is not None:
+                                fig.clear()
                         return
 
             # Default: Export the current figure (unsorted)
@@ -21543,7 +21644,7 @@ class MicroLiveGUI(QMainWindow):
         self.user_comment_textedit.setPlaceholderText("Enter any notes or comments here...")
 
     def closeEvent(self, event):
-        """Stop active timers and release pyplot-registered figures on window close."""
+        """Stop timers, disconnect selectors, clear all figures, and release heavy buffers."""
         if hasattr(self, 'loaded_lif_files') and isinstance(self.loaded_lif_files, dict):
             self.loaded_lif_files.clear()
         self.lif_reader = None
@@ -21559,14 +21660,50 @@ class MicroLiveGUI(QMainWindow):
                     timer.stop()
                 except Exception:
                     pass
+        for sel_attr in (
+            'display_zoom_selector',
+            'tracking_zoom_selector',
+            'tracking_vis_zoom_selector',
+            'dist_coloc_zoom_selector',
+        ):
+            sel = getattr(self, sel_attr, None)
+            if sel is not None:
+                try:
+                    sel.set_active(False)
+                    sel.disconnect_events()
+                except Exception:
+                    pass
+                setattr(self, sel_attr, None)
+        for handler_name in ('_exit_manual_mode', '_disconnect_edit_mouse_events'):
+            if hasattr(self, handler_name):
+                try:
+                    getattr(self, handler_name)()
+                except Exception:
+                    pass
+        coloc_canvas = getattr(self, 'canvas_colocalization', None)
+        if coloc_canvas is not None:
+            for cid_attr in ('cid_zoom_coloc', 'cid_leave_coloc'):
+                cid = getattr(self, cid_attr, None)
+                if cid is not None:
+                    try:
+                        coloc_canvas.mpl_disconnect(cid)
+                    except Exception:
+                        pass
+                    setattr(self, cid_attr, None)
         for fig_attr in (
             'figure_display',
+            'figure_reg_original',
+            'figure_reg_result',
             'figure_segmentation',
+            'figure_photobleaching',
             'figure_tracking',
             'figure_threshold_hist',
             'figure_msd',
             'figure_distribution',
             'figure_time_course',
+            'figure_correlation',
+            'figure_colocalization',
+            'figure_dist_coloc',
             'figure_tracking_vis',
         ):
             fig = getattr(self, fig_attr, None)
@@ -21575,6 +21712,48 @@ class MicroLiveGUI(QMainWindow):
                     plt.close(fig)
                 except Exception:
                     pass
+                try:
+                    fig.clear()
+                except Exception:
+                    pass
+        for data_attr in (
+            'image_stack',
+            'source_image_stack',
+            'registered_image',
+            'corrected_image',
+            'segmentation_mask',
+            'segmentation_maxproj',
+            'cellpose_masks_cyto',
+            'cellpose_masks_nuc',
+            'cellpose_masks_cyto_tyx',
+            'cellpose_masks_nuc_tyx',
+            '_original_cellpose_masks_cyto',
+            '_original_cellpose_masks_nuc',
+            '_original_cellpose_masks_cyto_tyx',
+            '_original_cellpose_masks_nuc_tyx',
+            '_original_watershed_mask',
+            'edit_working_mask',
+            'edit_original_mask',
+            'edit_original_2d',
+            'df_tracking',
+            'df_random_spots',
+            'colocalization_results',
+            '_verify_visual_sorted_crop',
+            'df_colocalization',
+            'df_manual_colocalization',
+            'msd_data',
+            'msd_per_trajectory',
+            'photobleaching_data',
+        ):
+            if hasattr(self, data_attr):
+                setattr(self, data_attr, None)
+        for list_attr in ('edit_undo_stack', 'correlation_results'):
+            if hasattr(self, list_attr):
+                setattr(self, list_attr, [])
+        for dict_attr in ('multi_channel_tracking_data', 'multi_channel_random_data'):
+            if hasattr(self, dict_attr):
+                setattr(self, dict_attr, {})
+        _release_gpu_memory()
         super().closeEvent(event)
 
 
@@ -22689,17 +22868,7 @@ def main():
         app.setFont(QFont("Inter", 10))
 
     plt.style.use("dark_background")
-    palette = QPalette()
-    palette.setColor(QPalette.Window, QColor("#15161b"))
-    palette.setColor(QPalette.WindowText, QColor("#f3f4f7"))
-    palette.setColor(QPalette.Base, QColor("#191b21"))
-    palette.setColor(QPalette.AlternateBase, QColor("#1c1d24"))
-    palette.setColor(QPalette.Text, QColor("#f3f4f7"))
-    palette.setColor(QPalette.Button, QColor("#24262f"))
-    palette.setColor(QPalette.ButtonText, QColor("#f3f4f7"))
-    palette.setColor(QPalette.Highlight, QColor("#9b8cff"))
-    palette.setColor(QPalette.HighlightedText, Qt.white)
-    app.setPalette(palette)
+    app.setPalette(build_aurora_palette(True))
     app.setApplicationName("MicroLive")
     app.setApplicationDisplayName("MicroLive")
     app.setOrganizationName("Zhao Lab")

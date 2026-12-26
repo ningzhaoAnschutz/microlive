@@ -202,7 +202,7 @@ Run `FRAP_interpreatation.ipynb` to:
 
 ## Dependencies
 
-- `microlive>=1.0.17` - Microscopy analysis library
+- `microlive>=1.0.44` - Microscopy analysis library (note: `fit_model_to_frap_immobile_fraction` returns `t_half = tau * ln(2)`)
 - `matplotlib` - Plotting
 - `numpy` - Array operations
 - `scipy` - Image processing

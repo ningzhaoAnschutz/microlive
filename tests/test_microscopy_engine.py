@@ -2202,3 +2202,56 @@ def test_cellpose_v3_max_size_fraction_denoise_bypass_and_auto_diameter():
             max_size_fraction=0.77,
         ).calculate_tyx_masks()
     assert captured == [0.92, 0.77]
+
+
+def test_whole_repo_audit_engine_and_docs_sync():
+    """Verify engine figure/empty-input safety and docs/api_reference.md signature sync."""
+    import inspect
+    import pathlib
+    import re
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.close("all")
+
+    # 1. plot_image_pixel_intensity_distribution handles all-zero masked array cleanly & closes its fig
+    other_fig = plt.figure()
+    try:
+        zeros = np.zeros((16, 16, 2), dtype=np.uint16)
+        medians = mi.Plots().plot_image_pixel_intensity_distribution(
+            zeros, remove_zeros=True, show_plot=False
+        )
+        assert len(medians) == 2 and all(np.isnan(m) for m in medians)
+        assert plt.get_fignums() == [other_fig.number]
+
+        # 2. ManualSegmentation.close_and_save() with zero points closes ONLY its own figure
+        ms = mi.ManualSegmentation(np.zeros((16, 16), dtype=np.uint16))
+        ms_num = ms.figure_to_draw_points.number
+        assert ms_num in plt.get_fignums()
+        assert ms.close_and_save(save_mask=False) is None
+        assert ms_num not in plt.get_fignums()
+        assert plt.get_fignums() == [other_fig.number]
+    finally:
+        plt.close(other_fig)
+
+    # 3. plot_matrix_pair_crops handles empty mean_crop without zero-height array crash
+    empty_crops = np.empty((0, 11, 2), dtype=np.float32)
+    mi.Plots().plot_matrix_pair_crops(empty_crops, crop_size=11, save_plots=False)
+
+    # 4. utilities.masks_to_contours handles None/empty and clamps downsample_factor
+    assert mi.Utilities().masks_to_contours(None) == []
+    assert mi.Utilities().masks_to_contours(np.array([], dtype=np.uint16)) == []
+
+    # 5. docs/api_reference.md matches live constructor signatures & has no duplicate reference_threshold
+    api_path = pathlib.Path(__file__).resolve().parents[1] / "docs" / "api_reference.md"
+    api_md = api_path.read_text(encoding="utf-8")
+    assert "reference_threshold=None,\n         reference_threshold=None" not in api_md
+    for cls_name in ("Cellpose", "CellposeTimeSeries", "CellSegmentation", "CropArray"):
+        cls_obj = getattr(mi, cls_name)
+        params = [p for p in inspect.signature(cls_obj.__init__).parameters if p != "self"]
+        m = re.search(rf"### `{re.escape(cls_name)}`.*?(?=\n### |\n## |\Z)", api_md, re.S)
+        assert m is not None, f"Missing docs section for {cls_name}"
+        sec = m.group(0)
+        missing = [p for p in params if p not in sec]
+        assert not missing, f"docs/api_reference.md missing params for {cls_name}: {missing}"

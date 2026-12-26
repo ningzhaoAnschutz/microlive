@@ -2372,7 +2372,7 @@ class Photobleaching:
         if self.show_plot or (self.plot_name is not None):
             orig = [self.image_TZYXC[i].mean() for i in range(T)]
             corr = [corrected_image[i].mean() for i in range(T)]
-            plt.figure(figsize=(5, 4))
+            fig = plt.figure(figsize=(5, 4))
             plt.plot(orig, 'o-', label='Original', color='gray')
             plt.plot(corr, 'o-', label='Corrected', color='blue')
             plt.xlabel('Frame')
@@ -2384,7 +2384,7 @@ class Photobleaching:
             if self.show_plot:
                 plt.show()
             else:
-                plt.close()
+                plt.close(fig)
         
         mean_intensities_out = (
             self.mean_intensities
@@ -2599,182 +2599,191 @@ class Cellpose():
             return models.CellposeModel(gpu=gpu_flag, pretrained_model=pretrained)
 
         model = _build_cellpose_model(use_gpu)
+        try:
+            if self.selection_method is not None:
+                # Define parameter ranges
+                flow_thresholds = [0.25, 0.45, 0.8]
+                if self.diameter is None or self.diameter <= 0:
+                    diameters = [None]
+                else:
+                    diameter_ratios = np.array([0.5, 1.0, 1.5])
+                    diameters = [int(d) for d in (self.diameter * diameter_ratios)]
+                # Create grid of parameter combinations
+                param_grid = [(flow, dia) for flow in flow_thresholds for dia in diameters]
+            # Initialize variables to store the best results
+            best_metric = -np.inf
+            best_masks = None
+            best_min_area = self.MINIMUM_CELL_AREA
 
-        if self.selection_method is not None:
-            # Define parameter ranges
-            flow_thresholds = [0.25, 0.45, 0.8]
-            if self.diameter is None or self.diameter <= 0:
-                diameters = [None]
-            else:
-                diameter_ratios = np.array([0.5, 1.0, 1.5])
-                diameters = [int(d) for d in (self.diameter * diameter_ratios)]
-            # Create grid of parameter combinations
-            param_grid = [(flow, dia) for flow in flow_thresholds for dia in diameters]
-        # Initialize variables to store the best results
-        best_metric = -np.inf
-        best_masks = None
-        best_params = None
-        best_min_area = self.MINIMUM_CELL_AREA
+            # Ensure image is float32 for MPS compatibility
+            image_input = self.image.astype(np.float32)
 
-        # Ensure image is float32 for MPS compatibility
-        image_input = self.image.astype(np.float32)
-
-        def _eval_model(m, flow_threshold, diameter, min_size, resample=True):
-            eff_diam = None if (diameter is None or diameter <= 0) else diameter
-            if denoise is not None and isinstance(m, denoise.CellposeDenoiseModel):
-                # Cellpose 3.1.1.3 CellposeDenoiseModel.eval() omits max_size_fraction;
-                # run its denoiser and segmenter directly so max_size_fraction is honored.
-                img_restore = m.dn.eval(
-                    image_input,
-                    batch_size=self.BATCH_SIZE,
-                    channels=self.channels,
-                    normalize=True,
-                    diameter=eff_diam,
-                )
-                channels_new = (
-                    ([0, 0] if self.channels[0] == 0 else [1, 2])
-                    if self.channels is not None
-                    else None
-                )
-                cp_diam = m.dn.diam_mean if m.dn.ratio > 1 else eff_diam
-                z_axis = (
-                    0
-                    if (
-                        not isinstance(img_restore, list)
-                        and img_restore.ndim > 3
-                        and img_restore.shape[0] > 0
+            def _eval_model(m, flow_threshold, diameter, min_size, resample=True):
+                eff_diam = None if (diameter is None or diameter <= 0) else diameter
+                if denoise is not None and isinstance(m, denoise.CellposeDenoiseModel):
+                    # Cellpose 3.1.1.3 CellposeDenoiseModel.eval() omits max_size_fraction;
+                    # run its denoiser and segmenter directly so max_size_fraction is honored.
+                    img_restore = m.dn.eval(
+                        image_input,
+                        batch_size=self.BATCH_SIZE,
+                        channels=self.channels,
+                        normalize=True,
+                        diameter=eff_diam,
                     )
-                    else None
-                )
+                    channels_new = (
+                        ([0, 0] if self.channels[0] == 0 else [1, 2])
+                        if self.channels is not None
+                        else None
+                    )
+                    cp_diam = m.dn.diam_mean if m.dn.ratio > 1 else eff_diam
+                    z_axis = (
+                        0
+                        if (
+                            not isinstance(img_restore, list)
+                            and img_restore.ndim > 3
+                            and img_restore.shape[0] > 0
+                        )
+                        else None
+                    )
+                    eval_kw = dict(
+                        batch_size=self.BATCH_SIZE,
+                        channels=channels_new,
+                        channel_axis=-1,
+                        z_axis=z_axis,
+                        normalize=True,
+                        diameter=cp_diam,
+                        flow_threshold=flow_threshold,
+                        min_size=min_size,
+                        max_size_fraction=self.max_size_fraction,
+                    )
+                    if not resample:
+                        eval_kw['resample'] = False
+                    return m.cp.eval(img_restore, **eval_kw)[0]
                 eval_kw = dict(
                     batch_size=self.BATCH_SIZE,
-                    channels=channels_new,
-                    channel_axis=-1,
-                    z_axis=z_axis,
                     normalize=True,
-                    diameter=cp_diam,
                     flow_threshold=flow_threshold,
+                    diameter=eff_diam,
                     min_size=min_size,
+                    channels=self.channels,
                     max_size_fraction=self.max_size_fraction,
                 )
                 if not resample:
                     eval_kw['resample'] = False
-                return m.cp.eval(img_restore, **eval_kw)[0]
-            eval_kw = dict(
-                batch_size=self.BATCH_SIZE,
-                normalize=True,
-                flow_threshold=flow_threshold,
-                diameter=eff_diam,
-                min_size=min_size,
-                channels=self.channels,
-                max_size_fraction=self.max_size_fraction,
-            )
-            if not resample:
-                eval_kw['resample'] = False
-            return m.eval(image_input, **eval_kw)[0]
+                return m.eval(image_input, **eval_kw)[0]
 
-        def run_cellpose(flow_threshold, diameter):
-            nonlocal model
-            min_area = self._min_area_for_diameter(diameter)
-            gpu_status = getattr(model, 'gpu', 'unknown')
-            logging.debug(f"Cellpose: Running with flow_threshold={flow_threshold}, diameter={diameter}, gpu={gpu_status}")
-            try:
-                with PatchMPSFloat64():
-                    masks = _eval_model(model, flow_threshold, diameter, min_area)
-                logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
-                # Removing artifacts
-                masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
-            except Exception as e:
-                err_msg = str(e)
-                is_mps_error = is_mps_available() and (
-                    "sparse" in err_msg or "out of bounds" in err_msg
-                    or "expanded size" in err_msg
-                )
-                if is_mps_error:
-                    logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
-                    try:
-                        # Retry on GPU with resample=False
-                        with PatchMPSFloat64():
-                            masks = _eval_model(model, flow_threshold, diameter, min_area, resample=False)
-                        logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
-                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
-                    except Exception as e2:
-                        logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
-                        # Re-initialize on CPU (preserving custom pretrained_model if set)
-                        model = _build_cellpose_model(False)
-                        # Retry on CPU (with default resample=True)
+            def run_cellpose(flow_threshold, diameter):
+                nonlocal model
+                min_area = self._min_area_for_diameter(diameter)
+                gpu_status = getattr(model, 'gpu', 'unknown')
+                logging.debug(f"Cellpose: Running with flow_threshold={flow_threshold}, diameter={diameter}, gpu={gpu_status}")
+                try:
+                    with PatchMPSFloat64():
                         masks = _eval_model(model, flow_threshold, diameter, min_area)
-                        logging.info(f"Retry on CPU finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
-                        masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
+                    logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
+                    # Removing artifacts
+                    masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
+                except Exception as e:
+                    err_msg = str(e)
+                    is_mps_error = is_mps_available() and (
+                        "sparse" in err_msg or "out of bounds" in err_msg
+                        or "expanded size" in err_msg
+                    )
+                    if is_mps_error:
+                        logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
+                        try:
+                            # Retry on GPU with resample=False
+                            with PatchMPSFloat64():
+                                masks = _eval_model(model, flow_threshold, diameter, min_area, resample=False)
+                            logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
+                            masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
+                        except Exception as e2:
+                            logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
+                            # Re-initialize on CPU (preserving custom pretrained_model if set)
+                            model = _build_cellpose_model(False)
+                            # Retry on CPU (with default resample=True)
+                            masks = _eval_model(model, flow_threshold, diameter, min_area)
+                            logging.info(f"Retry on CPU finished. Masks max: {np.max(masks) if masks is not None else 'None'}")
+                            masks = Utilities().remove_artifacts_from_mask_image(masks, minimal_mask_area_size=min_area)
+                    else:
+                        logging.error(f"Error during cellpose_max_cells evaluation: {e}")
+                        logging.error(traceback.format_exc())
+                        masks = np.zeros(image_input.shape[:2], dtype=np.int32)
+                if np.max(masks):
+                    metric = Utilities().metric_max_cells_and_area(masks, mode=self.selection_method)
                 else:
-                    logging.error(f"Error during cellpose_max_cells evaluation: {e}")
-                    logging.error(traceback.format_exc())
-                    masks = np.zeros(image_input.shape[:2], dtype=np.int32)
-            if np.max(masks):
-                metric = Utilities().metric_max_cells_and_area(masks, mode=self.selection_method)
-            else:
-                metric = 0
-            return metric, masks
-        # Function to evaluate masks based on the selection method
-        def evaluate_masks(params):
-            flow_threshold, diameter = params
-            metric, masks = run_cellpose(flow_threshold, diameter) 
-            return metric, masks, params
-        # If no optimization is desired (selection_method is None)
-        if self.selection_method is None:
-            logging.debug("Cellpose: Running (no optimization)")
-            try:
-                with PatchMPSFloat64():
-                    selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA)
-                logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
-            except Exception as e:
-                err_msg = str(e)
-                is_mps_error = is_mps_available() and (
-                    "sparse" in err_msg or "out of bounds" in err_msg
-                    or "expanded size" in err_msg
-                )
-                if is_mps_error:
-                    logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
-                    try:
-                        # Retry on GPU with resample=False
-                        with PatchMPSFloat64():
-                            selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA, resample=False)
-                        logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
-                    except Exception as e2:
-                        logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
-                        # Re-initialize on CPU (preserving custom pretrained_model if set)
-                        model = _build_cellpose_model(False)
-                        # Retry on CPU
+                    metric = 0
+                return metric, masks
+            # Function to evaluate masks based on the selection method
+            def evaluate_masks(params):
+                flow_threshold, diameter = params
+                metric, masks = run_cellpose(flow_threshold, diameter) 
+                return metric, masks, params
+            # If no optimization is desired (selection_method is None)
+            if self.selection_method is None:
+                logging.debug("Cellpose: Running (no optimization)")
+                try:
+                    with PatchMPSFloat64():
                         selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA)
-                        logging.info(f"Retry on CPU finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
-                else:
-                    logging.error(f"Error during cellpose evaluation: {e}")
-                    raise e
-        else:
-            # Evaluate parameter combinations (skip process spawning when GPU model is active)
-            if self.NUMBER_OF_CORES <= 1 or use_gpu:
-                results = [evaluate_masks(params) for params in param_grid]
+                    logging.debug(f"Cellpose: Eval finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
+                except Exception as e:
+                    err_msg = str(e)
+                    is_mps_error = is_mps_available() and (
+                        "sparse" in err_msg or "out of bounds" in err_msg
+                        or "expanded size" in err_msg
+                    )
+                    if is_mps_error:
+                        logging.warning(f"MPS error detected: {e}. Attempting to run on GPU with resample=False.")
+                        try:
+                            # Retry on GPU with resample=False
+                            with PatchMPSFloat64():
+                                selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA, resample=False)
+                            logging.info(f"Retry on GPU (resample=False) finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
+                        except Exception as e2:
+                            logging.warning(f"MPS error persisted with resample=False: {e2}. Falling back to CPU.")
+                            # Re-initialize on CPU (preserving custom pretrained_model if set)
+                            model = _build_cellpose_model(False)
+                            # Retry on CPU
+                            selected_masks = _eval_model(model, self.default_flow_threshold, self.diameter, self.MINIMUM_CELL_AREA)
+                            logging.info(f"Retry on CPU finished. Masks max: {np.max(selected_masks) if selected_masks is not None else 'None'}")
+                    else:
+                        logging.error(f"Error during cellpose evaluation: {e}")
+                        raise e
             else:
-                results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
-                    delayed(evaluate_masks)(params) for params in param_grid
-                )
-            # Find the best result
-            for metric, masks, params in results:
-                if metric > best_metric:
-                    best_metric = metric
-                    best_masks = masks
-                    best_params = params
-                    best_min_area = self._min_area_for_diameter(params[1])
-            if best_masks is not None and np.max(best_masks) > 0:
-                selected_masks = best_masks
-            else:
-                #print("No masks detected with any parameter combination. Returning empty mask.")
-                if len(self.image.shape) >= 3:
-                    selected_masks = np.zeros_like(self.image[:, :, 0])
+                # Evaluate parameter combinations (skip process spawning when GPU model is active)
+                if self.NUMBER_OF_CORES <= 1 or use_gpu:
+                    results = [evaluate_masks(params) for params in param_grid]
                 else:
-                    selected_masks = np.zeros_like(self.image)
-        selected_masks = Utilities().remove_artifacts_from_mask_image(selected_masks, minimal_mask_area_size=best_min_area)
-        return selected_masks
+                    results = Parallel(n_jobs=self.NUMBER_OF_CORES)(
+                        delayed(evaluate_masks)(params) for params in param_grid
+                    )
+                # Find the best result
+                for metric, masks, params in results:
+                    if metric > best_metric:
+                        best_metric = metric
+                        best_masks = masks
+                        best_min_area = self._min_area_for_diameter(params[1])
+                if best_masks is not None and np.max(best_masks) > 0:
+                    selected_masks = best_masks
+                else:
+                    #print("No masks detected with any parameter combination. Returning empty mask.")
+                    if len(self.image.shape) >= 3:
+                        selected_masks = np.zeros_like(self.image[:, :, 0])
+                    else:
+                        selected_masks = np.zeros_like(self.image)
+            selected_masks = Utilities().remove_artifacts_from_mask_image(selected_masks, minimal_mask_area_size=best_min_area)
+            return selected_masks
+        finally:
+            model = None
+            if use_gpu:
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    elif is_mps_available() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                        torch.mps.empty_cache()
+                except Exception:
+                    pass
 
 
 class CellposeTimeSeries:
@@ -4016,7 +4025,8 @@ class ManualSegmentation():
             return mask.astype(bool)
         else:
             print('No points selected to create a mask.')
-            plt.close()
+            self.figure_to_draw_points.canvas.mpl_disconnect(self.click)
+            plt.close(self.figure_to_draw_points)
             return None
 
 # =============================================================================
@@ -9762,16 +9772,19 @@ class Utilities():
     # Mask Operations
     # -------------------------------------------------------------------------
 
-    def masks_to_contours(self, masks,downsample_factor=1):
-        number_masks = np.max(masks)
-        list_contours = []  
+    def masks_to_contours(self, masks, downsample_factor=1):
+        if masks is None or np.asarray(masks).size == 0:
+            return []
+        number_masks = int(np.max(masks))
+        step = max(1, int(downsample_factor))
+        list_contours = []
         for index_mask in range(1, number_masks + 1):
             binary_mask = np.where(masks == index_mask, 1, 0)
             contours = find_contours(binary_mask, 0.5)
             if not contours:
                 continue
             largest_contour = max(contours, key=len)
-            downsampled_contour = largest_contour[::downsample_factor]
+            downsampled_contour = largest_contour[::step]
             list_contours.append(downsampled_contour)
         return list_contours
 
@@ -9963,6 +9976,8 @@ class Utilities():
 
     def combine_images_vertically(self,image_paths, save_path, delete_originals=False,show_image=False):
         images = []
+        resized_images = []
+        combined_image = None
         try:
             images = [Image.open(path) for path in image_paths]
             max_width = max(img.width for img in images)
@@ -9977,7 +9992,11 @@ class Utilities():
             if show_image:
                 combined_image.show()
         finally:
-            # Ensure all opened images are closed
+            # Ensure all opened and temporary PIL images are closed
+            for img in resized_images:
+                img.close()
+            if combined_image is not None:
+                combined_image.close()
             for img in images:
                 img.close()
         if delete_originals:
@@ -10011,7 +10030,10 @@ class Utilities():
                 bound_args.apply_defaults()
                 metadata = {}
                 metadata["Date and Time"] = pd.Timestamp.now().round('min')
-                metadata["computer_user_name"] = getpass.getuser()
+                try:
+                    metadata["computer_user_name"] = getpass.getuser()
+                except (KeyError, OSError):
+                    metadata["computer_user_name"] = "unknown"
                 for name, value in bound_args.arguments.items():
                     if name not in exclude_args:
                         metadata[name] = value
@@ -10423,9 +10445,10 @@ class Plots:
             print('masks_complete_cells is None, using masks_nuclei.')
         # Plotting
         n_channels = np.min([3, max_image.shape[2]])
-        im = Utilities().convert_to_int8(max_image[ :, :, 0:n_channels], rescale=True, min_percentile=1, max_percentile=95)  
+        im = Utilities().convert_to_int8(max_image[ :, :, 0:n_channels], rescale=True, min_percentile=1, max_percentile=95)
+        fig = None
         if np.max(masks_complete_cells) != 0 and not(channels_cytosol in (None,[None])) and not(channels_nucleus in (None,[None])):
-            _, axes = plt.subplots(nrows = 1, ncols = 4, figsize = figsize)
+            fig, axes = plt.subplots(nrows = 1, ncols = 4, figsize = figsize)
             masks_plot_cyto= masks_complete_cells 
             masks_plot_nuc = masks_nuclei              
             axes[0].imshow(im)
@@ -10461,6 +10484,8 @@ class Plots:
                 temp_complete_mask[0, :] = 0; temp_complete_mask[-1, :] = 0; temp_complete_mask[:, 0] = 0; temp_complete_mask[:, -1] = 0
                 temp_contour_n = find_contours(temp_nucleus_mask, 0.1, fully_connected='high',positive_orientation='high')
                 temp_contour_c = find_contours(temp_complete_mask, 0.1, fully_connected='high',positive_orientation='high')
+                if not temp_contour_n or not temp_contour_c:
+                    continue
                 contours_connected_n = np.vstack((temp_contour_n))
                 contour_n = np.vstack((contours_connected_n[-1,:],contours_connected_n))
                 if contour_n.shape[0] > NUM_POINTS_MASK_EDGE_LINE :
@@ -10483,7 +10508,7 @@ class Plots:
             if not(channels_cytosol in (None,[None])) and (channels_nucleus in (None,[None])):
                 masks_plot_cyto= masks_complete_cells 
                 n_channels = np.min([3, max_image.shape[2]])
-                _, axes = plt.subplots(nrows = 1, ncols = 3, figsize = (20, 10))
+                fig, axes = plt.subplots(nrows = 1, ncols = 3, figsize = (20, 10))
                 axes[0].imshow(im)
                 axes[0].set(title = 'All channels')
                 axes[1].imshow(masks_plot_cyto)
@@ -10522,7 +10547,7 @@ class Plots:
                         axes[2].text(x=X_cell_location, y=Y_cell_location, s=cell_idx_string, fontsize=fontsize, color=text_color, fontweight='bold')
             if (channels_cytosol in (None,[None])) and not(channels_nucleus in (None,[None])):
                 masks_plot_nuc = masks_nuclei    
-                _, axes = plt.subplots(nrows = 1, ncols = 3, figsize = (20, 10))
+                fig, axes = plt.subplots(nrows = 1, ncols = 3, figsize = (20, 10))
                 axes[0].imshow(im)
                 axes[0].set(title = 'All channels')
                 axes[1].imshow(masks_plot_nuc)
@@ -10543,6 +10568,8 @@ class Plots:
                     temp_nucleus_mask= Utilities().erode_mask(tested_mask_nuc)
                     temp_nucleus_mask[0, :] = 0; temp_nucleus_mask[-1, :] = 0; temp_nucleus_mask[:, 0] = 0; temp_nucleus_mask[:, -1] = 0
                     temp_contour_n = find_contours(temp_nucleus_mask, 0.1, fully_connected='high',positive_orientation='high')
+                    if not temp_contour_n:
+                        continue
                     contours_connected_n = np.vstack((temp_contour_n))
                     contour_n = np.vstack((contours_connected_n[-1,:],contours_connected_n))
                     if contour_n.shape[0] > NUM_POINTS_MASK_EDGE_LINE :
@@ -10560,8 +10587,8 @@ class Plots:
             plt.savefig(image_name,bbox_inches='tight',dpi=180)
         if show_plot == 1:
             plt.show()
-        else:
-            plt.close()
+        elif fig is not None:
+            plt.close(fig)
         return None
 
 
@@ -10867,15 +10894,34 @@ class Plots:
             Modifies the provided figure or creates a new one with the crop visualization.
         """
         def resize_image_to_target(image, target_size):
-            image_pil = Image.fromarray(image)
-            image_pil = image_pil.resize(target_size, Image.LANCZOS)
-            return np.array(image_pil)
+            with Image.fromarray(image) as image_pil:
+                resized = image_pil.resize(target_size, Image.LANCZOS)
+                try:
+                    return np.array(resized)
+                finally:
+                    resized.close()
 
         number_color_channels = mean_crop.shape[-1]
         num_particles = mean_crop.shape[0] // crop_size
         if max_crops_to_display is None:
             max_crops_to_display = num_particles
         num_crops = min(num_particles, max_crops_to_display)
+        if num_crops <= 0:
+            if figure is None:
+                fig = Figure()
+            else:
+                fig = figure
+                fig.clear()
+            ax = fig.add_subplot(111)
+            ax.imshow(np.zeros((crop_size, crop_size, 3), dtype=np.uint8))
+            ax.axis('off')
+            fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
+            fig.patch.set_facecolor('black')
+            if save_plots and plot_name:
+                fig.savefig(plot_name, bbox_inches='tight', dpi=300)
+            if figure is None:
+                fig.clear()
+            return
         num_rows = int(np.ceil(num_crops / number_columns))
         n_sel = max(1, len(selected_channels))
         single_crop_width = crop_size * n_sel + spacer_size * (n_sel - 1)
@@ -10886,6 +10932,9 @@ class Plots:
         canvas_height = num_rows * total_crop_height
         background_color = 0
         big_image = np.full((canvas_height, canvas_width, 3), background_color, dtype=np.uint8)
+        spacer = np.full((crop_size, spacer_size), 255, dtype=np.uint8)
+        target_size = (single_crop_width, single_crop_height)
+        flag_rgb = tuple(int(round(v * 255)) for v in mpl.colors.to_rgb(flag_color)) if flag_vector is not None else None
         idx = 0
         for row in range(num_rows):
             for col in range(number_columns):
@@ -10905,9 +10954,6 @@ class Plots:
                             combined_img_list.append(norm_channel_img)
                         else:
                             combined_img_list.append(np.zeros_like(crop_img[:, :, 0], dtype=np.uint8))
-                    spacer_value = 255
-                    spacer_shape = (crop_size, spacer_size)
-                    spacer = np.full(spacer_shape, spacer_value, dtype=np.uint8)
                     # Dynamically concatenate images with spacers
                     if len(combined_img_list) > 1:
                         combined_parts = []
@@ -10921,14 +10967,13 @@ class Plots:
                     else:
                         # Should not happen given logic above, but safe fallback
                         combined_img = np.zeros((crop_size, crop_size), dtype=np.uint8)
-                    target_size = (single_crop_width, single_crop_height)
-                    combined_img = resize_image_to_target(combined_img, target_size)
+                    if combined_img.shape != (single_crop_height, single_crop_width):
+                        combined_img = resize_image_to_target(combined_img, target_size)
                     combined_img_rgb = np.stack([combined_img, combined_img, combined_img], axis=-1)
-                    if flag_vector is not None and flag_vector[idx]:
-                        fr, fg, fb = (int(round(v * 255)) for v in mpl.colors.to_rgb(flag_color))
-                        combined_img_rgb[0:2, :, 0] = fr
-                        combined_img_rgb[0:2, :, 1] = fg
-                        combined_img_rgb[0:2, :, 2] = fb
+                    if flag_rgb is not None and flag_vector[idx]:
+                        combined_img_rgb[0:2, :, 0] = flag_rgb[0]
+                        combined_img_rgb[0:2, :, 1] = flag_rgb[1]
+                        combined_img_rgb[0:2, :, 2] = flag_rgb[2]
                     start_y = row * total_crop_height + crop_spacing
                     end_y = start_y + single_crop_height
                     start_x = col * total_crop_width + crop_spacing
@@ -10952,6 +10997,8 @@ class Plots:
 
         if save_plots and plot_name:
             fig.savefig(plot_name, bbox_inches='tight', dpi=300)
+        if figure is None:
+            fig.clear()
 
     def plot_crops_properties(self,list_particles_arrays,figsize=(15, 4), plot_name='temp_spot_intensity.png', save_plots=False,selection_threshold=None,label='Mean Intensity',log_scale=False,list_colors=None, show_plot=True):
         """
@@ -11446,23 +11493,30 @@ class Plots:
             image = np.expand_dims(image, axis=-1)
         # Create subplots if more than one color channel
         if number_color_channels > 1:
-            _ , ax = plt.subplots(1, number_color_channels, figsize=figsize)
+            fig, ax = plt.subplots(1, number_color_channels, figsize=figsize)
         else:
-            _ , ax = plt.subplots(figsize=figsize)
-            ax = [ax]  # Make ax iterable for consistency     
-        list_median_intensity = []     
+            fig, ax = plt.subplots(figsize=figsize)
+            ax = [ax]  # Make ax iterable for consistency
+        list_median_intensity = []
         for c in range(number_color_channels):
             pixels_intensity = image[..., c].ravel()
             # remove nan values
             pixels_intensity = pixels_intensity[~np.isnan(pixels_intensity)]
             # remove zeros
-            if remove_zeros == True:    
+            if remove_zeros == True:
                 pixels_intensity = pixels_intensity[pixels_intensity != 0]
+            if pixels_intensity.size == 0:
+                list_median_intensity.append(np.nan)
+                ax[c].set_facecolor('#f0f0f0')
+                ax[c].set_title(f"Channel {c}", fontsize=8)
+                ax[c].set_xlabel(r'Intensity > 0' if remove_zeros else 'Intensity', fontsize=8)
+                ax[c].set_ylabel('Frequency', fontsize=8)
+                continue
             # remove extrema the 99th percentile using numpy function
             if remove_outliers ==True:
                 pixels_intensity = np.clip(pixels_intensity, 0, np.percentile(pixels_intensity, maximum_percentile))
             list_median_intensity.append(np.median(pixels_intensity))
-            if single_color is not None: 
+            if single_color is not None:
                 sns.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=single_color)
             else:
                 sns.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=list_colors[c % len(list_colors)])
@@ -11485,7 +11539,7 @@ class Plots:
         if show_plot ==True:
             plt.show()
         else:
-            plt.close()
+            plt.close(fig)
         return list_median_intensity
 
     def plot_matrix_sample_time(self, array1, array2=None, plot_name=None, cmap='hot', show_plot=True):

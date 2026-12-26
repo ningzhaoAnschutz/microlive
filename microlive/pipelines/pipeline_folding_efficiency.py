@@ -333,7 +333,7 @@ def pipeline_folding_efficiency(original_lif_name, list_images,list_images_names
                     h_size = int((float(img.size[1]) * float(w_percent)))  # Height in mm to maintain aspect ratio
                     # Temporarily save resized image for quality adjustment
                     temp_path = Path(image_path).with_name(Path(image_path).stem + '_temp').with_suffix('.jpg')
-                    img.save(temp_path, 'JPEG', quality=85)  # You can adjust quality to manage file size
+                    img.convert('RGB').save(temp_path, 'JPEG', quality=85)  # Convert RGBA PNGs before JPEG encoding
                 try:
                     pdf.image(str(temp_path), x=25, y=25, w=base_width, h=h_size)  # Now specifying both width and height
                 finally:

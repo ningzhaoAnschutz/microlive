@@ -517,7 +517,6 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
     cytosol_mask, nucleus_mask = masks
     
     # Convert 3D masks to 2D if needed
-    cytosol_2d = cytosol_mask.max(axis=0) if cytosol_mask.ndim == 3 else cytosol_mask
     nucleus_2d = nucleus_mask.max(axis=0) if nucleus_mask.ndim == 3 else nucleus_mask
     
     match_radius = 5.0
@@ -632,7 +631,7 @@ def test_compartment_assignment(image_tzyxc: np.ndarray, df_gt: pd.DataFrame,
         else:
             accuracy = 0.0
             recall = 0.0
-            print(f"  No spots matched to ground truth")
+            print("  No spots matched to ground truth")
         
         # Pass if BOTH:
         # 1. ≥50% of GT spots were detected (recall)
@@ -742,7 +741,7 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
             # Handle different return types
             df_tracked = extract_tracking_dataframe(result)
         else:
-            print(f"  Using pre-computed tracking results...")
+            print("  Using pre-computed tracking results...")
         
         if df_tracked is None or len(df_tracked) == 0:
             print("  ⚠️ No spots tracked - cannot compute MSD")
@@ -826,7 +825,7 @@ def test_msd_recovery(image_tzyxc: np.ndarray, masks: Tuple[np.ndarray, np.ndarr
             r2 = None
             error = 1.0
             passed = False
-            print(f"  No MSD result returned")
+            print("  No MSD result returned")
         
         overall = "✅ PASS" if passed else "❌ FAIL"
         print(f"  Overall: {overall}")
@@ -1247,43 +1246,43 @@ def test_gui_syntax() -> Dict:
         gui_path = Path(__file__).parent.parent.parent / "microlive" / "gui" / "app.py"
         
         if not gui_path.exists():
-            print(f"  ⚠️ GUI module not found at expected path")
+            print("  ⚠️ GUI module not found at expected path")
             return {'passed': False, 'error': 'GUI module not found'}
         
         print(f"  Checking: {gui_path.name}")
         
         # Step 1: Syntax check in memory (never emit __pycache__/*.pyc under -B)
-        print(f"  Step 1: Syntax validation...")
+        print("  Step 1: Syntax validation...")
         try:
             compile(gui_path.read_text(encoding='utf-8'), str(gui_path), 'exec')
-            print(f"    ✅ Syntax OK")
+            print("    ✅ Syntax OK")
             syntax_ok = True
         except SyntaxError as e:
             print(f"    ❌ Syntax error: {e}")
             return {'passed': False, 'error': f'Syntax error: {e}'}
         
         # Step 2: Import check (can the module be loaded?)
-        print(f"  Step 2: Import validation...")
+        print("  Step 2: Import validation...")
         try:
             # Check if we can load the module spec
             spec = importlib.util.spec_from_file_location("gui_app", gui_path)
             if spec is None:
-                print(f"    ❌ Could not create module spec")
+                print("    ❌ Could not create module spec")
                 return {'passed': False, 'error': 'Could not create module spec'}
             
             # We don't actually execute the module (would require Qt)
             # Just verify the spec is valid
-            print(f"    ✅ Module spec valid")
+            print("    ✅ Module spec valid")
             import_ok = True
         except Exception as e:
             print(f"    ⚠️ Import check failed: {e}")
             import_ok = False
         
         # Step 3: Verify core microlive.microscopy import succeeded
-        print(f"  Step 3: MicroLive package import...")
+        print("  Step 3: MicroLive package import...")
         try:
             assert hasattr(mi, 'ParticleTracking')
-            print(f"    ✅ microlive.microscopy imported successfully")
+            print("    ✅ microlive.microscopy imported successfully")
             package_ok = True
         except Exception as e:
             print(f"    ❌ Import error: {e}")
@@ -1358,8 +1357,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         "",
         "## Summary",
         "",
-        f"| Passed | Failed | Skipped | Total |",
-        f"| :---: | :---: | :---: | :---: |",
+        "| Passed | Failed | Skipped | Total |",
+        "| :---: | :---: | :---: | :---: |",
         f"| {passed} | {failed} | {skipped} | {total} |",
         "",
     ]
@@ -1377,8 +1376,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         image_cfg = config.get('image', {})
         lines.append("### Image Configuration")
         lines.append("")
-        lines.append(f"| Parameter | Value |")
-        lines.append(f"| :--- | :---: |")
+        lines.append("| Parameter | Value |")
+        lines.append("| :--- | :---: |")
         lines.append(f"| Dimensions | {image_cfg.get('dimensions', '3D')} |")
         lines.append(f"| Size (YX) | {image_cfg.get('size_yx', [512, 512])} |")
         lines.append(f"| Z Slices | {image_cfg.get('num_z_slices', 10)} |")
@@ -1390,8 +1389,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         sim_cfg = config.get('simulation', {})
         lines.append("### Simulation Timing")
         lines.append("")
-        lines.append(f"| Parameter | Value |")
-        lines.append(f"| :--- | :---: |")
+        lines.append("| Parameter | Value |")
+        lines.append("| :--- | :---: |")
         lines.append(f"| Total time | {sim_cfg.get('total_time_seconds', 300)} s |")
         lines.append(f"| Frame rate | {sim_cfg.get('frame_rate_seconds', 5)} s/frame |")
         n_frames = sim_cfg.get('total_time_seconds', 300) // sim_cfg.get('frame_rate_seconds', 5)
@@ -1402,8 +1401,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         noise_cfg = config.get('noise', {})
         lines.append("### Noise Configuration (Per-Channel)")
         lines.append("")
-        lines.append(f"| Channel | Noise Std |")
-        lines.append(f"| :---: | :---: |")
+        lines.append("| Channel | Noise Std |")
+        lines.append("| :---: | :---: |")
         for ch in range(3):
             ch_noise = noise_cfg.get(f'ch{ch}_noise_std', 'N/A')
             lines.append(f"| Ch {ch} | {ch_noise} |")
@@ -1413,8 +1412,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         spot_cfg = config.get('spot_properties', {})
         lines.append("### Spot Properties")
         lines.append("")
-        lines.append(f"| Parameter | Value |")
-        lines.append(f"| :--- | :---: |")
+        lines.append("| Parameter | Value |")
+        lines.append("| :--- | :---: |")
         lines.append(f"| SNR Mean | {spot_cfg.get('snr_mean', 3.0)} |")
         lines.append(f"| SNR Std | {spot_cfg.get('snr_std', 1.0)} |")
         lines.append(f"| SNR Range | [{spot_cfg.get('snr_min', 0.5)}, {spot_cfg.get('snr_max', 8.0)}] |")
@@ -1425,8 +1424,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         motion_cfg = config.get('motion', {})
         lines.append("### Motion")
         lines.append("")
-        lines.append(f"| Parameter | Value |")
-        lines.append(f"| :--- | :---: |")
+        lines.append("| Parameter | Value |")
+        lines.append("| :--- | :---: |")
         lines.append(f"| Diffusion Coefficient | {motion_cfg.get('diffusion_coefficient', 0.05)} px²/frame |")
         lines.append(f"| Confinement | {motion_cfg.get('confinement_type', 'cell')} |")
         lines.append("")
@@ -1436,8 +1435,8 @@ def generate_report(results: Dict, output_path: Path, config: dict = None) -> st
         if cell_cfg:
             lines.append("### Cell Geometry")
             lines.append("")
-            lines.append(f"| Parameter | Value |")
-            lines.append(f"| :--- | :---: |")
+            lines.append("| Parameter | Value |")
+            lines.append("| :--- | :---: |")
             lines.append(f"| Number of Cells | {cell_cfg.get('num_cells', 1)} |")
             lines.append(f"| Layout | {cell_cfg.get('layout', 'single')} |")
             lines.append(f"| Cell Diameter (YX) | {cell_cfg.get('cell_diameter_yx', [180, 180])} px |")
@@ -1755,7 +1754,7 @@ Examples:
             image_corrected = correction_result[0]
         else:
             image_corrected = correction_result
-        print(f"  Photobleaching correction applied")
+        print("  Photobleaching correction applied")
     except Exception as e:
         print(f"  ❌ Photobleaching correction failed: {e}")
         results['Photobleaching Correction'] = {'passed': False, 'error': str(e)}

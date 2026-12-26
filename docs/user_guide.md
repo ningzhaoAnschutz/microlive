@@ -325,6 +325,12 @@ This allows you to independently adjust cytosol and nucleus masks. For example, 
 - **Remove unpaired cells**: When both cytosol and nucleus are segmented, remove cells without matching nucleus (or vice versa)
 - **Keep only center cell**: Filter masks to keep only the single cell whose centroid is closest to the image center
 
+These filters are **reversible and deterministic**: toggling any checkbox or adjusting mask size recomputes the active masks from the committed segmentation baseline without losing the underlying raw masks. Whenever active masks are imported, replaced, cleared, edited, or filtered, dependent tracking, photobleaching, and downstream analysis results are automatically invalidated to prevent exporting mismatched data.
+
+#### Importing External Masks (Fiji / TIFF)
+
+The **Import** sub-tab accepts cytosol-only, nucleus-only, or paired cytosol + nucleus TIFF masks (2D `YX` or time-varying `TYX`). Original external positive labels are preserved rather than renumbered on import, and a single shared movie-wide mapping converts sorted positive labels to `cell_id` values (`0..K-1`) across overlays, tracking, random controls, and metadata.
+
 ## Photobleaching Correction
 
 Photobleaching correction compensates for the gradual loss of fluorescence intensity over time during imaging. The analysis fits a single-exponential decay model to intensity time courses and generates corrected image stacks.
@@ -428,7 +434,7 @@ When "Photobleaching Corrected" is selected as the image source in the Tracking 
 - Time courses and correlations show corrected dynamics
 - Export functions save corrected data when specified
 
-**Note**: Photobleaching correction is applied globally to the entire image stack. Region-specific analysis (inside vs. outside cell) determines the correction parameters, but the resulting correction factor is applied uniformly across all pixels.
+**Note**: Photobleaching correction is fitted on the **raw (unregistered) image stack** and applied globally to the entire stack. When using time-varying (`TYX`) masks, mask selection is deterministic and independent of the currently displayed frame slider position. Region-specific analysis (inside vs. outside cell) determines the correction parameters, and the resulting correction factor is applied uniformly across all pixels.
 
 ## Particle Tracking
 
@@ -764,8 +770,8 @@ This approach ensures accurate size measurements across different imaging condit
 
 **Data Types:**
 
-- **Particle Counts**: Number of particles over time
-- **Intensity Metrics**: Various intensity measurements over time
+- **Particle Counts**: Number of particles over time (empty frames report `0`)
+- **Intensity Metrics**: Various intensity measurements over time (empty frames remain `NaN` so missing detections are not treated as zero intensity; smoothing runs per contiguous finite segment to preserve gaps)
 - **Quality Metrics**: SNR and other quality indicators over time
 
 **Controls:**
@@ -1278,7 +1284,7 @@ Where:
 | **Colocalize Channel** | 0-N | Ch1 | Channel to test for colocalization |
 | **Distance Threshold** | 0.5-20 px | 2.0 | Maximum distance for colocalization |
 | **Use 3D** | Boolean | False | Include Z-dimension in distance calculation |
-| **Cell Selection** | All/Per-cell | All Cells (pooled) | Pool all cells or analyze per-cell |
+| **Cell Selection** | All/Per-cell | All Cells (pooled) | Display-only filter; distance colocalization is always evaluated across all cells |
 
 #### Results Display
 
@@ -1450,7 +1456,7 @@ For each imaging channel N (where N = 0, 1, 2, ...), the following intensity col
 | `cluster_size` | int | Number of spots grouped in cluster (1 = individual spot) | spots |
 | `is_cluster` | bool | Whether particle is part of a multi-spot cluster | - |
 | `spot_type` | int | Actual imaging channel number used for spot detection (e.g., if tracking channel 2, spot_type=2) | - |
-| `spot_id` | int | Unique spot identifier within each frame | - |
+| `spot_id` | int | Unique spot identifier within each frame (detection-only; dropped after trajectory linking) | - |
 | `unique_particle` | str | Hierarchical unique particle identifier (format: `cell_id_spot_type_particle` when segmentation is available, or `particle` otherwise). This ensures particles are uniquely identified across cells AND channels in multi-cell, multi-channel experiments. | - |
 
 #### Colocalization Columns (When Colocalization Available)
@@ -1460,15 +1466,17 @@ These columns are added to `df_tracking` when colocalization analysis is perform
 | Column | Type | Description | Values |
 |--------|------|-------------|--------|
 | `is_colocalized` | float/NaN | Visual (ML or Intensity) colocalization flag per particle | `True`/`False`/`NaN` |
-| `is_colocalized_distance` | float/NaN | Distance-based colocalization flag per frame | `True`/`False`/`NaN` |
+| `is_colocalized_distance` | float/NaN | Automated distance-based colocalization flag per frame (never overwritten by manual review) | `True`/`False`/`NaN` |
+| `is_colocalized_distance_manual` | float/NaN | Manual Verify Distance trajectory-level classification (added on export copy for reviewed reference-channel tracks) | `True`/`False`/`NaN` |
 
 **Behavior:**
 
 - **`is_colocalized`**: Set when visual colocalization (ML or Intensity method) is run. This is a **per-particle** flag — all frames of a given particle share the same value, since visual colocalization evaluates time-averaged crops.
 - **`is_colocalized_distance`**: Set when distance-based colocalization is run. This is a **per-frame** flag — each observation is independently evaluated based on spatial proximity in that frame.
-- Particles not analyzed (e.g., in cells not selected for colocalization in single-cell mode) retain `NaN`.
-- If manual verification is performed, `is_colocalized` is updated at export time to reflect the user's checkbox selections (see [Manual Verification Workflow](#manual-verification-workflow)).
-- Re-running tracking clears both columns; re-running colocalization regenerates them.
+- **`is_colocalized_distance_manual`**: Added non-destructively to the exported `df_tracking` copy when Verify Distance checkboxes are populated, preserving the automated per-frame `is_colocalized_distance` column unchanged.
+- Particles not analyzed (e.g., in cells not selected for visual colocalization in single-cell mode) retain `NaN`.
+- If manual visual verification is performed, `is_colocalized` is updated at export time to reflect the user's checkbox selections (see [Manual Verification Workflow](#manual-verification-workflow)).
+- Re-running tracking clears colocalization columns; re-running distance colocalization clears stale Distance and Verify Distance results.
 
 #### Cellular Localization Data (When Segmentation Available)
 
@@ -1590,35 +1598,42 @@ The manual colocalization validation generates a similar structure in `df_manual
 
 #### Distance Colocalization DataFrame
 
-The Distance colocalization analysis exports per-cell classification summary via the "Export Data" button:
+The Distance colocalization analysis exports per-cell classification summaries (plus `POOLED` and `MEAN` rows when multiple cells are evaluated) via the "Export Data" button:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `cell_id` | int | Cell identifier |
-| `n_ch0_spots` | int | Total spots in reference channel |
-| `n_ch1_spots` | int | Total spots in target channel |
-| `n_colocalized` | int | Number of colocalized spots |
-| `n_ch0_only` | int | Spots only in reference channel |
-| `n_ch1_only` | int | Spots only in target channel |
-| `coloc_pct` | float | Colocalization percentage |
-| `method` | str | Always "distance" |
+| `cell_id` | int or str | Cell identifier (`POOLED` or `MEAN` for multi-cell summary rows) |
+| `num_{ch0}_only` | int/float | Frame-level detections only in reference channel |
+| `num_{ch1}_only` | int/float | Frame-level detections only in target channel |
+| `num_colocalized` | int/float | Frame-level colocalized detections |
+| `total` | int/float | Total evaluated detections (`num_{ch0}_only + num_{ch1}_only + num_colocalized`) |
+| `pct_colocalized` | float | Overall frame-level colocalization percentage |
+| `num_ch0_detections` | int/float | Evaluated reference-channel frame detections |
+| `pct_ch0_detections_coloc` | float | Frame-level reference-channel colocalization percentage |
+| `num_ch0_trajectories` | int/float | Evaluated reference-channel unique trajectories |
+| `num_coloc_trajectories` | int/float | Reference-channel trajectories colocalized in at least one frame |
+| `pct_coloc_trajectories` | float | Trajectory-level reference-channel colocalization percentage |
+| `method` | str | Always `"distance"` |
 | `threshold_px` | float | Distance threshold in pixels |
 | `threshold_nm` | float | Distance threshold in nanometers |
 | `use_3d` | bool | Whether 3D distance was used |
 | `channel_0` | int | Reference channel index |
 | `channel_1` | int | Target channel index |
 
-**Note:** Counts are based on individual frame observations (all spot detections across all time frames).
+**Note:** Both **trajectory-level** (`pct_coloc_trajectories`, matching Verify Distance) and **frame-level** (`pct_ch0_detections_coloc`) reference-channel metrics are exported explicitly.
 
 #### Verify Distance DataFrame
 
-The Verify Distance manual verification exports per-track classification via the "Export Data" button:
+The Verify Distance manual verification exports per-track classification via the "Export Data" button (preserving automated labels alongside manual overrides):
 
 | Column | Type | Description |
 |--------|------|-------------|
+| `cell_id` | int | Cell identifier (included when provenance is available) |
+| `particle_id` | str | Unique particle identifier (included when provenance is available) |
 | `spot_index` | int | Index of the unique particle track (0, 1, 2...) |
+| `colocalized_auto` | bool | Original automated distance-based trajectory flag (included when available) |
 | `colocalized_manual` | bool | User-verified colocalization status |
-| `method` | str | Always "distance" |
+| `method` | str | Always `"distance"` |
 | `threshold_px` | float | Distance threshold in pixels |
 | `threshold_nm` | float | Distance threshold in nanometers |
 | `use_3d` | bool | Whether 3D distance was used |

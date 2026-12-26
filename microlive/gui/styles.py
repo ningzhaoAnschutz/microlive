@@ -1,5 +1,6 @@
 """Aurora theme palette, QSS stylesheet, and DPI/metric helpers."""
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -29,8 +30,16 @@ def _ensure_aurora_qss_icons(dark: bool) -> dict:
     if cached and all(Path(p).exists() for p in cached.values()):
         return cached
     stroke = "#c8ccd6" if dark else "#4a4f5c"
-    icon_dir = Path(tempfile.gettempdir()) / "microlive_aurora_icons"
+    dir_name = f"microlive_aurora_icons_{os.getuid()}" if hasattr(os, "getuid") else "microlive_aurora_icons"
+    icon_dir = Path(tempfile.gettempdir()) / dir_name
+    if icon_dir.is_symlink():
+        icon_dir = Path(tempfile.mkdtemp(prefix="microlive_aurora_icons_"))
     icon_dir.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, "chmod") and hasattr(os, "getuid"):
+        try:
+            os.chmod(icon_dir, 0o700)
+        except OSError:
+            pass
     specs = {
         "chevron_down": (
             f"chevron_down_{key}.svg",
@@ -60,6 +69,9 @@ def _ensure_aurora_qss_icons(dark: bool) -> dict:
     paths = {}
     for name, (filename, svg) in specs.items():
         path = icon_dir / filename
+        if path.is_symlink():
+            icon_dir = Path(tempfile.mkdtemp(prefix="microlive_aurora_icons_"))
+            path = icon_dir / filename
         if not path.exists() or path.read_text(encoding="utf-8") != svg:
             path.write_text(svg, encoding="utf-8")
         paths[name] = path.as_posix()

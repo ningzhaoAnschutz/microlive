@@ -303,8 +303,10 @@ __init__(icon_path=None)
 | Method | Description |
 | --- | --- |
 | `_apply_colocalization_to_tracking()` | Map visual (ML/Intensity) results to `df_tracking['is_colocalized']` per particle |
-| `_apply_distance_colocalization_to_tracking()` | Map distance results to `df_tracking['is_colocalized_distance']` per frame |
-| `_apply_manual_verification_to_tracking()` | Override `is_colocalized` from manual verification checkboxes at export time |
+| `_apply_distance_colocalization_to_tracking()` | Map distance results to `df_tracking['is_colocalized_distance']` per frame (all cells) |
+| `_apply_manual_verification_to_tracking()` | Override `is_colocalized` from Visual checkboxes at export time; write non-destructive `is_colocalized_distance_manual` on an export copy for Distance without mutating `is_colocalized_distance` |
+| `_invalidate_mask_dependent_state()` | Clear stale tracking, photobleaching, and downstream analysis state whenever active masks change, are imported, or cleared |
+| `_recompute_filtered_cellpose_masks()` | Recompute deterministic, reversible border/unpaired/center/size filters from committed baseline masks |
 
 #### Tracking Visualization
 
@@ -502,7 +504,8 @@ Single-frame cell segmentation using Cellpose deep-learning models.
 ```python
 __init__(image, num_iterations=3, channels=None, diameter=120,
          model_type='cyto3', selection_method='max_cells_and_area',
-         NUMBER_OF_CORES=1, pretrained_model=None, selection_metric='max_cells')
+         NUMBER_OF_CORES=1, pretrained_model=None, selection_metric='max_cells',
+         max_size_fraction=1.0)
 ```
 
 **Methods:** `calculate_masks()`
@@ -518,7 +521,8 @@ __init__(image, channels_cytosol=None, channels_nucleus=None,
          diameter_cytosol=120, diameter_nucleus=60, max_timepoints=10,
          linking_memory=5, min_iou_threshold=0.3, model_type_cyto='cyto3',
          model_type_nuc='nuclei', use_memmap=False, progress_callback=None,
-         selection_metric_cyto=None, selection_metric_nuc=None)
+         selection_metric_cyto=None, selection_metric_nuc=None,
+         min_frames=1, max_size_fraction=1.0)
 ```
 
 **Methods:** `calculate_tyx_masks()`, `filter_short_lived_masks(masks_tyx, min_frames=2)`
@@ -552,7 +556,8 @@ __init__(image, channels_cytosol=None, channels_nucleus=None,
          model_nuc_segmentation='nuclei', model_cyto_segmentation='cyto3',
          pretrained_model_nuc_segmentation=None,
          pretrained_model_cyto_segmentation=None,
-         selection_metric='max_cells_and_area', num_iterations=5)
+         selection_metric='max_cells_and_area', num_iterations=5,
+         max_size_fraction=1.0)
 ```
 
 **Methods:** `calculate_masks()`, `synchronize_masks(masks_cyto, masks_nuclei)`,
@@ -625,7 +630,7 @@ __init__(image, channels_spots, channels_cytosol, channels_nucleus,
          use_trackpy=False, use_maximum_projection=False,
          calculate_intensity=True, use_fixed_size_for_intensity_calculation=True,
          fast_gaussian_fit=False, reference_threshold=None,
-         reference_threshold=None, snr_method='disk_doughnut',
+         snr_method='disk_doughnut',
          decompose_dense_regions=False, decompose_alpha=0.3,
          decompose_beta=2, decompose_gamma=5, min_spots_per_cluster=2)
 ```
@@ -749,7 +754,7 @@ Extract and normalize per-spot image crops.
 ```python
 __init__(image, df_crops, crop_size, remove_outliers=True,
          max_percentile=99.5, selected_time_point=None,
-         normalize_each_particle=False)
+         normalize_each_particle=False, return_croparray=True)
 ```
 
 **Methods:** `run()` — Returns `(crops_ref, crops_coloc, classifications, metadata, particle_ids)`. The `particle_ids` (5th element) maps each crop back to its source `unique_particle` in `df_tracking`, enabling per-particle colocalization labeling.
@@ -975,7 +980,7 @@ FRAP analysis pipeline. See source for full function list.
 | `detect_roi_by_difference(...)` | Detect ROI by pre/post difference |
 | `detect_roi_by_tracking(...)` | Detect ROI by particle tracking |
 | `fit_model_to_frap(time, intensity, ...)` | Single-exponential FRAP fit |
-| `fit_model_to_frap_immobile_fraction(...)` | FRAP fit with immobile fraction |
+| `fit_model_to_frap_immobile_fraction(...)` | FRAP fit with immobile fraction (returns `t_half = tau * ln(2)`) |
 | `plot_frap_quantification(...)` | FRAP intensity curves |
 | `plot_frap_quantification_all_images(...)` | Per-image FRAP summary |
 | `plot_images_frap(...)` | Selected-frame image montage |

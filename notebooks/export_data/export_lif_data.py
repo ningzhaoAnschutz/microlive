@@ -36,7 +36,6 @@ Author: Luis Aguilera (auto-generated from MicroLive GUI logic)
 import argparse
 import os
 import shutil
-import sys
 import re
 import logging
 import tempfile
@@ -225,83 +224,87 @@ def export_avi(
     fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
     canvas = FigureCanvas(fig)
 
-    frames = []
-    for t in range(T):
-        fig.clear()
-        ax = fig.add_axes([0, 0, 1, 1])  # fill the entire figure
+    out = None
+    width = height = 0
+    written_frames = 0
+    try:
+        for t in range(T):
+            fig.clear()
+            ax = fig.add_axes([0, 0, 1, 1])  # fill the entire figure
 
-        # Max-Z projection for the selected channel
-        frame_channel = image_stack[t, :, :, :, channel]  # (Z, Y, X)
-        data_img = np.max(frame_channel, axis=0)  # (Y, X)
+            # Max-Z projection for the selected channel
+            frame_channel = image_stack[t, :, :, :, channel]  # (Z, Y, X)
+            data_img = np.max(frame_channel, axis=0)  # (Y, X)
 
-        # Percentile-based rescaling (matches GUI RemoveExtrema + normalize)
-        vmin = np.percentile(data_img, min_percentile)
-        vmax = np.percentile(data_img, max_percentile)
-        if vmax <= vmin:
-            vmax = vmin + 1
-        normalized = np.clip((data_img.astype(float) - vmin) / (vmax - vmin), 0, 1)
+            # Percentile-based rescaling (matches GUI RemoveExtrema + normalize)
+            vmin = np.percentile(data_img, min_percentile)
+            vmax = np.percentile(data_img, max_percentile)
+            if vmax <= vmin:
+                vmax = vmin + 1
+            normalized = np.clip((data_img.astype(float) - vmin) / (vmax - vmin), 0, 1)
 
-        # Apply Gaussian filters (matches GUI display_sigma / low_display_sigma)
-        if low_sigma > 0:
-            normalized = gaussian_filter(normalized, sigma=low_sigma)
-        if sigma > 0:
-            normalized = gaussian_filter(normalized, sigma=sigma)
+            # Apply Gaussian filters (matches GUI display_sigma / low_display_sigma)
+            if low_sigma > 0:
+                normalized = gaussian_filter(normalized, sigma=low_sigma)
+            if sigma > 0:
+                normalized = gaussian_filter(normalized, sigma=sigma)
 
-        ax.imshow(normalized, cmap='gray', vmin=0, vmax=1, aspect='equal')
-        ax.axis('off')
+            ax.imshow(normalized, cmap='gray', vmin=0, vmax=1, aspect='equal')
+            ax.axis('off')
 
-        # Scale bar (fail loudly when requested without valid calibration)
-        if show_scalebar:
-            if voxel_yx_nm is None or not np.isfinite(float(voxel_yx_nm)) or float(voxel_yx_nm) <= 0:
-                raise ValueError(
-                    f"Cannot render scalebar in '{out_path.name}' without positive voxel_yx_nm (got {voxel_yx_nm!r})."
+            # Scale bar (fail loudly when requested without valid calibration)
+            if show_scalebar:
+                if voxel_yx_nm is None or not np.isfinite(float(voxel_yx_nm)) or float(voxel_yx_nm) <= 0:
+                    raise ValueError(
+                        f"Cannot render scalebar in '{out_path.name}' without positive voxel_yx_nm (got {voxel_yx_nm!r})."
+                    )
+                microns_per_pixel = float(voxel_yx_nm) / 1000.0
+                scalebar = ScaleBar(
+                    microns_per_pixel,
+                    units='um',
+                    length_fraction=0.2,
+                    location='lower right',
+                    box_color='black',
+                    color='white',
+                    font_properties={'size': 10},
                 )
-            microns_per_pixel = float(voxel_yx_nm) / 1000.0
-            scalebar = ScaleBar(
-                microns_per_pixel,
-                units='um',
-                length_fraction=0.2,
-                location='lower right',
-                box_color='black',
-                color='white',
-                font_properties={'size': 10},
-            )
-            ax.add_artist(scalebar)
+                ax.add_artist(scalebar)
 
-        # Timestamp (only render when frame interval is strictly positive)
-        if show_timestamp and time_interval is not None and float(time_interval) > 0:
-            time_val = float(t) * float(time_interval)
-            ts = _format_time(time_val, reference_s=time_interval)
-            ax.text(
-                0.05, 0.95, ts,
-                transform=ax.transAxes,
-                verticalalignment='top',
-                color='white',
-                fontsize=12,
-                bbox=dict(facecolor='black', alpha=0.5, pad=2),
-            )
+            # Timestamp (only render when frame interval is strictly positive)
+            if show_timestamp and time_interval is not None and float(time_interval) > 0:
+                time_val = float(t) * float(time_interval)
+                ts = _format_time(time_val, reference_s=time_interval)
+                ax.text(
+                    0.05, 0.95, ts,
+                    transform=ax.transAxes,
+                    verticalalignment='top',
+                    color='white',
+                    fontsize=12,
+                    bbox=dict(facecolor='black', alpha=0.5, pad=2),
+                )
 
-        # Render figure to numpy array
-        canvas.draw()
-        buf = canvas.buffer_rgba()
-        arr = np.asarray(buf)
-        frame_bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-        frames.append(frame_bgr)
+            # Render figure to numpy array and stream directly to VideoWriter
+            canvas.draw()
+            buf = canvas.buffer_rgba()
+            arr = np.asarray(buf)
+            frame_bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+            if out is None:
+                height, width = frame_bgr.shape[:2]
+                fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+                out = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height), isColor=True)
+                if not out.isOpened():
+                    raise RuntimeError(f"Could not open VideoWriter for {out_path}")
+            out.write(frame_bgr)
+            written_frames += 1
+    finally:
+        if out is not None:
+            out.release()
+        fig.clear()
 
-    if not frames:
+    if written_frames == 0:
         log.warning("  No frames to write for %s", out_path.name)
         return
-
-    height, width = frames[0].shape[:2]
-    fourcc = cv2.VideoWriter_fourcc(*'MJPG')
-    out = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height), isColor=True)
-    if not out.isOpened():
-        out.release()
-        raise RuntimeError(f"Could not open VideoWriter for {out_path}")
-    for frame in frames:
-        out.write(frame)
-    out.release()
-    log.info("  AVI  → %s  (%d frames, %dx%d)", out_path.name, len(frames), width, height)
+    log.info("  AVI  → %s  (%d frames, %dx%d)", out_path.name, written_frames, width, height)
 
 
 # ---------------------------------------------------------------------------

@@ -293,159 +293,172 @@ def segment_image(image_TXY, step_size=5, pretrained_model_segmentation='auto', 
         nuc_model_spec = ('builtin', 'nuclei')
     model_cyto = models.CellposeModel(gpu=use_gpu, model_type='cyto2')
     model_holder = {'nuc': model_nucleus, 'cyto': model_cyto}
-    
-    num_steps = (image_TXY.shape[0] + step_size - 1) // step_size
-    list_masks = []
-    list_selected_mask_id = []
-    list_selected_masks = []
-    list_masks_cyto = []
-    
-    # If frap_time is provided, segment the FRAP images and select the mask with maximum intensity change
-    if frap_time is not None:
-        # Ensure frap_time is within valid range
-        if frap_time < 1 or frap_time >= image_TXY.shape[0] - 1:
-            raise ValueError("frap_time must be within the range of the image stack.")
-        # Segment the image at frap_time
-        masks_frap = _run_cellpose_eval(
-            model_holder,
-            'nuc',
-            image_TXY[frap_time],
-            nuc_model_spec,
-            channels=[0, 0],
-            normalize=True,
-            flow_threshold=1,
-            diameter=150,
-            min_size=50
-        )
-        # remove all the maks that are touching the border
-        masks_frap = remove_border_masks(masks_frap, min_size=50)
-        # Get unique mask labels (excluding background)
-        mask_labels = np.unique(masks_frap)
-        mask_labels = mask_labels[mask_labels != 0]
-        image_for_bleach = image_TXY_frap.astype(np.float32) if image_TXY_frap is not None else image_TXY
-        for label in mask_labels:
-            mask = masks_frap == label
-            image_TXY_masked = image_for_bleach * mask
-            x_coord_frap_roi, y_coord_frap_roi = find_frap_coordinates(image_TXY_masked, frap_time, stable_FRAP_channel, min_diameter=min_diameter)
-            if x_coord_frap_roi is not None:
-                selected_mask_frap = mask
-                selected_mask_frap = binary_dilation(selected_mask_frap, iterations=num_pixels_to_dilate).astype('int')
-                break
+    try:
+        num_steps = (image_TXY.shape[0] + step_size - 1) // step_size
+        list_masks = []
+        list_selected_mask_id = []
+        list_selected_masks = []
+        list_masks_cyto = []
+        
+        # If frap_time is provided, segment the FRAP images and select the mask with maximum intensity change
+        if frap_time is not None:
+            # Ensure frap_time is within valid range
+            if frap_time < 1 or frap_time >= image_TXY.shape[0] - 1:
+                raise ValueError("frap_time must be within the range of the image stack.")
+            # Segment the image at frap_time
+            masks_frap = _run_cellpose_eval(
+                model_holder,
+                'nuc',
+                image_TXY[frap_time],
+                nuc_model_spec,
+                channels=[0, 0],
+                normalize=True,
+                flow_threshold=1,
+                diameter=150,
+                min_size=50
+            )
+            # remove all the maks that are touching the border
+            masks_frap = remove_border_masks(masks_frap, min_size=50)
+            # Get unique mask labels (excluding background)
+            mask_labels = np.unique(masks_frap)
+            mask_labels = mask_labels[mask_labels != 0]
+            image_for_bleach = image_TXY_frap.astype(np.float32) if image_TXY_frap is not None else image_TXY
+            for label in mask_labels:
+                mask = masks_frap == label
+                image_TXY_masked = image_for_bleach * mask
+                x_coord_frap_roi, y_coord_frap_roi = find_frap_coordinates(image_TXY_masked, frap_time, stable_FRAP_channel, min_diameter=min_diameter)
+                if x_coord_frap_roi is not None:
+                    selected_mask_frap = mask
+                    selected_mask_frap = binary_dilation(selected_mask_frap, iterations=num_pixels_to_dilate).astype('int')
+                    break
+            else:
+                selected_mask_frap = None
         else:
             selected_mask_frap = None
-    else:
-        selected_mask_frap = None
-    if frap_time is not None and selected_mask_frap is None:
-        return None, None, None
-    
-    for step in range(num_steps):
-        i = step * step_size
-        # Detecting masks in i-th frame
-        masks = _run_cellpose_eval(
-            model_holder,
-            'nuc',
-            image_TXY[i],
-            nuc_model_spec,
-            channels=[0, 0],
-            normalize=True,
-            flow_threshold=1,
-            diameter=150,
-            min_size=50
-        )
-        list_masks.append(masks)
-        masks = remove_border_masks(masks, min_size=50)
-        # Detect cytosol masks only every `step_size` frames
-        if step % 2 == 0:
-            masks_cyto = _run_cellpose_eval(
+        if frap_time is not None and selected_mask_frap is None:
+            return None, None, None
+        
+        for step in range(num_steps):
+            i = step * step_size
+            # Detecting masks in i-th frame
+            masks = _run_cellpose_eval(
                 model_holder,
-                'cyto',
+                'nuc',
                 image_TXY[i],
-                ('builtin', 'cyto2'),
+                nuc_model_spec,
+                channels=[0, 0],
                 normalize=True,
-                flow_threshold=0.5,
-                diameter=250,
-                min_size=100
+                flow_threshold=1,
+                diameter=150,
+                min_size=50
             )
-            list_masks_cyto.append(masks_cyto)
-        if frap_time is None:
-            # Selecting the mask that is in the center of the image (fallback to largest non-zero mask)
-            selected_mask_id = masks[masks.shape[0] // 2, masks.shape[1] // 2]
-            if selected_mask_id == 0 and step > 0 and list_selected_mask_id[step - 1] != 0:
-                selected_mask_id = list_selected_mask_id[step - 1]
-            if selected_mask_id == 0:
+            list_masks.append(masks)
+            masks = remove_border_masks(masks, min_size=50)
+            # Detect cytosol masks only every `step_size` frames
+            if step % 2 == 0:
+                masks_cyto = _run_cellpose_eval(
+                    model_holder,
+                    'cyto',
+                    image_TXY[i],
+                    ('builtin', 'cyto2'),
+                    normalize=True,
+                    flow_threshold=0.5,
+                    diameter=250,
+                    min_size=100
+                )
+                list_masks_cyto.append(masks_cyto)
+            if frap_time is None:
+                # Selecting the mask that is in the center of the image (fallback to largest non-zero mask)
+                selected_mask_id = masks[masks.shape[0] // 2, masks.shape[1] // 2]
+                if selected_mask_id == 0 and step > 0 and list_selected_mask_id[step - 1] != 0:
+                    selected_mask_id = list_selected_mask_id[step - 1]
+                if selected_mask_id == 0:
+                    labels = np.unique(masks)
+                    labels = labels[labels != 0]
+                    if len(labels) > 0:
+                        selected_mask_id = max(labels, key=lambda lbl: int(np.sum(masks == lbl)))
+                list_selected_mask_id.append(selected_mask_id)
+                selected_masks = masks == selected_mask_id
+            else:
+                # Find the mask in `masks` that overlaps most with `selected_mask_frap`
                 labels = np.unique(masks)
                 labels = labels[labels != 0]
-                if len(labels) > 0:
-                    selected_mask_id = max(labels, key=lambda lbl: int(np.sum(masks == lbl)))
-            list_selected_mask_id.append(selected_mask_id)
-            selected_masks = masks == selected_mask_id
-        else:
-            # Find the mask in `masks` that overlaps most with `selected_mask_frap`
-            labels = np.unique(masks)
-            labels = labels[labels != 0]
-            max_overlap = 0
-            selected_mask_id = None
-            for label in labels:
-                current_mask = masks == label
-                overlap = np.sum(current_mask & selected_mask_frap)
-                if overlap > max_overlap:
-                    max_overlap = overlap
-                    selected_mask_id = label
-            if selected_mask_id is None:
-                # Never assign label 0 (background) as a nuclear mask.
-                if step > 0 and list_selected_mask_id[step - 1] != 0:
-                    selected_mask_id = list_selected_mask_id[step - 1]
-                elif len(labels) > 0:
-                    selected_mask_id = labels[0]
+                max_overlap = 0
+                selected_mask_id = None
+                for label in labels:
+                    current_mask = masks == label
+                    overlap = np.sum(current_mask & selected_mask_frap)
+                    if overlap > max_overlap:
+                        max_overlap = overlap
+                        selected_mask_id = label
+                if selected_mask_id is None:
+                    # Never assign label 0 (background) as a nuclear mask.
+                    if step > 0 and list_selected_mask_id[step - 1] != 0:
+                        selected_mask_id = list_selected_mask_id[step - 1]
+                    elif len(labels) > 0:
+                        selected_mask_id = labels[0]
+                    else:
+                        raise ValueError(
+                            f"Segmentation failed: no nucleus mask detected at sampled frame {i}."
+                        )
+                list_selected_mask_id.append(selected_mask_id)
+                selected_masks = (masks == selected_mask_id) if selected_mask_id != 0 else np.zeros_like(masks, dtype=bool)
+            # Dilate the selected mask
+            selected_masks = binary_dilation(selected_masks, iterations=num_pixels_to_dilate).astype('int')
+            if np.sum(selected_masks) == 0:
+                raise ValueError(
+                    f"Segmentation failed: selected nucleus mask is empty at sampled frame {i}."
+                )
+            list_selected_masks.append(selected_masks)
+        # Ensure selected nuclear masks persist if segmentation fails in a frame
+        for idx, mask in enumerate(list_selected_masks):
+            if np.sum(mask) == 0:
+                if idx > 0:
+                    list_selected_masks[idx] = list_selected_masks[idx - 1]
                 else:
-                    raise ValueError(
-                        f"Segmentation failed: no nucleus mask detected at sampled frame {i}."
-                    )
-            list_selected_mask_id.append(selected_mask_id)
-            selected_masks = (masks == selected_mask_id) if selected_mask_id != 0 else np.zeros_like(masks, dtype=bool)
-        # Dilate the selected mask
-        selected_masks = binary_dilation(selected_masks, iterations=num_pixels_to_dilate).astype('int')
-        if np.sum(selected_masks) == 0:
-            raise ValueError(
-                f"Segmentation failed: selected nucleus mask is empty at sampled frame {i}."
-            )
-        list_selected_masks.append(selected_masks)
-    # Ensure selected nuclear masks persist if segmentation fails in a frame
-    for idx, mask in enumerate(list_selected_masks):
-        if np.sum(mask) == 0:
-            if idx > 0:
-                list_selected_masks[idx] = list_selected_masks[idx - 1]
-            else:
-                # Use first non-empty mask for initial frame if needed
-                for m in list_selected_masks:
-                    if np.sum(m) > 0:
-                        list_selected_masks[0] = m
-                        break
-    # Interpolating masks for frames between the steps
-    masks_TXY = interpolate_masks(np.array(list_selected_masks), step_size, image_TXY.shape[0])
-    # Ensure that each time point has a non-empty mask
-    non_empty_indices = np.where(np.sum(masks_TXY, axis=(1, 2)) > 0)[0]
-    if not non_empty_indices.size:
-        raise ValueError("All masks are empty. Check the segmentation parameters.")
-    for i in range(masks_TXY.shape[0]):
-        if np.sum(masks_TXY[i]) == 0:
-            # Find the closest non-empty mask
-            closest_idx = non_empty_indices[np.argmin(np.abs(non_empty_indices - i))]
-            masks_TXY[i] = masks_TXY[closest_idx]
-    all_cyto_masks = interpolate_masks(np.array(list_masks_cyto), step_size * 2, image_TXY.shape[0])
-    all_nucleus_masks = np.array(list_masks)
-    sum_masks = binary_dilation(np.sum(all_nucleus_masks, axis=0), iterations=20).astype('int')
-    sum_cyto_masks = binary_dilation(np.sum(all_cyto_masks, axis=0), iterations=20).astype('int')
-    background_mask = (sum_masks + sum_cyto_masks) == 0
+                    # Use first non-empty mask for initial frame if needed
+                    for m in list_selected_masks:
+                        if np.sum(m) > 0:
+                            list_selected_masks[0] = m
+                            break
+        # Interpolating masks for frames between the steps
+        masks_TXY = interpolate_masks(np.array(list_selected_masks), step_size, image_TXY.shape[0])
+        # Ensure that each time point has a non-empty mask
+        non_empty_indices = np.where(np.sum(masks_TXY, axis=(1, 2)) > 0)[0]
+        if not non_empty_indices.size:
+            raise ValueError("All masks are empty. Check the segmentation parameters.")
+        for i in range(masks_TXY.shape[0]):
+            if np.sum(masks_TXY[i]) == 0:
+                # Find the closest non-empty mask
+                closest_idx = non_empty_indices[np.argmin(np.abs(non_empty_indices - i))]
+                masks_TXY[i] = masks_TXY[closest_idx]
+        all_cyto_masks = interpolate_masks(np.array(list_masks_cyto), step_size * 2, image_TXY.shape[0])
+        all_nucleus_masks = np.array(list_masks)
+        sum_masks = binary_dilation(np.sum(all_nucleus_masks, axis=0), iterations=20).astype('int')
+        sum_cyto_masks = binary_dilation(np.sum(all_cyto_masks, axis=0), iterations=20).astype('int')
+        background_mask = (sum_masks + sum_cyto_masks) == 0
 
-    # Create pseudo-cytosol masks
-    pseudo_cytosol_masks_TXY = np.zeros_like(masks_TXY)
-    for i in range(masks_TXY.shape[0]):
-        dilated_frame = binary_dilation(masks_TXY[i], iterations=pixel_dilation_pseudo_cytosol).astype('int')
-        # Subtract the nucleus mask from the dilated mask
-        pseudo_cytosol_masks_TXY[i] = (dilated_frame - masks_TXY[i]) > 0
-    pseudo_cytosol_masks_TXY = pseudo_cytosol_masks_TXY.astype('int')
-    return masks_TXY, background_mask, pseudo_cytosol_masks_TXY
+        # Create pseudo-cytosol masks
+        pseudo_cytosol_masks_TXY = np.zeros_like(masks_TXY)
+        for i in range(masks_TXY.shape[0]):
+            dilated_frame = binary_dilation(masks_TXY[i], iterations=pixel_dilation_pseudo_cytosol).astype('int')
+            # Subtract the nucleus mask from the dilated mask
+            pseudo_cytosol_masks_TXY[i] = (dilated_frame - masks_TXY[i]) > 0
+        pseudo_cytosol_masks_TXY = pseudo_cytosol_masks_TXY.astype('int')
+        return masks_TXY, background_mask, pseudo_cytosol_masks_TXY
+    finally:
+        model_holder.clear()
+        model_nucleus = None
+        model_cyto = None
+        if use_gpu:
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                elif is_mps_available() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                    torch.mps.empty_cache()
+            except Exception:
+                pass
 
 
 
@@ -582,9 +595,9 @@ def calculate_mask_and_background_intensity(image_TXY, masks_TXY,background_mask
     for i in range(number_frames):
         mask = masks_TXY[i] == 1
         pseudo_cytosol_mask = pseudo_cytosol_masks_TXY[i] == 1
-        mask_intensity_nucleus[i] = np.mean(image_TXY[i][mask>0])
-        mask_intensity_background[i] = np.mean(image_TXY[i][background_mask>0])
-        mask_intensity_pseudo_cytosol[i] = np.mean(image_TXY[i][pseudo_cytosol_mask>0])
+        mask_intensity_nucleus[i] = float(np.mean(image_TXY[i][mask > 0])) if np.any(mask > 0) else np.nan
+        mask_intensity_background[i] = float(np.mean(image_TXY[i][background_mask > 0])) if np.any(background_mask > 0) else np.nan
+        mask_intensity_pseudo_cytosol[i] = float(np.mean(image_TXY[i][pseudo_cytosol_mask > 0])) if np.any(pseudo_cytosol_mask > 0) else np.nan
     return mask_intensity_nucleus, mask_intensity_background, mask_intensity_pseudo_cytosol
 
 def get_roi_pixel_values(
@@ -621,7 +634,7 @@ def get_roi_pixel_values(
         # Apply the mask to the sub-image to get pixels within the circle
         roi_pixels = sub_image[mask]
         # Compute the mean intensity of the pixels within the circle
-        mean_intensity = np.mean(roi_pixels)
+        mean_intensity = float(np.mean(roi_pixels)) if roi_pixels.size else np.nan
         list_roi_pixel_values.append(mean_intensity)
     mean_roi_frap = np.array(list_roi_pixel_values)
     if mask_intensity_background is not None:
@@ -843,6 +856,8 @@ def detect_roi_by_tracking(
                     minimal_distance_between_centroids = 4
                     centroids_df_before = find_roi_centroids(image_TXY_binarized[:1], masks_TXY[:1], min_diameter )
                     centroids_df_after = find_roi_centroids(image_TXY_binarized[frap_time:], masks_TXY[frap_time:], min_diameter )
+                    if centroids_df_before.empty or centroids_df_after.empty:
+                        continue
                     def min_distance_to_before(row, centroids_df_before):
                         distances = np.sqrt( (centroids_df_before['x'] - row['x']) ** 2 + (centroids_df_before['y'] - row['y']) ** 2)
                         return distances.min()
@@ -880,9 +895,14 @@ def detect_roi_by_tracking(
                                     idxs = np.where(mask)[0] + 1
                                     for idx in idxs:
                                         coordinates_roi[idx] = coordinates_roi[idx-1]
-                            # Ensure track stays within the selected nucleus mask
+                            # Ensure track stays within the selected nucleus mask (clamp indices to mask bounds)
+                            mask_h, mask_w = masks_TXY.shape[1], masks_TXY.shape[2]
                             mask_hits = np.array([
-                                masks_TXY[i, int(round(coord[1])), int(round(coord[0]))]
+                                masks_TXY[
+                                    i,
+                                    min(max(int(round(coord[1])), 0), mask_h - 1),
+                                    min(max(int(round(coord[0])), 0), mask_w - 1),
+                                ]
                                 for i, coord in enumerate(coordinates_roi)
                             ])
                             # if less than 80% of points lie within the mask, skip this track
@@ -960,7 +980,11 @@ def find_frap_roi(
             selected_color_channel=FRAP_channel_to_quantify,
             mask_intensity_background=mask_intensity_background,
         )
-        mean_roi_frap_normalized = mean_roi_frap / np.mean(mean_roi_frap[:frap_time])
+        pre_mean = float(np.mean(mean_roi_frap[:frap_time])) if frap_time > 0 else np.nan
+        if np.isfinite(pre_mean) and pre_mean != 0:
+            mean_roi_frap_normalized = mean_roi_frap / pre_mean
+        else:
+            mean_roi_frap_normalized = np.full_like(mean_roi_frap, np.nan, dtype=float)
         return mean_roi_frap, mean_roi_frap_normalized, coordinates_roi, df_selected_trajectory
     else:
         return None, None, None, None
@@ -1069,17 +1093,19 @@ def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_fra
         frap_int = mean_roi_frap
     
     ax[0].plot(frame_values, frap_int, '-r')
-    frap_smoothed = np.convolve(frap_int[frap_time+1:], np.ones(sliding_window)/sliding_window, mode='same')
-    ax[0].plot(frame_values[frap_time+1:-sliding_window], frap_smoothed[:-sliding_window], '-g', lw=2)
+    post_frap = frap_int[frap_time+1:]
+    if len(post_frap) > sliding_window:
+        frap_smoothed = np.convolve(post_frap, np.ones(sliding_window)/sliding_window, mode='same')
+        ax[0].plot(frame_values[frap_time+1:-sliding_window], frap_smoothed[:-sliding_window], '-g', lw=2)
     ax[0].set_xlabel('Frames')
     ax[0].set_ylabel('Mean Pixel Value')
     ax[0].set_title('Intensity', fontsize=10)
 
     ax[1].plot(frame_values,mask_intensity_nucleus)
-    ax[1].set_title(f'Nucleus', fontsize=10)
+    ax[1].set_title('Nucleus', fontsize=10)
 
     ax[2].plot(frame_values,mask_intensity_pseudo_cytosol)
-    ax[2].set_title(f'pseudo_Cytosol', fontsize=10)
+    ax[2].set_title('pseudo_Cytosol', fontsize=10)
 
 
     ax[3].plot(frame_values,mask_intensity_background)
@@ -1093,10 +1119,13 @@ def plot_frap_quantification(frame_values, mean_roi_frap_normalized,mean_roi_fra
     ax[2].set_ylabel('Intensity')
     ax[3].set_ylabel('Intensity')
 
-    # ensure that the limits are the same for both plots
-    ax[1].set_ylim([0, 1.01*np.max(mask_intensity_nucleus)])
-    ax[2].set_ylim([0, 1.01*np.max(mask_intensity_nucleus)])
-    ax[3].set_ylim([0, 1.01*np.max(mask_intensity_nucleus)])
+    # ensure that the limits are the same across compartment plots when finite and positive
+    if np.any(np.isfinite(mask_intensity_nucleus)):
+        max_nuc = float(np.nanmax(mask_intensity_nucleus))
+        if np.isfinite(max_nuc) and max_nuc > 0:
+            ax[1].set_ylim([0, 1.01 * max_nuc])
+            ax[2].set_ylim([0, 1.01 * max_nuc])
+            ax[3].set_ylim([0, 1.01 * max_nuc])
 
     plt.tight_layout()
     if save_plot:
@@ -1209,7 +1238,7 @@ def plot_t_half_values(df_fit, r2_threshold=0.5, suptitle=None,save_plot=True, p
     tau_columns = ['t_half_single', 't_half_double_1st_process', 't_half_double_2nd_process']
     labels = [r"$t_{1/2}$"+ " [single exponential]", r"$t_{1/2}$"+ " 1st process [double exponential]", r"$t_{1/2}$"+ " 2nd process [double exponential]"]
     for i, col in enumerate(tau_columns):
-        axes[i].boxplot(tau_values[col].dropna(), labels=[labels[i]])
+        axes[i].boxplot(tau_values[col].dropna(), tick_labels=[labels[i]])
         # Show all the values as dots
         axes[i].plot(np.ones(len(tau_values[col]))*1, tau_values[col], 'ro', alpha=0.3)
         #axes[i].set_ylim([0, y_lim_max])
@@ -1261,6 +1290,8 @@ def _compute_r_squared_and_plot_frap(
         residuals = data - fit
         ss_res = np.sum(residuals**2)
         ss_tot = np.sum((data - np.mean(data))**2)
+        if ss_tot == 0:
+            return np.nan
         return 1 - (ss_res / ss_tot)
 
     r_squared_single = (

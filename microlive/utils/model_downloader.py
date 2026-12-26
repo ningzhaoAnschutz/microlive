@@ -109,7 +109,7 @@ def download_url_to_file(
 
     u = None
     try:
-        u = urlopen(url, context=ssl_context)
+        u = urlopen(url, context=ssl_context, timeout=60)
     except URLError as e:
         raise URLError(f"Failed to connect securely to {url}: {e}")
 
@@ -384,6 +384,9 @@ def clear_model_cache(model_name: str = None) -> None:
         if path.exists():
             path.unlink()
             logger.info(f"Cleared cached model: {model_name}")
+        prov_path = Path(f"{path}.provenance.json")
+        if prov_path.exists():
+            prov_path.unlink()
     else:
         if MODEL_DIR.exists():
             shutil.rmtree(MODEL_DIR)

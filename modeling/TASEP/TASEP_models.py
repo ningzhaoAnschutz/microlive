@@ -435,9 +435,9 @@ def plot_sliding_window_cai(
                 label=name, 
                 alpha=0.8)
     # Formatting
-    ax.set_xlabel(f'Position (codons)', fontsize=18)
+    ax.set_xlabel('Position (codons)', fontsize=18)
     ax.set_ylabel(f'CAI (window = {window_size} codons)', fontsize=18)
-    ax.set_title(f'Sliding Window CAI Comparison', fontsize=18)
+    ax.set_title('Sliding Window CAI Comparison', fontsize=18)
     ax.legend(loc='upper right', fontsize=14, frameon=False)
     ax.grid(True, alpha=0.3, linestyle='--')
     # y-axis limits
@@ -1909,7 +1909,7 @@ def plot_RibosomeMovement(RibosomePositions, IntensityVector, probePositions, Se
         ax1.set_ylim(0, maxIntensity * 1.2)
         ax1.set_xticks([])
         ax1.set_yticks([])
-        ax1.set_xlabel(f'Time', fontsize=10, color='white')
+        ax1.set_xlabel('Time', fontsize=10, color='white')
         ax1.set_ylabel('Intensity', fontsize=10, color='white')
         ax1.grid(False)
         # Lower plot (Ribosome movement)
@@ -1929,7 +1929,7 @@ def plot_RibosomeMovement(RibosomePositions, IntensityVector, probePositions, Se
         ax1.set_facecolor('black')
         ax1.set_xlim(0, time[-1])
         ax1.set_ylim(0, maxIntensity * 1.2)
-        ax1.set_xlabel(f'Time', fontsize=10, color='white')
+        ax1.set_xlabel('Time', fontsize=10, color='white')
         ax1.set_ylabel('Intensity', fontsize=10, color='white')
         ax1.plot([0, time[-1]], [0, 0], '-w', linewidth=2)
         ax1.plot([0, 0], [0, maxIntensity * 1.1], '-w', linewidth=2)
@@ -2243,7 +2243,7 @@ def plot_kymograph(list_occupancy_output,
               vmax=None,):
     rib_matrix_codon_time = list_occupancy_output[selected_trajectory].T # Transpose to have codons on x-axis and time on y-axis
     fig, ax = plt.subplots(figsize=figsize)
-    im = ax.imshow(rib_matrix_codon_time, aspect=aspect, cmap='binary_r', interpolation=interpolation, vmin=vmin, vmax=vmax)
+    ax.imshow(rib_matrix_codon_time, aspect=aspect, cmap='binary_r', interpolation=interpolation, vmin=vmin, vmax=vmax)
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     ax.set_title(title)

@@ -208,7 +208,7 @@ The Segmentation tab contains five sub-tabs: **Watershed**, **Cellpose**, **Manu
 2. Set the expected cell **diameter in pixels** (read the pixel scale from the axis labels in the image panel; defaults `350` cyto / `60` nuclei)
 3. Choose **cytoplasm** and/or **nucleus** channels from the dropdowns
 4. Click **"Segment Cytosol"** and/or **"Segment Nucleus"** — cytosol and nucleus masks are synchronized automatically
-5. Optionally enable **"Remove border cells"**, **"Remove unpaired cells"**, or **"Keep center cell only"**
+5. Optionally enable **"Remove border cells"**, **"Remove unpaired cells"**, or **"Keep center cell only"** (these filters are reversible and recompute deterministically from the committed baseline; changing, importing, or clearing masks automatically invalidates downstream tracking and photobleaching results)
 
 ### Step 4: Manual Sub-tab (Polygon drawing)
 
@@ -221,8 +221,8 @@ The Segmentation tab contains five sub-tabs: **Watershed**, **Cellpose**, **Manu
 ### Step 5: Import Sub-tab (Load external mask)
 
 1. Click the **"Import"** sub-tab
-2. Click **"Import Cytosol Mask"** or **"Import Nucleus Mask"** to load a TIFF mask file
-   - Mask must match image dimensions (Y × X, integer labels)
+2. Click **"Import Cytosol Mask"** or **"Import Nucleus Mask"** to load a TIFF mask file (supports cytosol-only, nucleus-only, or paired masks in 2D `YX` or `TYX`)
+   - Original external Fiji labels are preserved and mapped consistently to `cell_id` `0..K-1` across overlays, tracking, random controls, and metadata
 3. Status labels turn green when a mask is successfully loaded
 
 ### Step 6: Edit Sub-tab (Refine existing mask)
@@ -831,13 +831,13 @@ Quantify spatial relationships between particles in different channels using aut
 
 ### Distance Sub-tab
 
-The **Distance** sub-tab computes pairwise Euclidean distances between spots in two channels:
+The **Distance** sub-tab computes pairwise Euclidean distances between spots in two channels across **all evaluated cells** (the cell dropdown only filters the display):
 
 1. Select source and target channels from the dropdowns
 2. Set the **distance threshold** in pixels (`0.5–20.0 px`, with live nm readout) for colocalization calls
-3. Click **"Run"**
+3. Click **"Run"** (any previous stale Distance / Verify Distance results are cleared automatically before validation)
 4. Use the frame slider and playback to review distance overlays frame by frame
-5. Click **"Export Data"** or **"Export Image"** for results
+5. Click **"Export Data"** or **"Export Image"** for results — the CSV reports both **trajectory-level** (`pct_coloc_trajectories`) and **frame-level** (`pct_ch0_detections_coloc`) reference-channel percentages plus `POOLED` and `MEAN` rows for multi-cell datasets
 
 ### Verify Visual and Verify Distance Sub-tabs
 
@@ -849,7 +849,7 @@ These sub-tabs allow **manual expert validation** of the automated results:
 3. Check or uncheck boxes to accept or reject individual colocalization calls
 4. Statistics update in real time (total, colocalized, percentage)
 5. Click **"Cleanup"** to uncheck all and start fresh
-6. Click **"Export Data"** to save the manually verified CSV
+6. Click **"Export Data"** to save the manually verified CSV (for Verify Distance, automated `colocalized_auto` and `is_colocalized_distance` are preserved unchanged, while manual overrides are exported as `colocalized_manual` and `is_colocalized_distance_manual`)
 
 ### Expected Results (Tutorial 10)
 

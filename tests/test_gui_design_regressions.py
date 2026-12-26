@@ -3904,4 +3904,503 @@ def test_wave3_modularized_gui_exports_and_style_parity():
     assert "microlive/gui/security_app.py" in sdist_section
 
 
+def test_gui_audit_security_and_metadata_hygiene(design_window, tmp_path, caplog):
+    """Security & metadata audit regressions: user-scoped icon dir, atomic metadata, traversal guard, export errors."""
+    import logging
+    import os
+    import stat
+    from microlive.gui import metadata as metadata_mod
+    from microlive.gui import styles as styles_mod
+
+    # 1. User-scoped non-symlink QSS icon cache directory
+    styles_mod._AURORA_QSS_ICON_CACHE.clear()
+    icons = styles_mod._ensure_aurora_qss_icons(True)
+    assert set(icons.keys()) == {"chevron_down", "spin_up", "spin_down", "check_white"}
+    icon_paths = [Path(p) for p in icons.values()]
+    assert all(p.exists() and not p.is_symlink() for p in icon_paths)
+    icon_dir = icon_paths[0].parent
+    assert not icon_dir.is_symlink()
+    if hasattr(os, "getuid"):
+        assert str(os.getuid()) in icon_dir.name
+        assert stat.S_IMODE(icon_dir.stat().st_mode) == 0o700
+
+    # 2. Metadata falls back to list_names for Number of Images, leaves no .tmp, and logs errors
+    meta_path = tmp_path / "Metadata_test.txt"
+    meta = metadata_mod.Metadata(
+        file_path=meta_path,
+        data_folder_path=tmp_path,
+        list_images=None,
+        list_names=["scene_0", "scene_1"],
+        list_time_intervals=[1.0, 1.0],
+        selected_image_index=0,
+        time_interval_value=1.0,
+        voxel_yx_nm=100.0,
+        voxel_z_nm=300.0,
+        channel_names=["Ch 0"],
+        number_color_channels=1,
+        bit_depth=16,
+        image_stack=None,
+        registered_image=None,
+        segmentation_mask=None,
+        cellpose_masks_cyto=None,
+        cellpose_masks_nuc=None,
+        use_maximum_projection=True,
+    )
+    assert meta.write_metadata() is True
+    assert "Number of Images........................ 2" in meta_path.read_text(encoding="utf-8")
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    bad_meta = metadata_mod.Metadata(file_path=tmp_path / "missing_dir" / "Metadata.txt")
+    with caplog.at_level(logging.ERROR):
+        assert bad_meta.write_metadata() is False
+    assert any("Error writing metadata" in r.message for r in caplog.records)
+
+    # 3. Export filename collapses '..' traversal while preserving single dots (e.g. Fig.5)
+    win = design_window
+    orig_label = win.file_label.text()
+    orig_scene = getattr(win, "selected_image_name", "")
+    try:
+        win.file_label.setText("../../Fig.5_sample.ome.tif")
+        win.selected_image_name = "..\\evil..scene"
+        fname = win.get_default_export_filename(prefix="tracking", extension="csv")
+        assert ".." not in fname
+        assert "Fig.5" in fname
+        assert fname.endswith(".csv")
+    finally:
+        win.file_label.setText(orig_label)
+        win.selected_image_name = orig_scene
+
+    # 4. Photobleaching image export records errors instead of printing silently
+    orig_stack = win.image_stack
+    orig_pb = getattr(win, "photobleaching_calculated", False)
+    orig_errs = getattr(win, "_active_batch_export_errors", None)
+    try:
+        win.image_stack = np.zeros((2, 1, 8, 8, 1), dtype=np.uint16)
+        win.photobleaching_calculated = True
+        win._active_batch_export_errors = []
+        with patch.object(win.figure_photobleaching, "savefig", side_effect=OSError("disk full")):
+            win._export_photobleaching_image(tmp_path / "pb.png")
+        assert any("Export Photobleaching Image" in e for e in win._active_batch_export_errors)
+    finally:
+        win.image_stack = orig_stack
+        win.photobleaching_calculated = orig_pb
+        if orig_errs is None and hasattr(win, "_active_batch_export_errors"):
+            delattr(win, "_active_batch_export_errors")
+        elif orig_errs is not None:
+            win._active_batch_export_errors = orig_errs
+
+
+def test_gui_audit_memory_and_efficiency(qapp):
+    """Memory & efficiency audit regressions: weakref Plots, NaN xcorr, crop fast-path, full closeEvent, no df copy."""
+    import gc
+    import weakref
+    from matplotlib.figure import Figure
+    from PIL import Image as PILImage
+    from microlive.gui import plots as plots_mod
+
+    # 1. Plots holds weakref to owner GUI (no strong reference cycle)
+    class _DummyOwner:
+        pass
+
+    owner = _DummyOwner()
+    owner_ref = weakref.ref(owner)
+    plots_helper = plots_mod.Plots(owner)
+    assert plots_helper.gui is owner
+    del owner
+    gc.collect()
+    assert owner_ref() is None
+    assert plots_helper.gui is None
+
+    # 2. plot_matrix_pair_crops skips redundant PIL resize when shape already matches
+    mean_crop = np.arange(22 * 11 * 2, dtype=np.uint8).reshape(22, 11, 2)
+    fig = Figure()
+    with patch.object(PILImage, "fromarray", side_effect=AssertionError("resize should be skipped")):
+        plots_helper.plot_matrix_pair_crops(
+            mean_crop=mean_crop,
+            crop_size=11,
+            flag_vector=[True, False],
+            selected_channels=(0, 1),
+            figure=fig,
+            flag_color="cyan",
+        )
+    assert len(fig.axes) == 1 and len(fig.axes[0].images) == 1
+    fig.clear()
+
+    # 3. plot_crosscorrelation skips invalid NaN tau_max annotation text
+    fig_cc = Figure()
+    ax_cc = fig_cc.add_subplot(111)
+    lags = np.array([-2.0, -1.0, 0.0, 1.0, 2.0])
+    nan_vals = np.full(5, np.nan)
+    plots_helper.plot_crosscorrelation(nan_vals, nan_vals, lags, axes=ax_cc)
+    assert len(ax_cc.texts) == 0
+    fig_cc.clear()
+
+    # 4. _draw_distance_overlay avoids df_tracking.copy() and renders exact scatter counts
+    with _standalone_gui_window(qapp) as temp_win:
+        temp_win.image_stack = np.zeros((2, 1, 16, 16, 2), dtype=np.uint16)
+        temp_win.total_frames = 2
+        temp_win.number_color_channels = 2
+        temp_win.distance_coloc_results = {"channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0, "use_3d": False}
+        temp_win.df_tracking = pd.DataFrame({
+            "frame": [0, 0, 0, 0],
+            "spot_type": [0, 0, 1, 1],
+            "x": [2.0, 5.0, 2.0, 10.0],
+            "y": [3.0, 6.0, 3.0, 11.0],
+            "z": [0.0, 0.0, 0.0, 0.0],
+            "cell_id": [0, 0, 0, 0],
+            "is_colocalized_distance": [True, False, True, False],
+        })
+        orig_copy = pd.DataFrame.copy
+        copied_tracking = []
+
+        def _spy_copy(df_self, *args, **kwargs):
+            import sys
+            caller = sys._getframe(1).f_code.co_name
+            if df_self is temp_win.df_tracking and caller == "_draw_distance_overlay":
+                copied_tracking.append(caller)
+            return orig_copy(df_self, *args, **kwargs)
+
+        with patch.object(pd.DataFrame, "copy", _spy_copy):
+            temp_win._draw_distance_overlay()
+        assert copied_tracking == []
+        counts = [len(c.get_offsets()) for c in temp_win.figure_dist_coloc.axes[0].collections]
+        assert sorted(counts) == [1, 1, 1]
+
+        # 5. Populate heavy attrs and verify closeEvent clears ALL 14 figures and buffers
+        temp_win.source_image_stack = temp_win.image_stack
+        temp_win.registered_image = temp_win.image_stack
+        temp_win.corrected_image = temp_win.image_stack
+        fig_attrs = (
+            "figure_display",
+            "figure_reg_original",
+            "figure_reg_result",
+            "figure_segmentation",
+            "figure_photobleaching",
+            "figure_tracking",
+            "figure_threshold_hist",
+            "figure_msd",
+            "figure_distribution",
+            "figure_time_course",
+            "figure_correlation",
+            "figure_colocalization",
+            "figure_dist_coloc",
+            "figure_tracking_vis",
+        )
+        temp_win.close()
+        qapp.processEvents()
+        for attr in fig_attrs:
+            assert len(getattr(temp_win, attr).axes) == 0, f"{attr} axes not cleared by closeEvent"
+        assert temp_win.image_stack is None
+        assert temp_win.source_image_stack is None
+        assert temp_win.registered_image is None
+        assert temp_win.corrected_image is None
+        assert temp_win.df_tracking is None
+
+
+def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
+    """End-to-end mouse-event and toolbar verification across all 12 tabs (MOUSE-01 through MOUSE-08)."""
+    from matplotlib.backend_bases import LocationEvent, MouseEvent
+
+    def fire_mouse(canvas, name, ax, xdata, ydata, button=1, dblclick=False):
+        if ax is not None and xdata is not None and ydata is not None:
+            xd, yd = ax.transData.transform((xdata, ydata))
+        else:
+            xd, yd = 5.0, 5.0
+        ev = MouseEvent(name, canvas, int(round(xd)), int(round(yd)), button=button, dblclick=dblclick)
+        ev.inaxes = ax
+        ev.xdata = xdata
+        ev.ydata = ydata
+        canvas.callbacks.process(name, ev)
+        return ev
+
+    def drag_selector(ax, x1, y1, x2, y2):
+        canvas = ax.figure.canvas
+        fire_mouse(canvas, "button_press_event", ax, x1, y1, button=1)
+        fire_mouse(canvas, "motion_notify_event", ax, x2, y2, button=1)
+        fire_mouse(canvas, "button_release_event", ax, x2, y2, button=1)
+
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+        patch.object(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes),
+        _standalone_gui_window(qapp) as win,
+    ):
+        # Tab 1 (pre-image): drag with no image loaded must be ignored (MOUSE-01)
+        win.tabs.setCurrentIndex(1)
+        qapp.processEvents()
+        fire_mouse(win.canvas_reg_original, "button_press_event", win.ax_reg_original, 0.2, 0.2, button=1)
+        fire_mouse(win.canvas_reg_original, "motion_notify_event", win.ax_reg_original, 0.8, 0.8, button=1)
+        fire_mouse(win.canvas_reg_original, "button_release_event", win.ax_reg_original, 0.8, 0.8, button=1)
+        assert win.registration_roi is None
+        assert win.reg_roi_rect is None
+
+        # Tab 9 (Distance placeholder): selector tracks live placeholder axes (MOUSE-06)
+        win.distance_coloc_results = None
+        win.display_distance_colocalization()
+        assert win.dist_coloc_zoom_selector is not None
+        assert win.dist_coloc_zoom_selector.ax is win.ax_dist_coloc
+
+        # Load synthetic 5D movie (explicitly synthetic test fixture)
+        rng = np.random.default_rng(7)
+        img = rng.integers(50, 150, size=(6, 2, 128, 128, 2), dtype=np.uint16)
+        img[:, :, 40:90, 40:90, :] += 500
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = 6
+        win.number_color_channels = 2
+        win.channel_names = ["Ch 0", "Ch 1"]
+        win.voxel_yx_nm = 100.0
+        win.voxel_z_nm = 300.0
+        win.time_interval_value = 1.0
+        win.current_frame = 0
+        win.current_channel = 0
+        win.time_slider_display.setMaximum(5)
+        win.time_slider_tracking.setMaximum(5)
+        win.time_slider_reg.setMaximum(5)
+
+        # Tab 0: Import/Display drag zoom, right-dblclick ignored, left-dblclick reset (MOUSE-07)
+        win.tabs.setCurrentIndex(0)
+        win.plot_image()
+        win.canvas_display.draw()
+        qapp.processEvents()
+        drag_selector(win.ax_display, 10, 10, 90, 90)
+        assert win.display_zoom_roi == (10.0, 90.0, 10.0, 90.0)
+        fire_mouse(win.canvas_display, "button_press_event", win.ax_display, 50, 50, button=3, dblclick=True)
+        assert win.display_zoom_roi == (10.0, 90.0, 10.0, 90.0)
+        fire_mouse(win.canvas_display, "button_press_event", win.ax_display, 50, 50, button=1, dblclick=True)
+        assert win.display_zoom_roi is None
+        win.merged_mode = True
+        win.plot_image()
+        win.canvas_display.draw()
+        drag_selector(win.ax_display, 15, 15, 95, 95)
+        assert win.display_zoom_roi == (15.0, 95.0, 15.0, 95.0)
+        win.merged_mode = False
+        fire_mouse(win.canvas_display, "button_press_event", win.ax_display, 50, 50, button=1, dblclick=True)
+        assert win.display_zoom_roi is None
+
+        # Tab 1: Registration ROI drag, right-click preserved, out-of-axes release clears preview (MOUSE-01)
+        win.tabs.setCurrentIndex(1)
+        qapp.processEvents()
+        fire_mouse(win.canvas_reg_original, "button_press_event", win.ax_reg_original, 20, 20, button=1)
+        fire_mouse(win.canvas_reg_original, "motion_notify_event", win.ax_reg_original, 100, 100, button=1)
+        assert win.reg_roi_rect is not None
+        fire_mouse(win.canvas_reg_original, "button_release_event", win.ax_reg_original, 100, 100, button=1)
+        assert win.registration_roi == (20, 100, 20, 100)
+        fire_mouse(win.canvas_reg_original, "button_press_event", win.ax_reg_original, 50, 50, button=3)
+        assert win.registration_roi == (20, 100, 20, 100)
+        fire_mouse(win.canvas_reg_original, "button_press_event", win.ax_reg_original, 25, 25, button=1)
+        fire_mouse(win.canvas_reg_original, "motion_notify_event", win.ax_reg_original, 80, 80, button=1)
+        fire_mouse(win.canvas_reg_original, "button_release_event", None, None, None, button=1)
+        assert win.reg_roi_rect is None and win.reg_roi_start is None
+
+        # Tab 2: Segmentation Manual + Edit + toolbar guards + tab-switch preservation (MOUSE-02/03/04)
+        win.tabs.setCurrentIndex(2)
+        qapp.processEvents()
+        ctb_seg = win.compact_canvas_toolbars["toolbar_segmentation"]
+        zb_seg = [b for b in ctb_seg.tool_buttons if b.text() == "Zoom"][0]
+        win.segmentation_method_tabs.setCurrentIndex(2)  # Manual
+        qapp.processEvents()
+        win.manual_polygon_points = []
+        zb_seg.click(); qapp.processEvents()
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 30, 30, button=1)
+        assert len(win.manual_polygon_points) == 0
+        zb_seg.click(); qapp.processEvents()
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 30, 30, button=1)
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 90, 30, button=1)
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 90, 90, button=1)
+        win.tabs.setCurrentIndex(0)
+        win.tabs.setCurrentIndex(2)
+        qapp.processEvents()
+        assert len(win.ax_segmentation.lines) > 0
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 30, 90, button=1, dblclick=True)
+        assert win.segmentation_mask is not None and int(np.sum(win.segmentation_mask > 0)) > 0
+
+        mask = np.zeros((128, 128), dtype=np.uint16)
+        mask[30:100, 30:100] = 1
+        win.segmentation_mask = mask.copy()
+        win._active_mask_source = "segmentation"
+        win.segmentation_method_tabs.setCurrentIndex(4)  # Edit
+        qapp.processEvents()
+        if win.edit_working_mask is None and win.edit_mask_selector.count() > 1:
+            win.edit_mask_selector.setCurrentIndex(1)
+            qapp.processEvents()
+        win.canvas_segmentation.draw()
+        # Knife cuts off smaller lobe & preserves largest piece (and ignores clicks while zoomed)
+        zb_seg.click(); qapp.processEvents()
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 65, 25, button=1)
+        assert len(getattr(win, "knife_points", [])) == 0
+        zb_seg.click(); qapp.processEvents()
+        px_pre_cut = int(np.sum(win.edit_working_mask > 0))
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 55, 25, button=1)
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 55, 105, button=1)
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 55, 105, button=1, dblclick=True)
+        assert int(np.sum(win.edit_working_mask > 0)) < px_pre_cut
+        # Switch away and back preserves edit mode display
+        win.tabs.setCurrentIndex(0)
+        win.tabs.setCurrentIndex(2)
+        qapp.processEvents()
+        assert win.edit_mode_active is True
+        # Eraser drag erases and stops ghost-erasing on figure_leave_event AND Qt NoButton
+        win._set_edit_tool("eraser")
+        px_before = int(np.sum(win.edit_working_mask > 0))
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 75, 55, button=1)
+        fire_mouse(win.canvas_segmentation, "motion_notify_event", win.ax_segmentation, 80, 55, button=1)
+        px_after_drag = int(np.sum(win.edit_working_mask > 0))
+        assert px_after_drag < px_before
+        win.canvas_segmentation.callbacks.process(
+            "figure_leave_event",
+            LocationEvent("figure_leave_event", win.canvas_segmentation, 0, 0),
+        )
+        assert win.edit_is_drawing is False
+        fire_mouse(win.canvas_segmentation, "motion_notify_event", win.ax_segmentation, 90, 90, button=None)
+        assert int(np.sum(win.edit_working_mask > 0)) == px_after_drag
+        # Second stroke: missed OS release (Qt reports NoButton while Matplotlib caches LEFT)
+        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 70, 70, button=1)
+        px_after_press2 = int(np.sum(win.edit_working_mask > 0))
+        assert win.edit_is_drawing is True
+        xd, yd = win.ax_segmentation.transData.transform((95, 95))
+        ev_released = MouseEvent(
+            "motion_notify_event", win.canvas_segmentation, int(round(xd)), int(round(yd)),
+            button=None, guiEvent=SimpleNamespace(buttons=lambda: Qt.NoButton),
+        )
+        ev_released.inaxes = win.ax_segmentation
+        ev_released.xdata = 95
+        ev_released.ydata = 95
+        win.canvas_segmentation.callbacks.process("motion_notify_event", ev_released)
+        assert win.edit_is_drawing is False
+        assert int(np.sum(win.edit_working_mask > 0)) == px_after_press2
+        win.segmentation_method_tabs.setCurrentIndex(0)
+
+        # Tabs 3, 5, 6, 7, 8: CompactCanvasToolbar Zoom-drag, Pan toggle, Reset, coordinate readout
+        for tab_idx, tb_attr, canvas_attr, fig_attr in (
+            (3, "toolbar_photobleaching", "canvas_photobleaching", "figure_photobleaching"),
+            (5, "toolbar_msd", "canvas_msd", "figure_msd"),
+            (6, "toolbar_intensity", "canvas_distribution", "figure_distribution"),
+            (7, "toolbar_time_course", "canvas_time_course", "figure_time_course"),
+            (8, "toolbar_correlation", "canvas_correlation", "figure_correlation"),
+        ):
+            win.tabs.setCurrentIndex(tab_idx)
+            qapp.processEvents()
+            fig = getattr(win, fig_attr)
+            canvas = getattr(win, canvas_attr)
+            ntb = getattr(win, tb_attr)
+            ctb = win.compact_canvas_toolbars[tb_attr]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            ax.plot([0, 100], [0, 100])
+            canvas.draw()
+            xlim0 = ax.get_xlim()
+            fire_mouse(canvas, "motion_notify_event", ax, 50.0, 50.0, button=None)
+            assert ctb.coordinate_label.text() != ""
+            zb = [b for b in ctb.tool_buttons if b.text() == "Zoom"][0]
+            pb = [b for b in ctb.tool_buttons if b.text() == "Pan"][0]
+            rb = [b for b in ctb.tool_buttons if b.text() == "Reset"][0]
+            zb.click(); qapp.processEvents()
+            p1 = ax.transData.transform((20, 20))
+            p2 = ax.transData.transform((60, 60))
+            canvas.callbacks.process("button_press_event", MouseEvent("button_press_event", canvas, int(p1[0]), int(p1[1]), button=1))
+            canvas.callbacks.process("motion_notify_event", MouseEvent("motion_notify_event", canvas, int(p2[0]), int(p2[1]), button=1))
+            canvas.callbacks.process("button_release_event", MouseEvent("button_release_event", canvas, int(p2[0]), int(p2[1]), button=1))
+            assert (ax.get_xlim()[1] - ax.get_xlim()[0]) < (xlim0[1] - xlim0[0]) * 0.7
+            rb.click(); qapp.processEvents()
+            assert np.allclose(ax.get_xlim(), xlim0, atol=1e-3)
+            pb.click(); qapp.processEvents()
+            assert bool(str(ntb.mode))
+            pb.click(); qapp.processEvents()
+            assert str(ntb.mode) == ""
+
+        # Shared synthetic tracking fixture for Tabs 4, 9, 10
+        df_trk = pd.DataFrame({
+            "frame": [0, 1, 0, 1], "particle": [0, 0, 0, 0], "unique_particle": ["0_0"] * 4,
+            "cell_id": [0] * 4, "spot_type": [0, 0, 1, 1],
+            "x": [62.0, 62.5, 62.2, 62.6], "y": [62.0, 62.5, 62.1, 62.4], "z": [0.0] * 4,
+            "time": [0.0, 1.0, 0.0, 1.0], "spot_int_ch_0": [500.0] * 4, "spot_int_ch_1": [400.0] * 4,
+            "is_colocalized_distance": [True] * 4,
+        })
+        win.df_tracking = df_trk
+        win.has_tracked = True
+        win.tracked_channels = [0, 1]
+        win.multi_channel_tracking_data = {0: df_trk[df_trk["spot_type"] == 0], 1: df_trk[df_trk["spot_type"] == 1]}
+
+        # Tab 4: Tracking zoom drag, right-dblclick ignored, left-dblclick reset (MOUSE-07)
+        win.tabs.setCurrentIndex(4)
+        win.canvas_tracking.draw()
+        qapp.processEvents()
+        drag_selector(win.ax_tracking, 10, 10, 90, 90)
+        assert win.tracking_zoom_roi == (10.0, 90.0, 10.0, 90.0)
+        fire_mouse(win.canvas_tracking, "button_press_event", win.ax_tracking, 50, 50, button=3, dblclick=True)
+        assert win.tracking_zoom_roi == (10.0, 90.0, 10.0, 90.0)
+        fire_mouse(win.canvas_tracking, "button_press_event", win.ax_tracking, 50, 50, button=1, dblclick=True)
+        assert win.tracking_zoom_roi is None
+
+        # Tab 9: Visual hover survives display_colocalization_results & pauses during Zoom (MOUSE-05)
+        win.tabs.setCurrentIndex(9)
+        mean_crop = rng.integers(100, 250, size=(33, 11, 2), dtype=np.uint8)
+        win.colocalization_results = {
+            "mean_crop_filtered": mean_crop, "crop_size": 11, "flag_vector": [True, False, True],
+            "ch1_index": 0, "ch2_index": 1, "colocalization_percentage": 66.7,
+        }
+        win.display_colocalization_plot()
+        qapp.processEvents()
+        ax_c = win.figure_colocalization.axes[0]
+        ys_nz, xs_nz = np.where(ax_c.images[0].get_array()[..., 0] > 0)
+        fire_mouse(win.canvas_colocalization, "motion_notify_event", ax_c, float(xs_nz[0]), float(ys_nz[0]), button=None)
+        assert win.ax_inset is not None and win.ax_inset in win.figure_colocalization.axes
+        win.display_colocalization_results(mean_crop, 11, [True, False, True], 0, 1)
+        ax_c2 = win.figure_colocalization.axes[0]
+        ys_nz2, xs_nz2 = np.where(ax_c2.images[0].get_array()[..., 0] > 0)
+        fire_mouse(win.canvas_colocalization, "motion_notify_event", ax_c2, float(xs_nz2[0]), float(ys_nz2[0]), button=None)
+        assert win.ax_inset is not None and win.ax_inset in win.figure_colocalization.axes
+        win.canvas_colocalization.callbacks.process("figure_leave_event", LocationEvent("figure_leave_event", win.canvas_colocalization, 0, 0))
+        assert win.ax_inset is None and win.rect_zoom is None
+        zb_col = [b for b in win.compact_canvas_toolbars["toolbar_colocalization"].tool_buttons if b.text() == "Zoom"][0]
+        zb_col.click(); qapp.processEvents()
+        fire_mouse(win.canvas_colocalization, "motion_notify_event", ax_c2, float(xs_nz2[0]), float(ys_nz2[0]), button=None)
+        assert win.ax_inset is None
+        zb_col.click(); qapp.processEvents()
+
+        # Tab 9: Distance zoom drag + left-dblclick reset
+        win.distance_coloc_results = {"channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0, "use_3d": False}
+        win.display_distance_colocalization()
+        win.canvas_dist_coloc.draw()
+        drag_selector(win.ax_dist_coloc, 10, 10, 90, 90)
+        assert win.dist_coloc_zoom_roi == (10.0, 90.0, 10.0, 90.0)
+        fire_mouse(win.canvas_dist_coloc, "button_press_event", win.ax_dist_coloc, 50, 50, button=1, dblclick=True)
+        assert win.dist_coloc_zoom_roi is None
+
+        # Tab 10: Visualization zoom drag, 3D subplot dblclick preserves zoom, main dblclick resets (MOUSE-07)
+        win.tabs.setCurrentIndex(10)
+        qapp.processEvents()
+        drag_selector(win.ax_tracking_vis_main, 20, 20, 80, 80)
+        assert win.tracking_vis_zoom_roi is not None
+        roi_vis = win.tracking_vis_zoom_roi
+        ax_3d = [a for a in win.figure_tracking_vis.axes if a.name == "3d"][0]
+        fire_mouse(win.canvas_tracking_vis, "button_press_event", ax_3d, 0.5, 0.5, button=1, dblclick=True)
+        assert win.tracking_vis_zoom_roi == roi_vis
+        fire_mouse(win.canvas_tracking_vis, "button_press_event", win.ax_tracking_vis_main, 50, 50, button=1, dblclick=True)
+        assert win.tracking_vis_zoom_roi is None
+
+        # Tab 11: Export checkbox click updates selection summary
+        win.tabs.setCurrentIndex(11)
+        qapp.processEvents()
+        first_cb = next(iter(win.export_items_map.values()))
+        before_chk = first_cb.isChecked()
+        before_summary = win.export_selection_summary.text()
+        first_cb.click(); qapp.processEvents()
+        assert first_cb.isChecked() != before_chk
+        assert win.export_selection_summary.text() != before_summary
+
+        # MOUSE-08: closeEvent cleans manual/edit/coloc mouse handlers and clears all 14 figures
+        win.close()
+        qapp.processEvents()
+        assert getattr(win, "cid_manual", None) is None
+        assert getattr(win, "_edit_cid_press", None) is None
+        assert getattr(win, "_edit_cid_release", None) is None
+        assert getattr(win, "_edit_cid_motion", None) is None
+        assert getattr(win, "_edit_cid_leave", None) is None
+        assert getattr(win, "cid_zoom_coloc", None) is None
+        assert getattr(win, "cid_leave_coloc", None) is None
+
+
 

@@ -283,7 +283,7 @@ def main():
         viz_dir / 'frame0_rgb.png',
         'Frame 0 RGB Composite (G=Ch0, R=Ch1, B=Ch2)'
     )
-    print(f"  Saved frame0_rgb.png")
+    print("  Saved frame0_rgb.png")
     
     # 3. Middle frame RGB
     mid_frame = image.shape[0] // 2
@@ -308,28 +308,28 @@ def main():
                  f'Cytosol Mask ({n_cells} cells)')
     save_mask_png(mask_nucleus, viz_dir / 'mask_nucleus.png', 
                  f'Nucleus Mask ({n_cells} cells)')
-    print(f"  Saved mask_cytosol.png, mask_nucleus.png")
+    print("  Saved mask_cytosol.png, mask_nucleus.png")
     
     # 6. Trajectories with mask overlay
     print("\nGenerating trajectory visualization...")
     save_trajectory_plot(df, viz_dir / 'trajectories.png', 
                         f'Particle Trajectories ({n_particles} particles)',
                         mask_cytosol)
-    print(f"  Saved trajectories.png")
+    print("  Saved trajectories.png")
     
     # 7. Compartment distribution
     print("\nGenerating statistics...")
     save_compartment_pie(df, viz_dir / 'compartment_distribution.png')
-    print(f"  Saved compartment_distribution.png")
+    print("  Saved compartment_distribution.png")
     
     # 8. Colocalization rates
     save_colocalization_bar(df, viz_dir / 'colocalization_rates.png')
-    print(f"  Saved colocalization_rates.png")
+    print("  Saved colocalization_rates.png")
     
     # 9. Per-cell stats (multi-cell only)
     if n_cells > 1:
         save_per_cell_stats(df, viz_dir / 'per_cell_stats.png')
-        print(f"  Saved per_cell_stats.png")
+        print("  Saved per_cell_stats.png")
     
     print(f"\n✅ All visualizations saved to: {viz_dir}")
     print("\nGenerated files:")

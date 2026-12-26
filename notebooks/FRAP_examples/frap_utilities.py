@@ -1421,11 +1421,21 @@ def save_video_as_avi(
 
         plt.subplots_adjust(left=0, right=1, top=1, bottom=0, wspace=0.02)
         buf = io.BytesIO()
-        plt.savefig(buf, format="png", dpi=dpi, facecolor="black", edgecolor="none")
-        plt.close(fig)
-        buf.seek(0)
-        frame = np.array(Image.open(buf))
-        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        try:
+            plt.savefig(buf, format="png", dpi=dpi, facecolor="black", edgecolor="none")
+            plt.close(fig)
+            buf.seek(0)
+            with Image.open(buf) as _im:
+                frame = np.array(_im)
+        finally:
+            plt.close(fig)
+            buf.close()
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        elif frame.ndim == 2:
+            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
         frame_images.append(frame)
 
     if not frame_images:
@@ -1442,12 +1452,13 @@ def save_video_as_avi(
     avi_path = Path(avi_name).with_suffix(".avi")
     fourcc = cv2.VideoWriter_fourcc(*"MJPG")
     writer = cv2.VideoWriter(str(avi_path), fourcc, float(fps), (w0, h0))
-    if not writer.isOpened():
-        raise RuntimeError("cv2.VideoWriter failed to open the output file.")
-
-    for fr in frame_images:
-        writer.write(fr)
-    writer.release()
+    try:
+        if not writer.isOpened():
+            raise RuntimeError("cv2.VideoWriter failed to open the output file.")
+        for fr in frame_images:
+            writer.write(fr)
+    finally:
+        writer.release()
 
     return avi_path
 

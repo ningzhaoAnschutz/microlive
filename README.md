@@ -140,6 +140,16 @@ pip install -e .
 microlive
 ```
 
+#### Running Tests
+
+```bash
+# Fast unit & GUI regression suite
+QT_QPA_PLATFORM=offscreen pytest -q
+
+# Synthetic simulation validation suite (9 checks)
+python simulations/tests/run_test.py
+```
+
 ---
 
 ### Troubleshooting Installation
@@ -217,6 +227,9 @@ microlive/
 │   ├── ml_spot_detection.py      # ML-based spot detection
 │   ├── gui/                      # GUI application
 │   │   ├── app.py                # Main GUI window
+│   │   ├── plots.py              # Correlation & colocalization plotting helpers
+│   │   ├── metadata.py           # Atomic Metadata report writer
+│   │   ├── styles.py             # Aurora palette, QSS stylesheet & icon cache
 │   │   └── main.py               # CLI entry point
 │   ├── utils/                    # Utility modules
 │   │   ├── device.py             # GPU detection
@@ -235,8 +248,7 @@ microlive/
 ├── docs/                         # Documentation
 │   ├── user_guide.md             # User manual
 │   ├── tutorial.md               # Step-by-step tutorials
-│   ├── api_reference.md          # API documentation
-│   └── FISH_parameters.md        # Local optional telomere PNA-FISH notes (gitignored)
+│   └── api_reference.md          # API documentation
 ├── modeling/                     # Research/development (not in pip package)
 ├── notebooks/                    # Example Jupyter notebooks
 ├── installation/                 # Environment files

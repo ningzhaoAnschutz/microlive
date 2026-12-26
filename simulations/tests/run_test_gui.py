@@ -144,7 +144,7 @@ def test_spot_count_per_cell(gui_dir: Path, gt_dir: Path) -> Dict:
     )
     
     if use_centroid_matching:
-        print(f"  Cell matching method: centroid-based")
+        print("  Cell matching method: centroid-based")
         print(f"  GUI cells: {len(gui_centroids)}, GT cells: {len(gt_centroids)}")
         print(f"  Matched cells: {len(cell_matches)}")
     else:
@@ -744,13 +744,13 @@ def test_is_colocalized_tracking(gui_dir: Path, gt_dir: Path) -> Dict:
     
     print(f"  Matched to GT: {matched}/{n_gui_particles}")
     print(f"  Agreement: {correct}/{matched} ({accuracy:.1%})")
-    print(f"")
-    print(f"  Confusion matrix:")
+    print("")
+    print("  Confusion matrix:")
     print(f"    True Positive  (GUI=T, GT=T): {true_positive}")
     print(f"    True Negative  (GUI=F, GT=F): {true_negative}")
     print(f"    False Positive (GUI=T, GT=F): {false_positive}")
     print(f"    False Negative (GUI=F, GT=T): {false_negative}")
-    print(f"")
+    print("")
     print(f"  Precision: {precision:.1%}")
     print(f"  Recall:    {recall:.1%}")
     print(f"  F1 Score:  {f1:.1%}")

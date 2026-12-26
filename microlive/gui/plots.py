@@ -1,6 +1,7 @@
 """Plotting helpers extracted from ``microlive.gui.app``."""
 
 import logging
+import weakref
 
 import matplotlib.colors as mcolors
 import numpy as np
@@ -36,7 +37,18 @@ def _percentile_ylim_bounds(values, min_pct, max_pct):
 
 class Plots:
     def __init__(self, gui):
-        self.gui = gui
+        if gui is None:
+            self._gui_ref = None
+        else:
+            try:
+                self._gui_ref = weakref.ref(gui)
+            except TypeError:
+                self._gui_ref = lambda: gui
+
+    @property
+    def gui(self):
+        """Return the owning GUI instance if still alive."""
+        return self._gui_ref() if self._gui_ref is not None else None
     def plot_matrix_pair_crops(self, mean_crop, crop_size=11, plot_name=None, save_plots=False, plot_title=None,
                             max_crops_to_display=None, flag_vector=None, selected_channels=(0, 1), number_columns=20,
                             spacer_size=2, figure=None, show_text_ds=False, crop_spacing=5, flag_color="red"):
@@ -78,7 +90,7 @@ class Plots:
         crop_spacing : int, default=5
             Spacing between crops in the grid layout.
         flag_color : str, default="red"
-            Color for flagging crops (currently hardcoded to red in implementation).
+            Color for flagging crops (any Matplotlib color specification).
         
         Returns
         -------
@@ -111,6 +123,13 @@ class Plots:
         canvas_height = num_rows * total_crop_height
         background_color = 0
         big_image = np.full((canvas_height, canvas_width, 3), background_color, dtype=np.uint8)
+        spacer = np.full((crop_size, spacer_size), 255, dtype=np.uint8)
+        target_size = (single_crop_width, single_crop_height)
+        flag_rgb = (
+            (np.array(mcolors.to_rgb(flag_color)) * 255).astype(np.uint8)
+            if flag_vector is not None
+            else None
+        )
         idx = 0
         for row in range(num_rows):
             for col in range(number_columns):
@@ -130,9 +149,6 @@ class Plots:
                             combined_img_list.append(norm_channel_img)
                         else:
                             combined_img_list.append(np.zeros_like(crop_img[:, :, 0], dtype=np.uint8))
-                    spacer_value = 255
-                    spacer_shape = (crop_size, spacer_size)
-                    spacer = np.full(spacer_shape, spacer_value, dtype=np.uint8)
                     # Dynamically concatenate images with spacers
                     if len(combined_img_list) > 1:
                         combined_parts = []
@@ -146,11 +162,10 @@ class Plots:
                     else:
                         # Should not happen given logic above, but safe fallback
                         combined_img = np.zeros((crop_size, crop_size), dtype=np.uint8)
-                    target_size = (single_crop_width, single_crop_height)
-                    combined_img = resize_image_to_target(combined_img, target_size)
+                    if combined_img.shape != (single_crop_height, single_crop_width):
+                        combined_img = resize_image_to_target(combined_img, target_size)
                     combined_img_rgb = np.stack([combined_img, combined_img, combined_img], axis=-1)
-                    if flag_vector is not None and flag_vector[idx]:
-                        flag_rgb = (np.array(mcolors.to_rgb(flag_color)) * 255).astype(np.uint8)
+                    if flag_rgb is not None and flag_vector[idx]:
                         combined_img_rgb[0:2, :, :] = flag_rgb
                     start_y = row * total_crop_height + crop_spacing
                     end_y = start_y + single_crop_height
@@ -461,29 +476,30 @@ class Plots:
                 ax.autoscale()
         else:
             ax.autoscale()
-        # Safely retrieve axis limits for positioning the τₘₐₓ label
-        x_limits = ax.get_xlim()
-        if isinstance(x_limits, (tuple, list)) and len(x_limits) >= 2:
-            delta_x = x_limits[1] - x_limits[0]
-        else:
-            delta_x = max_lag
-        x_position = max_lag + 0.05 * delta_x
-        y_limits = ax.get_ylim()
-        if isinstance(y_limits, (tuple, list)) and len(y_limits) >= 2:
-            delta_y = y_limits[1] - y_limits[0]
-        else:
-            delta_y = max_value
-        y_position = max_value - 0.1 * delta_y
-        # Clamp text inside the visible plot region
-        x_position = min(
-            max(x_position, x_limits[0] + 0.05 * delta_x),
-            x_limits[1] - 0.05 * delta_x
-        )
-        y_position = min(
-            max(y_position, y_limits[0] + 0.05 * delta_y),
-            y_limits[1] - 0.05 * delta_y
-        )
-        ax.text(x_position, y_position, s=text, color='black', bbox=props, fontsize=10)
+        if text and np.isfinite(max_lag) and np.isfinite(max_value):
+            # Safely retrieve axis limits for positioning the τₘₐₓ label
+            x_limits = ax.get_xlim()
+            if isinstance(x_limits, (tuple, list)) and len(x_limits) >= 2:
+                delta_x = x_limits[1] - x_limits[0]
+            else:
+                delta_x = max_lag
+            x_position = max_lag + 0.05 * delta_x
+            y_limits = ax.get_ylim()
+            if isinstance(y_limits, (tuple, list)) and len(y_limits) >= 2:
+                delta_y = y_limits[1] - y_limits[0]
+            else:
+                delta_y = max_value
+            y_position = max_value - 0.1 * delta_y
+            # Clamp text inside the visible plot region
+            x_position = min(
+                max(x_position, x_limits[0] + 0.05 * delta_x),
+                x_limits[1] - 0.05 * delta_x
+            )
+            y_position = min(
+                max(y_position, y_limits[0] + 0.05 * delta_y),
+                y_limits[1] - 0.05 * delta_y
+            )
+            ax.text(x_position, y_position, s=text, color='black', bbox=props, fontsize=10)
         ax.set_xlabel(r"$\tau$ (s)")
         if normalize_plot_with_g0:
             ax.set_ylabel(r"$G(\tau)/G(0)$")

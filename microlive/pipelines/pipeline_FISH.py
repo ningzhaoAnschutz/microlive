@@ -491,9 +491,9 @@ def drop_labels_and_relabel(masks, labels_to_drop):
     old_labels = sorted(int(v) for v in np.unique(primary) if v != 0)
     mapping = {old: new for new, old in enumerate(old_labels, start=1)}
 
-    # O(N) palette lookup: build a mapping array so relabeling is a single
-    # advanced-index operation instead of one boolean-mask per label.
-    max_label = int(np.max(primary))
+    # O(N) palette lookup: build a mapping array covering ALL masks (so secondary
+    # masks with labels > max(primary) map cleanly to 0 instead of IndexError).
+    max_label = max((int(np.max(m)) for m in cleaned if m is not None and m.size > 0), default=0)
     palette = np.zeros(max_label + 1, dtype=primary.dtype)
     for old, new in mapping.items():
         palette[old] = new
@@ -1351,8 +1351,8 @@ def render_all_cells_gallery(
 
     Layout: 3 cell-pairs per row.  Each pair occupies two subplot columns
     (original on the left, detection on the right), giving 6 subplot columns
-    per row.  Pages are capped at ``cells_per_page`` cells (default 12 =
-    4 rows x 3 pairs) so that each page fits comfortably on A4.
+    per row.  Pages are capped at ``cells_per_page`` cells (default 24 =
+    8 rows x 3 pairs) so that each page fits comfortably on A4.
 
     Output files are named ``gallery_page_1.png``, ``gallery_page_2.png``,
     etc. in the directory of *save_path*.
@@ -1368,7 +1368,7 @@ def render_all_cells_gallery(
         crop_mode: 'max_proj' or 'z_slice'.
         num_columns: *ignored* (kept for backward compatibility).
         pixel_size_um: pixel size in micrometers for scale bar.
-        cells_per_page: max cells per page. Defaults to 12 (4 rows x 3).
+        cells_per_page: max cells per page. Defaults to 24 (8 rows x 3 pairs).
     """
     PAIRS_PER_ROW = 3          # 3 cell-pairs per row
     SUBPLOT_COLS = PAIRS_PER_ROW * 2  # 6 subplot columns (orig + det)
@@ -1384,7 +1384,7 @@ def render_all_cells_gallery(
         return
 
     if cells_per_page is None:
-        cells_per_page = ROWS_PER_PAGE * PAIRS_PER_ROW  # 12
+        cells_per_page = ROWS_PER_PAGE * PAIRS_PER_ROW  # 24
 
     display_ch = channels_spots[0]
     save_dir = Path(save_path).parent
@@ -2128,19 +2128,19 @@ def pipeline_multicell_spot_detection(
             list_names = [list_names[i] for i in keep]
             list_voxels_per_image = [list_voxels_per_image[i] for i in keep]
 
-        # --- Validate channel indices ---
-        if list_images:
-            n_channels = list_images[0].shape[-1]
+        # --- Validate channel indices across every image in the batch ---
+        for img, img_name in zip(list_images, list_names):
+            n_channels = img.shape[-1]
             for ch in channels_spots:
                 if not 0 <= ch < n_channels:
                     raise ValueError(
-                        f"channels_spots contains {ch}, but image has {n_channels} channels."
+                        f"channels_spots contains {ch}, but image '{img_name}' has {n_channels} channels."
                     )
             for label, ch in [('channel_cytosol', channel_cytosol),
                               ('channel_nucleus', channel_nucleus)]:
                 if ch is not None and not 0 <= ch < n_channels:
                     raise ValueError(
-                        f"{label}={ch} is out of range for image with {n_channels} channels."
+                        f"{label}={ch} is out of range for image '{img_name}' with {n_channels} channels."
                     )
 
         # --- Iterate ---
@@ -2310,7 +2310,7 @@ def pipeline_multicell_spot_detection(
                     # Build PDF extra pages: raw channels first, then gallery pages
                     # (segmentation and FOV overview are excluded from PDF)
                     image_extra_pages.append(('Raw channels', tmp_image_dir / 'raw_channels.png'))
-                    # Gallery pages: each page contains up to 4 cell-rows
+                    # Gallery pages: each page contains up to 8 cell-rows (24 cells)
                     gallery_pages = sorted(
                         tmp_image_dir.glob('gallery_page_*.png'),
                         key=lambda p: int(m.group(1)) if (m := re.search(r'(\d+)$', p.stem)) else 0,

@@ -2,9 +2,11 @@
 
 import datetime
 import getpass
+import logging
 import os
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -25,8 +27,15 @@ class Metadata:
         tmp_path = None
         try:
             target_path = Path(self.file_path)
-            tmp_path = target_path.with_name(f".{target_path.name}.tmp")
-            with open(tmp_path, 'w', encoding='utf-8') as fd:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=target_path.parent,
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fd:
+                tmp_path = Path(fd.name)
                 # Helper functions
                 def write_section(title):
                     fd.write(f'\n{separator}\n')
@@ -64,7 +73,8 @@ class Metadata:
                 # General Information
                 write_section('General Information')
                 write_attr('Data Folder Path', 'data_folder_path')
-                write_value('Number of Images', len(self.list_images) if self.list_images else 0)
+                n_images = len(self.list_images) if self.list_images else (len(self.list_names) if getattr(self, 'list_names', None) else 0)
+                write_value('Number of Images', n_images)
                 write_attr('Image Names', 'list_names')
                 write_attr('Time Intervals', 'list_time_intervals')
                 
@@ -566,5 +576,5 @@ class Metadata:
                     tmp_path.unlink()
                 except OSError:
                     pass
-            print(f"Error writing metadata: {e}")
+            logging.error("Error writing metadata: %s", e)
             return False

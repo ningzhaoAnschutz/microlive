@@ -951,3 +951,146 @@ def test_frap_segment_image_forwards_max_size_fraction():
         )
     assert len(seen_msf) >= 2
     assert all(v == pytest.approx(1.0) for v in seen_msf)
+
+
+def test_whole_repo_audit_pipeline_regressions(tmp_path):
+    """Regression coverage for whole-repo audit fixes across pipelines and helper scripts."""
+    import warnings
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    from PIL import Image
+    from microlive.pipelines import pipeline_FISH, pipeline_folding_efficiency
+
+    # 1. pipeline_FISH.drop_labels_and_relabel handles secondary mask labels > max(primary)
+    m_cyto = np.zeros((16, 16), dtype=np.uint16)
+    m_cyto[2:6, 2:6] = 2
+    m_nuc = np.zeros((16, 16), dtype=np.uint16)
+    m_nuc[3:5, 3:5] = 2
+    m_nuc[10:12, 10:12] = 9  # label > max(m_cyto)
+    out_cyto, out_nuc = pipeline_FISH.drop_labels_and_relabel([m_cyto, m_nuc], set())
+    assert int(out_cyto.max()) == 1
+    assert np.all(out_nuc[10:12, 10:12] == 0)
+    assert np.all(out_nuc[3:5, 3:5] == 1)
+
+    # 2. pipeline_FRAP.plot_frap_quantification handles short post-bleach trace and zero/NaN nucleus
+    t_vals = np.arange(5, dtype=float)
+    arr = np.ones(5, dtype=float)
+    zero_arr = np.zeros(5, dtype=float)
+    pipeline_FRAP.plot_frap_quantification(
+        t_vals, arr, arr, zero_arr, zero_arr, zero_arr, frap_time=2, save_plot=False, show_plot=False
+    )
+
+    # 3. pipeline_FRAP._compute_r_squared_and_plot_frap returns NaN on constant intensity
+    r2_s, r2_d = pipeline_FRAP._compute_r_squared_and_plot_frap(
+        np.array([0.0, 1.0]), np.array([1.0, 1.0]),
+        np.array([2.0, 3.0, 4.0]), np.array([1.0, 1.0, 1.0]),
+        lambda t, *p: np.ones_like(t), lambda t, *p: np.ones_like(t),
+        [1.0], [1.0], True, True, 1.0, 1.0, 2.0,
+        save_plot=False, show_plot=False,
+    )
+    assert np.isnan(r2_s) and np.isnan(r2_d)
+
+    # 4. pipeline_FRAP.plot_t_half_values emits zero MatplotlibDeprecationWarning (uses tick_labels)
+    df_fit = pd.DataFrame({
+        "r_2_single": [0.95, 0.90],
+        "t_half_single": [10.0, 12.0],
+        "t_half_double_1st_process": [5.0, 6.0],
+        "t_half_double_2nd_process": [20.0, 22.0],
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pipeline_FRAP.plot_t_half_values(df_fit, save_plot=False, show_plot=False)
+    dep_msgs = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert not any("labels" in m and "tick_labels" in m for m in dep_msgs)
+
+    # 5. pipeline_folding_efficiency converts RGBA PNGs to RGB before JPEG encoding (low_quality_pdf=True)
+    if pipeline_folding_efficiency.FPDF is not None:
+        fold_dir = tmp_path / "fold_test"
+        fold_res = fold_dir / "results_folding" / "results_sample_cell_id_0"
+        fold_res.mkdir(parents=True)
+        fold_sum = fold_dir / "summary"
+        import tifffile as _tif
+        mask_arr = np.zeros((32, 32), dtype=np.uint8)
+        mask_arr[6:26, 6:26] = 1
+        _tif.imwrite(str(fold_res / "mask_sample_image_0.tif"), mask_arr)
+        syn_fold_img = np.random.default_rng(1).integers(10, 80, size=(2, 2, 32, 32, 2), dtype=np.uint16)
+        with patch.object(
+            pipeline_folding_efficiency.mi.Utilities,
+            "calculate_threshold_for_spot_detection",
+            return_value=[1.0],
+        ):
+            pipeline_folding_efficiency.pipeline_folding_efficiency(
+                original_lif_name="sample",
+                list_images=[syn_fold_img],
+                list_images_names=["scene_0"],
+                data_folder_path=fold_dir / "sample.lif",
+                current_dir=fold_dir,
+                list_psfs=[2, 5],
+                list_voxels=[300, 130],
+                max_spots_for_threshold=100,
+                MIN_INTENSITY_FOR_BACKGROUND=1e9,  # force low-quality RGBA PDF branch
+                MIN_SPOTS_FOR_BACKGROUND=5,
+                use_max_tem_projection_for_plotting=False,
+                channel_for_tracking=0,
+                channel_folding=1,
+                channel_names=["ch0", "ch1"],
+                crop_size=11,
+                max_crops_to_display=10,
+                results_folder_summary=fold_sum,
+                SNR_SELECTION_FOR_CHANNEL_0=2.0,
+                SNR_SELECTION_FOR_CHANNEL_1=2.0,
+                selected_time_point=None,
+                voxel_z_nm=300,
+                channels_cytosol=[0],
+                channels_nucleus=[],
+                PLOT_FILTERED_IMAGES=False,
+                SPOT_SIZE_PX=5,
+                MEMORY=1,
+                MIN_LEN_TRAJECTORY=2,
+                low_quality_pdf=True,
+                maximum_spots_cluster=4,
+                ml_threshold=0.5,
+                use_ml_for_spot_clasification=False,
+                pixel_xy_um=0.13,
+                show_plot=False,
+            )
+        pdf_out = fold_sum / "results_quantification_sample.pdf"
+        assert pdf_out.exists() and pdf_out.stat().st_size > 0
+    else:
+        rgba_png = tmp_path / "rgba_sample.png"
+        Image.new("RGBA", (32, 32), (10, 20, 30, 255)).save(rgba_png, "PNG")
+        jpg_out = tmp_path / "rgb_sample.jpg"
+        with Image.open(rgba_png) as img:
+            img.convert("RGB").save(jpg_out, "JPEG", quality=85)
+        assert jpg_out.exists() and jpg_out.stat().st_size > 0
+
+    # 6. export_lif_data.export_avi streams valid AVI and releases writer cleanly
+    import importlib.util
+    exp_path = Path(__file__).resolve().parents[1] / "notebooks" / "export_data" / "export_lif_data.py"
+    spec = importlib.util.spec_from_file_location("export_lif_data_test", exp_path)
+    exp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exp_mod)
+    avi_out = tmp_path / "stream_test.avi"
+    syn_stack = np.random.default_rng(0).integers(0, 200, size=(3, 1, 32, 32, 1), dtype=np.uint8)
+    exp_mod.export_avi(syn_stack, avi_out, fps=5, dpi=32)
+    assert avi_out.exists() and avi_out.stat().st_size > 0
+
+    # 7. frap_utilities.save_video_as_avi closes PIL buffer and VideoWriter cleanly
+    fu_path = Path(__file__).resolve().parents[1] / "notebooks" / "FRAP_examples" / "frap_utilities.py"
+    fu_spec = importlib.util.spec_from_file_location("frap_utilities_test", fu_path)
+    fu_mod = importlib.util.module_from_spec(fu_spec)
+    fu_spec.loader.exec_module(fu_mod)
+    fu_avi = tmp_path / "frap_stream_test"
+    fu_out = fu_mod.save_video_as_avi(
+        syn_stack,
+        avi_name=fu_avi,
+        frame_values=np.array([0.0, 1.0, 2.0]),
+        masks_TXY=np.ones((3, 32, 32), dtype=np.uint8),
+        fps=5,
+        dpi=32,
+        scalebar_size=0,
+    )
+    assert Path(fu_out).exists() and Path(fu_out).stat().st_size > 0
+    assert len(plt.get_fignums()) == 0
