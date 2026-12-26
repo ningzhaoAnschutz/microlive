@@ -142,15 +142,17 @@ def _configure_windows_high_dpi_scaling():
         )
 
 
-def _aurora_font_size(size):
-    """Return a DPI-aware Aurora font size without changing other platforms."""
-    unit = "pt" if sys.platform == "win32" else "px"
-    return f"{size}{unit}"
-
-
-def _aurora_metric(default, windows):
-    """Use roomier logical geometry for Aurora's Windows-only compact UI."""
-    return windows if sys.platform == "win32" else default
+from microlive.gui.metadata import Metadata
+from microlive.gui.plots import Plots, _percentile_ylim_bounds
+from microlive.gui.styles import (
+    _AURORA_QSS_ICON_CACHE,
+    _aurora_font_size,
+    _aurora_metric,
+    _ensure_aurora_qss_icons,
+    build_aurora_palette,
+    build_aurora_stylesheet,
+    build_export_workspace_stylesheet,
+)
 
 
 # =============================================================================
@@ -296,1019 +298,6 @@ def configure_logging_and_styles():
     logging.getLogger('vispy').addFilter(filter_instance)
 
 
-class Plots:
-    def __init__(self, gui):
-        self.gui = gui
-    def plot_matrix_pair_crops(self, mean_crop, crop_size=11, plot_name=None, save_plots=False, plot_title=None,
-                            max_crops_to_display=None, flag_vector=None, selected_channels=(0, 1), number_columns=20,
-                            spacer_size=2, figure=None, show_text_ds=False, crop_spacing=5, flag_color="red"):
-        """
-        Plot pairs of image crops from different channels side by side in a grid layout.
-        
-        Creates a visualization where each crop shows two selected channels concatenated 
-        horizontally with a spacer between them. Crops are arranged in a grid format
-        and can be flagged with colored borders.
-        
-        Parameters
-        ----------
-        mean_crop : numpy.ndarray
-            3D array of shape (height, width, channels) containing the crop data.
-            Height should be divisible by crop_size to determine number of particles.
-        crop_size : int, default=11
-            Size of each individual crop in pixels (assumes square crops).
-        plot_name : str, optional
-            Name for the plot (not currently used in implementation).
-        save_plots : bool, default=False
-            Whether to save the plots (not currently used in implementation).
-        plot_title : str, optional
-            Title for the plot (not currently used in implementation).
-        max_crops_to_display : int, optional
-            Maximum number of crops to display. If None, displays all available crops.
-        flag_vector : array-like, optional
-            Boolean array indicating which crops to flag with colored borders.
-            Must have same length as number of crops.
-        selected_channels : tuple, default=(0, 1)
-            Tuple of two channel indices to display side by side.
-        number_columns : int, default=20
-            Number of columns in the grid layout.
-        spacer_size : int, default=2
-            Width of the white spacer between the two channels in each crop pair.
-        figure : matplotlib.figure.Figure, optional
-            Existing figure to use for plotting. If None, creates a new Figure.
-        show_text_ds : bool, default=False
-            Whether to show text (not currently used in implementation).
-        crop_spacing : int, default=5
-            Spacing between crops in the grid layout.
-        flag_color : str, default="red"
-            Color for flagging crops (currently hardcoded to red in implementation).
-        
-        Returns
-        -------
-        None
-            Modifies the provided figure or creates a new one with the crop visualization.
-        
-        Notes
-        -----
-        - Each channel is individually normalized to 0-255 range for display
-        - Flagged crops get a red border on the top 2 rows of pixels
-        - The function assumes the input mean_crop has particles stacked vertically
-        - Images are resized using LANCZOS interpolation for better quality
-        """
-        def resize_image_to_target(image, target_size):
-            image_pil = Image.fromarray(image)
-            image_pil = image_pil.resize(target_size, Image.LANCZOS)
-            return np.array(image_pil)
-
-        number_color_channels = mean_crop.shape[-1]
-        num_particles = mean_crop.shape[0] // crop_size
-        if max_crops_to_display is None:
-            max_crops_to_display = num_particles
-        num_crops = min(num_particles, max_crops_to_display)
-        num_rows = int(np.ceil(num_crops / number_columns))
-        single_crop_width = crop_size * 2 + spacer_size
-        single_crop_height = crop_size
-        total_crop_width = single_crop_width + crop_spacing * 2
-        total_crop_height = single_crop_height + crop_spacing * 2
-        canvas_width = number_columns * total_crop_width
-        canvas_height = num_rows * total_crop_height
-        background_color = 0
-        big_image = np.full((canvas_height, canvas_width, 3), background_color, dtype=np.uint8)
-        idx = 0
-        for row in range(num_rows):
-            for col in range(number_columns):
-                if idx < num_crops:
-                    crop_img = mean_crop[idx * crop_size: (idx + 1) * crop_size, :, :]
-                    combined_img_list = []
-                    for ch in selected_channels:
-                        if ch < number_color_channels:
-                            channel_img = crop_img[:, :, ch]
-                            ch_min = np.nanmin(channel_img)
-                            ch_max = np.nanmax(channel_img)
-                            ch_range = ch_max - ch_min
-                            if ch_range > 0:
-                                norm_channel_img = ((channel_img - ch_min) / ch_range * 255).astype(np.uint8)
-                            else:
-                                norm_channel_img = np.zeros_like(channel_img, dtype=np.uint8)
-                            combined_img_list.append(norm_channel_img)
-                        else:
-                            combined_img_list.append(np.zeros_like(crop_img[:, :, 0], dtype=np.uint8))
-                    spacer_value = 255
-                    spacer_shape = (crop_size, spacer_size)
-                    spacer = np.full(spacer_shape, spacer_value, dtype=np.uint8)
-                    # Dynamically concatenate images with spacers
-                    if len(combined_img_list) > 1:
-                        combined_parts = []
-                        for i, img in enumerate(combined_img_list):
-                            combined_parts.append(img)
-                            if i < len(combined_img_list) - 1:
-                                combined_parts.append(spacer)
-                        combined_img = np.concatenate(combined_parts, axis=1)
-                    elif len(combined_img_list) == 1:
-                        combined_img = combined_img_list[0]
-                    else:
-                        # Should not happen given logic above, but safe fallback
-                        combined_img = np.zeros((crop_size, crop_size), dtype=np.uint8)
-                    target_size = (single_crop_width, single_crop_height)
-                    combined_img = resize_image_to_target(combined_img, target_size)
-                    combined_img_rgb = np.stack([combined_img, combined_img, combined_img], axis=-1)
-                    if flag_vector is not None and flag_vector[idx]:
-                        flag_rgb = (np.array(mcolors.to_rgb(flag_color)) * 255).astype(np.uint8)
-                        combined_img_rgb[0:2, :, :] = flag_rgb
-                    start_y = row * total_crop_height + crop_spacing
-                    end_y = start_y + single_crop_height
-                    start_x = col * total_crop_width + crop_spacing
-                    end_x = start_x + single_crop_width
-                    big_image[start_y:end_y, start_x:end_x, :] = combined_img_rgb
-                idx += 1
-        if figure is None:
-            fig = Figure()
-        else:
-            fig = figure
-            fig.clear()
-        
-        # Add subplot with no padding to maximize image display area
-        ax = fig.add_subplot(111)
-        ax.imshow(big_image)
-        ax.axis('off')
-        
-        # Full-bleed layout - remove all padding to fill available space
-        fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
-        fig.patch.set_facecolor('black')
-
-
-    def plot_autocorrelation(self, mean_correlation, error_correlation, lags, correlations_array=None,
-                            time_interval_between_frames_in_seconds=1, channel_label=0,
-                            index_max_lag_for_fit=None, start_lag=0, line_color='blue',
-                            plot_title=None, fit_type='linear', de_correlation_threshold=0.05,
-                            normalize_plot_with_g0=False, axes=None, max_lag_index=None, plot_individual_trajectories=False,
-                            y_min_percentile=None, y_max_percentile=None, verbose=False, label_prefix=None):
-        """Plot autocorrelation with optional linear or exponential decay fit."""
-        
-        def single_exponential_decay(tau, A, tau_c, C):
-            return A * np.exp(-tau / tau_c) + C
-        if axes is None:
-            fig = Figure(figsize=(6, 4))
-            ax = fig.add_subplot(111)
-        else:
-            ax = axes
-        start_lag = int(start_lag)
-        norm_val = mean_correlation[start_lag] if len(mean_correlation) > start_lag else np.nan
-        if normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0:
-            normalized_correlation = mean_correlation / norm_val
-            err_to_plot = error_correlation / abs(norm_val)
-        else:
-            normalized_correlation = mean_correlation
-            err_to_plot = error_correlation
-        mean_label = f"{label_prefix} Mean" if label_prefix else "Mean"
-        ax.plot(lags[start_lag:], normalized_correlation[start_lag:], 'o-', color=line_color, linewidth=2, label=mean_label, alpha=0.5)
-        ax.fill_between(lags[start_lag:],
-                        normalized_correlation[start_lag:] - err_to_plot[start_lag:],
-                        normalized_correlation[start_lag:] + err_to_plot[start_lag:],
-                        color=line_color, alpha=0.1)
-        # plotting individual trajectories.
-        if plot_individual_trajectories and correlations_array is not None:
-            ind_scale = norm_val if (normalize_plot_with_g0 and np.isfinite(norm_val) and norm_val != 0) else 1.0
-            for i in range(correlations_array.shape[0]):
-                ax.plot(lags[start_lag:], correlations_array[i][start_lag:] / ind_scale, '-', color='cyan', linewidth=1, alpha=0.5)
-        if fit_type == 'linear':
-            decorrelation_successful = False
-            if index_max_lag_for_fit is None:
-                index_max_lag_for_fit = normalized_correlation.shape[0]
-            else:
-                index_max_lag_for_fit = int(index_max_lag_for_fit)
-            de_correlation_threshold_value = None
-            try:
-                thresh_idx = min(
-                    max(start_lag, index_max_lag_for_fit + start_lag),
-                    normalized_correlation.shape[0] - 1,
-                )
-                de_correlation_threshold_value = normalized_correlation[thresh_idx]
-                decorrelation_successful = True
-                logging.debug(f"Decorrelation threshold value: {de_correlation_threshold_value}")
-            except Exception as e:
-                logging.debug(f"Could not find the decorrelation point automatically: {e}")
-                decorrelation_successful = False
-
-            if decorrelation_successful:
-                lags_arr = np.asarray(lags, dtype=float)
-                autocorrelations = np.asarray(normalized_correlation[start_lag:], dtype=float)
-                start_lag_time = float(lags_arr[start_lag])
-                fit_stop = min(
-                    len(lags_arr),
-                    len(normalized_correlation),
-                    start_lag + max(0, index_max_lag_for_fit),
-                )
-                n_rel = max(0, fit_stop - start_lag)
-                selected_lags = lags_arr[start_lag + 1:start_lag + n_rel]
-                selected_autocorrelations = autocorrelations[1:n_rel]
-                finite_mask = np.isfinite(selected_lags) & np.isfinite(selected_autocorrelations)
-                selected_lags = selected_lags[finite_mask]
-                selected_autocorrelations = selected_autocorrelations[finite_mask]
-
-                if selected_lags.size >= 2 and np.ptp(selected_lags) > 0:
-                    try:
-                        slope, intercept, _, _, _ = linregress(selected_lags, selected_autocorrelations)
-                        if np.isfinite(slope) and np.isfinite(intercept) and slope < 0:
-                            dwell_time = float(-intercept / slope)
-                            first_fit_lag = float(selected_lags[0])
-                            if np.isfinite(dwell_time) and dwell_time > first_fit_lag:
-                                proj_lags = np.array([start_lag_time, dwell_time], dtype=float)
-                                proj_vals = np.array(
-                                    [slope * start_lag_time + intercept, 0.0],
-                                    dtype=float,
-                                )
-                                if label_prefix:
-                                    fit_label = f'{label_prefix} Fit (Dwell={dwell_time:.1f}s)'
-                                    ax.plot(proj_lags, proj_vals, 'r-', label=fit_label)
-                                else:
-                                    ax.plot(proj_lags, proj_vals, 'r-', label='Linear Fit')
-                                    base_amp = (
-                                        autocorrelations[0]
-                                        if (autocorrelations.size > 0 and np.isfinite(autocorrelations[0]))
-                                        else np.nanmax(selected_autocorrelations)
-                                    )
-                                    max_value = float(base_amp) * 0.8
-                                    if np.isfinite(max_value):
-                                        fit_end_idx = min(
-                                            len(lags_arr) - 1,
-                                            max(start_lag, start_lag + index_max_lag_for_fit),
-                                        )
-                                        text_x = 0.5 * (start_lag_time + float(lags_arr[fit_end_idx]))
-                                        text_str = f"Dwell Time: {dwell_time:.1f} s"
-                                        props = dict(boxstyle='round', facecolor='white', alpha=0.9)
-                                        ax.text(text_x, max_value, s=text_str, color='black', bbox=props, fontsize=9)
-                            else:
-                                logging.debug(
-                                    f"Skipping linear dwell-time projection: dwell_time={dwell_time} <= first_fit_lag={first_fit_lag}"
-                                )
-                        else:
-                            logging.debug(
-                                f"Skipping linear dwell-time fit: non-decaying slope={slope}, intercept={intercept}"
-                            )
-                    except Exception as e:
-                        logging.error(f"Error in linear fit: {e}")
-                else:
-                    logging.debug("Skipping linear dwell-time fit: fewer than 2 finite lag points.")
-            if de_correlation_threshold_value is not None and np.isfinite(de_correlation_threshold_value):
-                ax.axhline(y=de_correlation_threshold_value, color='r', linestyle='--', linewidth=1, label='Decor. Threshold')
-            if plot_title is None:
-                plot_title = f'Linear Fit (Signal {channel_label})'
-            ax.set_title(plot_title, fontsize=10)
-        elif fit_type == 'exponential':
-            if index_max_lag_for_fit is not None:
-                G_tau = normalized_correlation[start_lag:index_max_lag_for_fit]
-                taus = lags[start_lag:index_max_lag_for_fit]
-            else:
-                G_tau = normalized_correlation[start_lag:]
-                taus = lags[start_lag:]
-            finite_mask = np.isfinite(G_tau) & np.isfinite(taus)
-            G_tau = G_tau[finite_mask]
-            taus = taus[finite_mask]
-            if len(G_tau) < 3:
-                logging.debug("Skipping exponential dwell-time fit: fewer than 3 finite lag points.")
-                ax.axhline(y=de_correlation_threshold, color='r', linestyle='--', linewidth=1)
-            else:
-                tail_length = max(1, len(G_tau) // 10)
-                C_guess = np.mean(G_tau[-tail_length:])
-                G0 = G_tau[0]
-                A_guess = G0 - C_guess
-                target_value = C_guess + A_guess / np.e
-                idx_tau_c = np.argmin(np.abs(G_tau - target_value))
-                tau_c_guess = 0.5 * taus[-1] if idx_tau_c == 0 else taus[idx_tau_c]
-                initial_guess = [A_guess, tau_c_guess, C_guess]
-                try:
-                    params, _ = curve_fit(single_exponential_decay, taus, G_tau, p0=initial_guess)
-                    A_fitted, tau_c_fitted, C_fitted = params
-                    G_fitted = single_exponential_decay(taus, *params)
-                    G0_fitted = single_exponential_decay(0, A_fitted, tau_c_fitted, C_fitted)
-                    if verbose:
-                        logging.info(f"Fitted G(0): {G0_fitted}")
-                    threshold_value = de_correlation_threshold
-                    dw_hits = np.where(G_fitted < threshold_value)[0]
-                    if dw_hits.size > 0:
-                        dw_index = dw_hits[0]
-                        dwell_time = taus[dw_index]
-                        ax.plot(taus, G_fitted, color='r', linestyle='-',
-                                label=f'Fit: tau_c={tau_c_fitted:.1f}, Decorr={dwell_time:.1f}')
-                        ax.plot(dwell_time, G_fitted[dw_index], 'ro', markersize=10)
-                        ax.axhline(y=G_fitted[dw_index], color='r', linestyle='--', linewidth=1)
-                        if plot_title is None:
-                            plot_title = f'Exponential Fit (Signal {channel_label})'
-                        ax.set_title(plot_title, fontsize=10)
-                    else:
-                        if verbose:
-                            logging.warning("Could not find a time where G(τ) falls below threshold.")
-                        ax.axhline(y=threshold_value, color='r', linestyle='--', linewidth=1)
-                except Exception as exc:
-                    logging.debug(f"Exponential fit failed: {exc}")
-                    ax.axhline(y=de_correlation_threshold, color='r', linestyle='--', linewidth=1)
-        ax.set_xlabel(r"$\tau$ (s)")
-        if normalize_plot_with_g0:
-            ax.set_ylabel(r"$G(\tau)/G(0)$")
-        else:
-            ax.set_ylabel(r"$G(\tau)$")
-        ax.grid(True)
-        if max_lag_index is not None:
-            max_lag_index = int(max_lag_index)
-            if max_lag_index >= len(lags):
-                max_lag_index = len(lags) - 1
-                if verbose:
-                    logging.warning('max_lag_index is out of range. Setting it to the last index')
-            left_lim = max(0.0, float(lags[start_lag]))
-            right_lim = float(lags[max_lag_index])
-            if right_lim > left_lim:
-                ax.set_xlim(left_lim, right_lim)
-        if y_min_percentile is None:
-            y_min_percentile = 0.1
-        if y_max_percentile is None:
-            y_max_percentile = 99.9
-
-        valid_data = normalized_correlation[start_lag:]
-        if valid_data.size > 0:
-            computed_y_min = np.nanpercentile(valid_data, y_min_percentile)
-            computed_y_max = np.nanpercentile(valid_data, y_max_percentile)
-            # leave some room for computed_y_max value, use 20% more than the maximum
-            computed_y_max += 0.2 * abs(computed_y_max) if computed_y_max != 0 else 0.1
-            
-            if not (np.isfinite(computed_y_min) and np.isfinite(computed_y_max)):
-                ax.relim()            
-                ax.autoscale_view()   
-            else:
-                ax.set_ylim(computed_y_min, computed_y_max)
-        else:
-            ax.relim()
-            ax.autoscale_view()
-        if axes is None:
-            fig.tight_layout()
-
-
-    def plot_crosscorrelation(self, mean_correlation, error_correlation, lags,
-                            line_color='blue', plot_title=None,
-                            normalize_plot_with_g0=True, axes=None,
-                            max_lag_index=None, y_min_percentile=None, y_max_percentile=None):
-        """Plot cross-correlation with smoothed overlay and tau_max annotation."""
-        if axes is None:
-            fig = Figure(figsize=(6, 4))
-            ax = fig.add_subplot(111)
-        else:
-            ax = axes
-        zero_hits = np.where(lags == 0)[0]
-        start_lag = int(zero_hits[0]) if zero_hits.size > 0 else len(lags) // 2
-        if max_lag_index is not None:
-            max_lag_index = int(max_lag_index)
-            left_idx = max(0, start_lag - max_lag_index)
-            right_idx = min(len(lags) - 1, start_lag + max_lag_index)
-        else:
-            left_idx = 0
-            right_idx = len(lags) - 1
-        lags_slice = lags[left_idx:right_idx + 1]
-        mean_corr_slice = mean_correlation[left_idx:right_idx + 1]
-        error_corr_slice = error_correlation[left_idx:right_idx + 1]
-        if normalize_plot_with_g0 and len(mean_corr_slice) > 0:
-            new_zero_index = start_lag - left_idx
-            zero_val = mean_corr_slice[new_zero_index]
-            if np.isfinite(zero_val) and zero_val != 0:
-                mean_corr_slice = mean_corr_slice / zero_val
-                error_corr_slice = error_corr_slice / abs(zero_val)
-        ax.axvline(x=0, color='k', linestyle='-', linewidth=1)
-        ax.axhline(y=0, color='k', linestyle='-', linewidth=1)
-        ax.plot(lags_slice, mean_corr_slice, 'o-', color=line_color, linewidth=2, alpha=0.5, label='Mean')
-        ax.fill_between(lags_slice,
-                        mean_corr_slice - error_corr_slice,
-                        mean_corr_slice + error_corr_slice,
-                        color=line_color, alpha=0.1)
-        number_points_to_smooth = 5
-        k_smooth = min(number_points_to_smooth, len(mean_corr_slice))
-        if k_smooth > 0:
-            mean_corr_smoothed = np.convolve(
-                mean_corr_slice,
-                np.ones(k_smooth) / k_smooth,
-                mode='same',
-            )
-            ax.plot(lags_slice, mean_corr_smoothed, color=line_color, label='Smoothed', alpha=0.5)
-        else:
-            mean_corr_smoothed = np.array([])
-        if plot_title is None:
-            plot_title = 'Cross-correlation'
-        ax.set_title(plot_title, fontsize=10)
-        if y_min_percentile is None:
-            y_min_percentile = 0.1
-        if y_max_percentile is None:
-            y_max_percentile = 99.9
-
-        max_idx_local = 0
-        max_lag = np.nan
-        max_value = np.nan
-
-        if mean_corr_smoothed.size > 0 and np.any(np.isfinite(mean_corr_smoothed)):
-            max_idx_local = int(np.nanargmax(mean_corr_smoothed))
-            max_lag = lags_slice[max_idx_local]
-            max_value = mean_corr_smoothed[max_idx_local]
-            ax.axvline(x=max_lag, color='r', linestyle='--', linewidth=2)
-        text = r'$\tau_{max}$ = ' + f'{max_lag:.2f} s' if np.isfinite(max_lag) else ''
-        props = dict(boxstyle='round', facecolor='white', alpha=0.9)
-        
-        finite_cc = mean_corr_slice[np.isfinite(mean_corr_slice)]
-        if finite_cc.size > 0:
-            y_lo = float(np.percentile(finite_cc, y_min_percentile))
-            y_hi = float(np.percentile(finite_cc, y_max_percentile))
-            if np.isfinite(y_lo) and np.isfinite(y_hi) and y_hi > y_lo:
-                ax.set_ylim(y_lo, y_hi)
-            else:
-                ax.autoscale()
-        else:
-            ax.autoscale()
-        # Safely retrieve axis limits for positioning the τₘₐₓ label
-        x_limits = ax.get_xlim()
-        if isinstance(x_limits, (tuple, list)) and len(x_limits) >= 2:
-            delta_x = x_limits[1] - x_limits[0]
-        else:
-            delta_x = max_lag
-        x_position = max_lag + 0.05 * delta_x
-        y_limits = ax.get_ylim()
-        if isinstance(y_limits, (tuple, list)) and len(y_limits) >= 2:
-            delta_y = y_limits[1] - y_limits[0]
-        else:
-            delta_y = max_value
-        y_position = max_value - 0.1 * delta_y
-        # Clamp text inside the visible plot region
-        x_position = min(
-            max(x_position, x_limits[0] + 0.05 * delta_x),
-            x_limits[1] - 0.05 * delta_x
-        )
-        y_position = min(
-            max(y_position, y_limits[0] + 0.05 * delta_y),
-            y_limits[1] - 0.05 * delta_y
-        )
-        ax.text(x_position, y_position, s=text, color='black', bbox=props, fontsize=10)
-        ax.set_xlabel(r"$\tau$ (s)")
-        if normalize_plot_with_g0:
-            ax.set_ylabel(r"$G(\tau)/G(0)$")
-        else:
-            ax.set_ylabel(r"$G(\tau)$")
-        ax.grid(False)
-        if axes is None:
-            fig.tight_layout()
-        return max_lag
-
-class Metadata:
-    def __init__(self, **kwargs):
-        # Store all arguments as attributes
-        for key, value in kwargs.items():
-            setattr(self, key, value)
-
-    def write_metadata(self):
-        """Write comprehensive metadata report to text file."""
-        line_width = 70
-        separator = '=' * line_width
-        sub_separator = '-' * line_width
-        
-        tmp_path = None
-        try:
-            target_path = Path(self.file_path)
-            tmp_path = target_path.with_name(f".{target_path.name}.tmp")
-            with open(tmp_path, 'w', encoding='utf-8') as fd:
-                # Helper functions
-                def write_section(title):
-                    fd.write(f'\n{separator}\n')
-                    fd.write(f'{title.upper()}\n')
-                    fd.write(f'{separator}\n')
-                
-                def write_subsection(title):
-                    fd.write(f'\n{sub_separator}\n')
-                    fd.write(f'{title}\n')
-                    fd.write(f'{sub_separator}\n')
-                
-                def write_attr(label, attr_name, indent=4):
-                    val = getattr(self, attr_name, 'N/A')
-                    fd.write(f'{" " * indent}{label:.<40} {val}\n')
-                
-                def write_value(label, value, indent=4):
-                    fd.write(f'{" " * indent}{label:.<40} {value}\n')
-                
-                # Header
-                fd.write(separator + '\n')
-                fd.write('MICROLIVE METADATA FILE\n')
-                fd.write(separator + '\n\n')
-                
-                # Author Information
-                write_section('Author Information')
-                try:
-                    write_value('Author', str(getpass.getuser()))
-                    write_value('Hostname', str(socket.gethostname()))
-                except Exception:
-                    pass
-                write_value('Created', datetime.datetime.today().strftime('%d %b %Y'))
-                write_value('Time', datetime.datetime.now().strftime('%H:%M'))
-                write_value('Operating System', sys.platform)
-                
-                # General Information
-                write_section('General Information')
-                write_attr('Data Folder Path', 'data_folder_path')
-                write_value('Number of Images', len(self.list_images) if self.list_images else 0)
-                write_attr('Image Names', 'list_names')
-                write_attr('Time Intervals', 'list_time_intervals')
-                
-                # Selected Image
-                write_section('Selected Image')
-                if (
-                    self.list_names
-                    and self.selected_image_index is not None
-                    and 0 <= self.selected_image_index < len(self.list_names)
-                ):
-                    write_value('Image Name', str(self.list_names[self.selected_image_index]))
-                write_attr('Time Interval (s)', 'time_interval_value')
-                write_attr('Voxel Size YX (nm)', 'voxel_yx_nm')
-                write_attr('Voxel Size Z (nm)', 'voxel_z_nm')
-                write_attr('Channel Names', 'channel_names')
-                write_attr('Number of Channels', 'number_color_channels')
-                write_attr('Bit Depth', 'bit_depth')
-                write_attr('Selected Image Index', 'selected_image_index')
-                if self.image_stack is not None:
-                    write_value('Image Dimensions (T,Z,Y,X,C)', str(self.image_stack.shape))
-                else:
-                    write_value('Image Dimensions', 'None')
-
-                # Processing Frame Range (crop is the movie). Active frame/time are
-                # zero-based within the crop; these bounds are the only record of cropping.
-                write_subsection('Processing Frame Range')
-                write_value('Frame Range Applied', getattr(self, 'frame_crop_applied', 'No'))
-                write_value('Original Total Frames', getattr(self, 'source_total_frames', 'N/A'))
-                write_value('Cropped Frames (0-based)',
-                            f"{getattr(self, 'frame_crop_start', 0)} - {getattr(self, 'frame_crop_end', 0)}")
-                write_value('Active Frame Count', getattr(self, 'active_frame_count', 'N/A'))
-                
-                # Registration
-                write_subsection('Image Registration')
-                registration_used = self.registered_image is not None
-                write_value('Registration Applied', 'Yes' if registration_used else 'No')
-                if registration_used:
-                    write_value('Registration Mode', self.registration_mode)
-                    if self.registration_roi:
-                        write_value('ROI Bounds (y_min, y_max, x_min, x_max)', str(self.registration_roi))
-                
-                # Segmentation / Masks
-                write_section('Segmentation / Masks')
-                
-                # Active mask source
-                active_source = getattr(self, '_active_mask_source', 'none')
-                write_value('Active Mask Source', active_source)
-                
-                write_subsection('Watershed / Manual Segmentation')
-                segmentation_mode = getattr(self, 'segmentation_mode', None)
-                has_segmentation_mask = self.segmentation_mask is not None
-                write_value('Segmentation Mode', segmentation_mode if segmentation_mode else 'None')
-                write_value('Mask Available', 'Yes' if has_segmentation_mask else 'No')
-                
-                # Report Z-slice used for segmentation
-                z_used = getattr(self, 'segmentation_z_used_for_mask', -1)
-                z_max = getattr(self, 'segmentation_z_max', 0)
-                if z_used == -3:
-                    z_info = 'Imported Mask'
-                elif z_used == -2:
-                    z_info = 'Cellpose Z-Optimized'
-                elif z_used == -1:
-                    z_info = 'Max Z-Projection'
-                else:
-                    z_info = f'{z_used} (of {z_max})' if z_max > 0 else str(z_used)
-                write_value('Segmentation Z-Slice', z_info)
-                
-                # Check if masks were imported or generated by Cellpose
-                masks_imported = getattr(self, 'masks_imported', False)
-                has_cellpose_cyto = self.cellpose_masks_cyto is not None
-                has_cellpose_nuc = self.cellpose_masks_nuc is not None
-                
-                if masks_imported and (has_cellpose_cyto or has_cellpose_nuc):
-                    write_subsection('Imported Masks')
-                    write_value('Source', 'Imported from TIFF files')
-                    
-                    # Check if TYX masks
-                    use_tyx = getattr(self, 'use_tyx_masks', False)
-                    write_value('Time-Varying (TYX)', 'Yes' if use_tyx else 'No (static YX)')
-                    
-                    if has_cellpose_cyto:
-                        cyto_tyx = getattr(self, 'cellpose_masks_cyto_tyx', None)
-                        cyto_src = cyto_tyx if (use_tyx and cyto_tyx is not None) else self.cellpose_masks_cyto
-                        n_cells_cyto = int(np.sum(np.unique(cyto_src) > 0)) if cyto_src.size > 0 else 0
-                        if use_tyx and cyto_tyx is not None:
-                            write_value('Cytosol Mask', f'Yes ({n_cells_cyto} cells, {cyto_tyx.shape[0]} frames)')
-                        else:
-                            write_value('Cytosol Mask', f'Yes ({n_cells_cyto} cells)')
-                    else:
-                        write_value('Cytosol Mask', 'No')
-                    
-                    if has_cellpose_nuc:
-                        nuc_tyx = getattr(self, 'cellpose_masks_nuc_tyx', None)
-                        nuc_src = nuc_tyx if (use_tyx and nuc_tyx is not None) else self.cellpose_masks_nuc
-                        n_cells_nuc = int(np.sum(np.unique(nuc_src) > 0)) if nuc_src.size > 0 else 0
-                        if use_tyx and nuc_tyx is not None:
-                            write_value('Nucleus Mask', f'Yes ({n_cells_nuc} cells, {nuc_tyx.shape[0]} frames)')
-                        else:
-                            write_value('Nucleus Mask', f'Yes ({n_cells_nuc} cells)')
-                    else:
-                        write_value('Nucleus Mask', 'No')
-                else:
-                    write_subsection('Cellpose Segmentation')
-                    use_tyx = getattr(self, 'use_tyx_masks', False)
-                    write_value('Time-Varying (TYX)', 'Yes' if use_tyx else 'No (static YX)')
-                    
-                    if has_cellpose_cyto:
-                        cyto_tyx = getattr(self, 'cellpose_masks_cyto_tyx', None)
-                        cyto_src = cyto_tyx if (use_tyx and cyto_tyx is not None) else self.cellpose_masks_cyto
-                        n_cells_cyto = int(np.sum(np.unique(cyto_src) > 0)) if cyto_src.size > 0 else 0
-                        if use_tyx and cyto_tyx is not None:
-                            write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells, {cyto_tyx.shape[0]} frames)')
-                        else:
-                            write_value('Cytosol Segmented', f'Yes ({n_cells_cyto} cells)')
-                    else:
-                        write_value('Cytosol Segmented', 'No')
-                    
-                    if has_cellpose_nuc:
-                        nuc_tyx = getattr(self, 'cellpose_masks_nuc_tyx', None)
-                        nuc_src = nuc_tyx if (use_tyx and nuc_tyx is not None) else self.cellpose_masks_nuc
-                        n_cells_nuc = int(np.sum(np.unique(nuc_src) > 0)) if nuc_src.size > 0 else 0
-                        if use_tyx and nuc_tyx is not None:
-                            write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells, {nuc_tyx.shape[0]} frames)')
-                        else:
-                            write_value('Nucleus Segmented', f'Yes ({n_cells_nuc} cells)')
-                    else:
-                        write_value('Nucleus Segmented', 'No')
-
-                # Record non-contiguous external mask label mapping (FLOW-02)
-                use_tyx_map = getattr(self, 'use_tyx_masks', False)
-                ref_map_arr = None
-                if use_tyx_map and getattr(self, 'cellpose_masks_cyto_tyx', None) is not None:
-                    ref_map_arr = self.cellpose_masks_cyto_tyx
-                elif getattr(self, 'cellpose_masks_cyto', None) is not None:
-                    ref_map_arr = self.cellpose_masks_cyto
-                elif use_tyx_map and getattr(self, 'cellpose_masks_nuc_tyx', None) is not None:
-                    ref_map_arr = self.cellpose_masks_nuc_tyx
-                elif getattr(self, 'cellpose_masks_nuc', None) is not None:
-                    ref_map_arr = self.cellpose_masks_nuc
-                if ref_map_arr is not None and ref_map_arr.size > 0:
-                    sorted_lbls = sorted(int(v) for v in np.unique(ref_map_arr) if v > 0)
-                    if sorted_lbls and sorted_lbls != list(range(1, len(sorted_lbls) + 1)):
-                        mapping_str = ', '.join(f'{idx}->{lbl}' for idx, lbl in enumerate(sorted_lbls))
-                        write_value('Mask Label Mapping (cell_id->px)', mapping_str)
-                
-                # Photobleaching
-                write_section('Photobleaching')
-                write_attr('Correction Applied', 'photobleaching_calculated')
-                write_attr('Mode', 'photobleaching_mode')
-                write_attr('Radius (px)', 'photobleaching_radius')
-                # Add decay rates per channel if available
-                if hasattr(self, 'photobleaching_data') and self.photobleaching_data is not None:
-                    decay_rates = self.photobleaching_data.get('decay_rates', [])
-                    if decay_rates is not None and len(decay_rates) > 0:
-                        num_channels = len(decay_rates) // 2
-                        for ch in range(num_channels):
-                            k_fit = decay_rates[2 * ch]
-                            I0_fit = decay_rates[2 * ch + 1]
-                            k_str = f'{float(k_fit):.6e}' if (k_fit is not None and np.isfinite(float(k_fit))) else 'N/A'
-                            i0_str = f'{float(I0_fit):.2f}' if (I0_fit is not None and np.isfinite(float(I0_fit))) else 'N/A'
-                            write_value(f'Channel {ch} Decay Rate (k)', k_str)
-                            write_value(f'Channel {ch} Initial Intensity (I0)', i0_str)
-                
-                # Tracking Parameters
-                write_section('Tracking Parameters')
-                
-                # Report tracked channels summary
-                tracked_channels = getattr(self, 'tracked_channels', [])
-                if tracked_channels:
-                    write_value('Tracked Channels', ', '.join([str(ch) for ch in sorted(tracked_channels)]))
-                
-                # Per-channel tracking parameters
-                params_per_channel = getattr(self, 'tracking_parameters_per_channel', {})
-                if params_per_channel:
-                    write_subsection('Per-Channel Parameters')
-                    for ch in sorted(params_per_channel.keys()):
-                        params = params_per_channel[ch]
-                        # Show if this was detection-only or full tracking
-                        is_detection_only = params.get('detection_only', False)
-                        analysis_type = 'Detection Only (no linking)' if is_detection_only else 'Full Tracking (with linking)'
-                        write_value(f'Channel {ch} Analysis Type', analysis_type)
-                        write_value(f'Channel {ch} Threshold', f"{params.get('threshold', 'N/A')}")
-                        write_value(f'Channel {ch} YX Spot Size (px)', f"{params.get('yx_spot_size_in_px', 'N/A')}")
-                        write_value(f'Channel {ch} Z Spot Size (px)', f"{params.get('z_spot_size_in_px', 'N/A')}")
-                        write_value(f'Channel {ch} Cluster Radius (nm)', f"{params.get('cluster_radius_nm', 'N/A')}")
-                        write_value(f'Channel {ch} Max Cluster Size', f"{params.get('maximum_spots_cluster', 'N/A')}")
-                        write_value(f'Channel {ch} Max Range Search (px)', f"{params.get('maximum_range_search_pixels', 'N/A')}")
-                        write_value(f'Channel {ch} Memory', f"{params.get('memory', 'N/A')}")
-                        write_value(f'Channel {ch} Min Trajectory Length', f"{params.get('min_length_trajectory', 'N/A')}")
-                        mode = '2D Projection' if params.get('use_maximum_projection', False) else '3D Volume'
-                        write_value(f'Channel {ch} Tracking Mode', mode)
-                        fixed_thresh = 'Yes' if params.get('use_fixed_threshold', False) else 'No'
-                        write_value(f'Channel {ch} Fixed Threshold', fixed_thresh)
-                        fast_fit = 'Yes' if params.get('fast_gaussian_fit', False) else 'No'
-                        write_value(f'Channel {ch} Fast Gaussian Fit', fast_fit)
-                        write_value(f'Channel {ch} SNR Method', params.get('snr_method', 'N/A'))
-                        fd.write('\n')  # Blank line between channels
-                else:
-                    # Fallback to current parameters if no per-channel data
-                    write_subsection('Spot Detection')
-                    
-                    # Report the final threshold used for tracking
-                    final_threshold = getattr(self, 'user_selected_threshold', None)
-                    if final_threshold is not None and final_threshold > 0:
-                        write_value('Final Threshold for Tracking', f'{float(final_threshold):.6g}')
-                    else:
-                        write_value('Final Threshold for Tracking', 'Not set (use Auto)')
-                    
-                    write_attr('YX Spot Size (px)', 'yx_spot_size_in_px')
-                    write_attr('Z Spot Size (px)', 'z_spot_size_in_px')
-                    write_attr('Cluster Radius (nm)', 'cluster_radius_nm')
-                    write_attr('Max Spots per Cluster', 'maximum_spots_cluster')
-                    write_attr('Separate Clusters and Spots', 'separate_clusters_and_spots')
-                    
-                    write_subsection('Trajectory Linking')
-                    write_attr('Min Trajectory Length', 'min_length_trajectory')
-                    write_attr('Max Search Range (px)', 'maximum_range_search_pixels')
-                    write_attr('Memory (frames)', 'memory')
-                    write_attr('Link Using 3D Coordinates', 'link_using_3d_coordinates')
-                
-                write_subsection('Channels')
-                # Report multi-channel tracking if available
-                if hasattr(self, 'tracked_channels') and self.tracked_channels:
-                    write_value('Tracked Channels', str(self.tracked_channels))
-                else:
-                    # Fall back to legacy single-channel attribute
-                    write_attr('Spot Detection Channel', 'channels_spots')
-                # Determine active compartment channels for metadata without fabricating IDs
-                cyto_prov = getattr(self, '_cyto_mask_provenance', None)
-                nuc_prov = getattr(self, '_nuc_mask_provenance', None)
-                if cyto_prov is not None:
-                    write_value('Cytosol Channel', cyto_prov)
-                else:
-                    write_attr('Cytosol Channel', 'channels_cytosol')
-                if nuc_prov is not None:
-                    write_value('Nucleus Channel', nuc_prov)
-                else:
-                    write_attr('Nucleus Channel', 'channels_nucleus')
-                
-                write_subsection('Options')
-                write_attr('Use Fixed Threshold', 'use_fixed_threshold')
-                write_value('Threshold Units', 'raw_intensity')
-                write_attr('Use Fixed Spot Size for Intensity', 'use_fixed_size_for_intensity_calculation')
-                write_attr('Fast Gaussian Fit', 'fast_gaussian_fit')
-                write_attr('SNR Method', 'snr_method')
-                if self.use_maximum_projection:
-                    write_value('Projection Mode', '2D Maximum Projection (Trackpy)')
-                else:
-                    write_value('Projection Mode', '3D (Big-FISH + Trackpy)')
-                combo_widget = getattr(self, 'image_source_combo', None)
-                if hasattr(combo_widget, 'currentText'):
-                    combo_text = combo_widget.currentText()
-                elif isinstance(combo_widget, str) and combo_widget:
-                    combo_text = combo_widget
-                else:
-                    combo_text = getattr(self, 'image_source_combo_value', '')
-                params_per_channel = getattr(self, 'tracking_parameters_per_channel', {}) or {}
-                used_flags = [
-                    bool(p.get('used_photobleaching_corrected_image'))
-                    for p in params_per_channel.values()
-                    if isinstance(p, dict) and 'used_photobleaching_corrected_image' in p
-                ]
-                if used_flags:
-                    using_corrected = 'Mixed' if any(used_flags) and not all(used_flags) else ('Yes' if all(used_flags) else 'No')
-                else:
-                    using_corrected = 'Yes' if ('Corrected' in str(combo_text) and bool(getattr(self, 'photobleaching_calculated', False))) else 'No'
-                write_value('Using Photobleaching Corrected Image', using_corrected)
-                
-                # MSD Results (from dedicated MSD tab)
-                write_subsection('MSD Results')
-                msd_ch = getattr(self, 'tracking_msd_channel', None)
-                msd_mode = getattr(self, 'tracking_msd_mode', None)
-                msd_D = getattr(self, 'tracking_D_um2_s', None)
-                msd_D_px = getattr(self, 'tracking_D_px2_s', None)
-                fit_requested = getattr(self, 'tracking_msd_fit_points_requested', None)
-                fit_used = getattr(self, 'tracking_msd_fit_points_used', None)
-                fit_lag_start = getattr(self, 'tracking_msd_fit_lag_start_s', None)
-                fit_lag_end = getattr(self, 'tracking_msd_fit_lag_end_s', None)
-                display_D = getattr(self, 'tracking_msd_display_D_um2_s', None)
-                display_D_px = getattr(self, 'tracking_msd_display_D_px2_s', None)
-                display_std = getattr(self, 'tracking_msd_display_D_std_um2_s', None)
-                display_std_px = getattr(self, 'tracking_msd_display_D_std_px2_s', None)
-                msd_alpha = getattr(self, 'tracking_msd_alpha', None)
-                msd_alpha_se = getattr(self, 'tracking_msd_alpha_std_err', None)
-                msd_alpha_ci = (
-                    getattr(self, 'tracking_msd_alpha_ci95_low', None),
-                    getattr(self, 'tracking_msd_alpha_ci95_high', None),
-                )
-                msd_k_alpha = getattr(self, 'tracking_msd_K_alpha_um2_s_alpha', None)
-                msd_k_alpha_px = getattr(self, 'tracking_msd_K_alpha_px2_s_alpha', None)
-                k_alpha_pixel_label = (
-                    'Generalized K_alpha (XY-equivalent px²/s^alpha)'
-                    if msd_mode == '3D'
-                    else 'Generalized K_alpha (px²/s^alpha)'
-                )
-                msd_k_alpha_se = getattr(self, 'tracking_msd_K_alpha_std_err_um2_s_alpha', None)
-                msd_k_alpha_ci = (
-                    getattr(self, 'tracking_msd_K_alpha_ci95_low', None),
-                    getattr(self, 'tracking_msd_K_alpha_ci95_high', None),
-                )
-                anomalous_offset = getattr(self, 'tracking_msd_anomalous_offset_um2', None)
-                anomalous_pseudo_r2 = getattr(self, 'tracking_msd_anomalous_pseudo_r_squared', None)
-                anomalous_aicc = getattr(self, 'tracking_msd_anomalous_aicc', None)
-                normal_aicc = getattr(self, 'tracking_msd_normal_aicc', None)
-                normal_offset = getattr(self, 'tracking_msd_normal_offset_um2', None)
-                normal_r_squared = getattr(self, 'tracking_msd_normal_r_squared', None)
-                classification = getattr(self, 'tracking_msd_motion_classification', None)
-                normal_equation = getattr(self, 'tracking_msd_normal_fit_equation', None)
-                anomalous_equation = getattr(self, 'tracking_msd_anomalous_fit_equation', None)
-                fit_domain = getattr(self, 'tracking_msd_fit_domain', None)
-                display_model = getattr(self, 'tracking_msd_display_model', None)
-                anomalous_status = getattr(self, 'tracking_msd_anomalous_fit_status', None)
-                summary_method = getattr(self, 'tracking_msd_summary_method', None)
-                if msd_ch is not None:
-                    write_value('MSD Calculated for Channel', msd_ch)
-                if msd_mode is not None:
-                    write_value('MSD Mode', msd_mode)
-                if fit_requested is not None:
-                    write_value('Fit Lag Points Requested', fit_requested)
-                if fit_used is not None:
-                    write_value('Fit Lag Points Used', fit_used)
-                if fit_lag_start is not None and fit_lag_end is not None:
-                    write_value('Fitted Lag-Time Range (s)', f'{fit_lag_start:.6g} - {fit_lag_end:.6g}')
-                if msd_D is not None:
-                    write_value('Ensemble Diffusion Coefficient (µm²/s)', f'{msd_D:.4e}')
-                if msd_D_px is not None:
-                    write_value('Ensemble Diffusion Coefficient (px²/s)', f'{msd_D_px:.4e}')
-                if summary_method is not None:
-                    write_value('Displayed Summary Method', summary_method)
-                if display_D is not None:
-                    display_text = f'{display_D:.4e}'
-                    if display_std is not None and np.isfinite(display_std):
-                        display_text += f' +/- {display_std:.4e}'
-                    else:
-                        display_text += ' (SE unavailable)'
-                    write_value('Displayed Diffusion Coefficient (µm²/s)', display_text)
-                if display_D_px is not None:
-                    display_px_text = f'{display_D_px:.4e}'
-                    if display_std_px is not None and np.isfinite(display_std_px):
-                        display_px_text += f' +/- {display_std_px:.4e}'
-                    else:
-                        display_px_text += ' (SE unavailable)'
-                    write_value('Displayed Diffusion Coefficient (px²/s)', display_px_text)
-                if msd_alpha is not None and np.isfinite(msd_alpha):
-                    alpha_text = f'{msd_alpha:.6g}'
-                    if msd_alpha_se is not None and np.isfinite(msd_alpha_se):
-                        alpha_text += f' +/- {msd_alpha_se:.6g}'
-                    write_value('Anomalous Exponent Alpha', alpha_text)
-                if all(value is not None and np.isfinite(value) for value in msd_alpha_ci):
-                    write_value('Approximate Alpha 95% CI', f'{msd_alpha_ci[0]:.6g} - {msd_alpha_ci[1]:.6g}')
-                if msd_k_alpha is not None and np.isfinite(msd_k_alpha):
-                    k_text = f'{msd_k_alpha:.6e}'
-                    if msd_k_alpha_se is not None and np.isfinite(msd_k_alpha_se):
-                        k_text += f' +/- {msd_k_alpha_se:.6e}'
-                    write_value('Generalized K_alpha (µm²/s^alpha)', k_text)
-                if msd_k_alpha_px is not None and np.isfinite(msd_k_alpha_px):
-                    write_value(k_alpha_pixel_label, f'{msd_k_alpha_px:.6e}')
-                if all(value is not None and np.isfinite(value) for value in msd_k_alpha_ci):
-                    write_value('Approximate K_alpha 95% CI (µm²/s^alpha)', f'{msd_k_alpha_ci[0]:.6e} - {msd_k_alpha_ci[1]:.6e}')
-                if anomalous_offset is not None and np.isfinite(anomalous_offset):
-                    write_value('Anomalous MSD Offset (µm²)', f'{anomalous_offset:.6e}')
-                if normal_aicc is not None and np.isfinite(normal_aicc):
-                    write_value('Normal Fit AICc', f'{normal_aicc:.6g}')
-                if normal_offset is not None and np.isfinite(normal_offset):
-                    write_value('Normal MSD Offset (µm²)', f'{normal_offset:.6e}')
-                if normal_r_squared is not None and np.isfinite(normal_r_squared):
-                    write_value('Normal Fit R²', f'{normal_r_squared:.6g}')
-                if anomalous_aicc is not None and np.isfinite(anomalous_aicc):
-                    write_value('Anomalous Fit AICc', f'{anomalous_aicc:.6g}')
-                if anomalous_pseudo_r2 is not None and np.isfinite(anomalous_pseudo_r2):
-                    write_value('Anomalous Pseudo-R²', f'{anomalous_pseudo_r2:.6g}')
-                if classification is not None:
-                    write_value('Fit-Based Motion Classification', classification)
-                if normal_equation:
-                    write_value('Normal Fit Equation', normal_equation)
-                if anomalous_equation:
-                    write_value('Anomalous Fit Equation', anomalous_equation)
-                if fit_domain:
-                    write_value('Fit Domain', fit_domain)
-                if display_model:
-                    write_value('MSD Display Choice (plot only)', display_model)
-                if anomalous_status:
-                    write_value('Anomalous Fit Status', anomalous_status)
-                write_value('Anomalous CI Caveat', 'Approximate covariance interval; MSD lag points are correlated')
-                if msd_ch is None and msd_D is None:
-                    write_value('Note', 'MSD not yet calculated in MSD tab')
-                
-                # Correlation Parameters
-                write_section('Correlation Parameters')
-                write_attr('Fit Type', 'correlation_fit_type')
-                write_attr('Baseline Correction', 'correct_baseline')
-                write_attr('Decorrelation Threshold', 'de_correlation_threshold')
-                write_attr('Min Data in Trajectory (%)', 'min_percentage_data_in_trajectory')
-                write_attr('Max Lag Index for Fit', 'index_max_lag_for_fit')
-                write_attr('Multi-Tau', 'multi_tau')
-                write_attr('Multi-Tau Raw Points', 'multi_tau_raw_points')
-                write_attr('Multi-Tau Bins per Stage', 'multi_tau_bins_per_stage')
-                
-                # Colocalization / ML
-                write_section('Colocalization Parameters')
-                
-                write_subsection('Visual (ML/Intensity)')
-                write_attr('Method', 'colocalization_method')
-                write_attr('Threshold Value', 'colocalization_threshold_value')
-                write_attr('ML Threshold', 'ml_threshold_input')
-                vis_res = getattr(self, 'colocalization_results', None)
-                df_vis = getattr(self, 'df_colocalization', None)
-                if vis_res or (df_vis is not None and not getattr(df_vis, 'empty', True)):
-                    write_value('Analysis Performed', 'Yes')
-                    if isinstance(vis_res, dict) and 'colocalization_percentage' in vis_res:
-                        write_value('Colocalization %', f"{float(vis_res['colocalization_percentage']):.2f}%")
-                else:
-                    write_value('Analysis Performed', 'No')
-
-                # Manual Verification Summary (FLOW-14)
-                n_vv = int(getattr(self, '_n_verify_visual', 0) or 0)
-                n_vv_pos = int(getattr(self, '_n_verify_visual_pos', 0) or 0)
-                n_vd = int(getattr(self, '_n_verify_distance', 0) or 0)
-                n_vd_pos = int(getattr(self, '_n_verify_distance_pos', 0) or 0)
-                if n_vv > 0 or n_vd > 0:
-                    write_subsection('Manual Verification')
-                    if n_vv > 0:
-                        write_value('Verify Visual', f'{n_vv_pos}/{n_vv} ({100.0 * n_vv_pos / n_vv:.2f}%)')
-                    if n_vd > 0:
-                        write_value('Verify Distance', f'{n_vd_pos}/{n_vd} ({100.0 * n_vd_pos / n_vd:.2f}%)')
-                
-                # Distance Colocalization
-                write_subsection('Distance-Based')
-                dist_results = getattr(self, 'distance_coloc_results', None)
-                if dist_results:
-                    ch0 = dist_results.get('channel_0', 'N/A')
-                    ch1 = dist_results.get('channel_1', 'N/A')
-                    threshold_px = dist_results.get('threshold_distance_px', 'N/A')
-                    threshold_nm = dist_results.get('threshold_distance_nm', 'N/A')
-                    use_3d = dist_results.get('use_3d', False)
-                    
-                    write_value('Analysis Performed', 'Yes')
-                    write_value('Channel 0', ch0)
-                    write_value('Channel 1', ch1)
-                    write_value('Distance Threshold (px)', threshold_px)
-                    write_value('Distance Threshold (nm)', threshold_nm)
-                    write_value('3D Distance', 'Yes' if use_3d else 'No')
-                    
-                    # Add summary statistics from frame-correct tracking data
-                    cell_selection = dist_results.get('cell_selection')
-                    df_tracking = getattr(self, 'df_tracking', None)
-                    if df_tracking is not None and 'is_colocalized_distance' in df_tracking.columns:
-                        df_eval = df_tracking[
-                            df_tracking['spot_type'].isin([ch0, ch1]) &
-                            df_tracking['is_colocalized_distance'].notna()
-                        ].copy()
-                        if cell_selection is not None and cell_selection >= 0:
-                            df_eval = df_eval[df_eval['cell_id'] == cell_selection]
-                        coloc_mask = df_eval['is_colocalized_distance'].astype(bool)
-                        total_coloc = int(((df_eval['spot_type'] == ch0) & coloc_mask).sum())
-                        total_ch0_only = int(((df_eval['spot_type'] == ch0) & ~coloc_mask).sum())
-                        total_ch1_only = int(((df_eval['spot_type'] == ch1) & ~coloc_mask).sum())
-                        total_unique = total_ch0_only + total_ch1_only + total_coloc
-                        pct_coloc = 100 * total_coloc / total_unique if total_unique > 0 else 0
-                        
-                        write_value('Colocalized Spots', total_coloc)
-                        write_value(f'Ch{ch0} Only', total_ch0_only)
-                        write_value(f'Ch{ch1} Only', total_ch1_only)
-                        write_value('Total Unique Spots', total_unique)
-                        write_value('Colocalization %', f'{pct_coloc:.2f}%')
-                        # Append dual trajectory/frame metrics only when particle identity exists (FLOW-11)
-                        if ('unique_particle' in df_eval.columns) or ('particle' in df_eval.columns):
-                            ch0_eval = df_eval[df_eval['spot_type'] == ch0]
-                            n_ch0_det = int(len(ch0_eval))
-                            pct_frame = (100.0 * total_coloc / n_ch0_det) if n_ch0_det > 0 else 0.0
-                            grp_key = 'unique_particle' if 'unique_particle' in ch0_eval.columns else 'particle'
-                            if not ch0_eval.empty:
-                                grp_any = ch0_eval['is_colocalized_distance'].astype(bool).groupby(ch0_eval[grp_key]).any()
-                                n_ch0_traj = int(len(grp_any))
-                                n_coloc_traj = int(grp_any.sum())
-                                pct_traj = (100.0 * n_coloc_traj / n_ch0_traj) if n_ch0_traj > 0 else 0.0
-                            else:
-                                n_ch0_traj, n_coloc_traj, pct_traj = 0, 0, 0.0
-                            write_value(f'Ch{ch0} Trajectory Colocalization %', f'{pct_traj:.2f}% ({n_coloc_traj}/{n_ch0_traj})')
-                            write_value(f'Ch{ch0} Frame Colocalization %', f'{pct_frame:.2f}% ({total_coloc}/{n_ch0_det})')
-                else:
-                    write_value('Analysis Performed', 'No')
-                
-                # Reproducibility
-                write_section('Environment')
-                write_value('Python Version', sys.version.split()[0])
-                
-                # Footer
-                fd.write(f'\n{separator}\n')
-                fd.write('END OF METADATA\n')
-                fd.write(separator + '\n')
-            os.replace(tmp_path, target_path)
-            tmp_path = None
-            return True
-
-        except Exception as e:
-            if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            print(f"Error writing metadata: {e}")
-            return False
 # =============================================================================
 # =============================================================================
 # MAIN APPLICATION WINDOW CLASS
@@ -1515,6 +504,7 @@ class MicroLiveGUI(QMainWindow):
         # Visualization tab zoom feature - ROI for visualization
         self.tracking_vis_zoom_roi = None  # (x_min, x_max, y_min, y_max) or None for full view
         self.tracking_vis_zoom_selector = None  # RectangleSelector instance
+        self.dist_coloc_zoom_selector = None  # RectangleSelector instance
         
         self.plots = Plots(self)
         self.use_multi = False
@@ -1525,6 +515,49 @@ class MicroLiveGUI(QMainWindow):
         self._redesign_import_workspace()
         self._move_import_actions_to_canvas_footer()
         self.applyTheme(self.themeToggle.isChecked())
+
+    def _attach_zoom_selector(self, attr_name, ax, callback):
+        """Detach any previous RectangleSelector on ``attr_name`` and attach a fresh one to ``ax``."""
+        old_selector = getattr(self, attr_name, None)
+        if old_selector is not None:
+            try:
+                old_selector.set_active(False)
+                old_selector.disconnect_events()
+            except Exception:
+                pass
+        selector = RectangleSelector(
+            ax,
+            callback,
+            useblit=True,
+            button=[1],
+            minspanx=5,
+            minspany=5,
+            spancoords='pixels',
+            interactive=False,
+            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2),
+        )
+        setattr(self, attr_name, selector)
+        return selector
+
+    def _configure_z_sliders(self, z_planes):
+        """Configure Display and Tracking Z-sliders and labels without premature mid-load plots."""
+        max_z = int(z_planes) if int(z_planes) > 1 else 0
+        for slider_attr, label_attr in (
+            ('z_slider_display', 'z_label_display'),
+            ('z_slider_tracking', 'z_label_tracking'),
+        ):
+            slider = getattr(self, slider_attr, None)
+            if slider is not None:
+                prev = slider.blockSignals(True)
+                try:
+                    slider.setMinimum(0)
+                    slider.setMaximum(max_z)
+                    slider.setValue(max_z)
+                finally:
+                    slider.blockSignals(prev)
+            label = getattr(self, label_attr, None)
+            if label is not None:
+                self._style_z_label(label, "Max")
 
     @property
     def active_mask(self):
@@ -2715,7 +1748,7 @@ class MicroLiveGUI(QMainWindow):
         self.detected_spots_frame = None
         self.corrected_image = None
         self.df_tracking = pd.DataFrame()
-        self._active_mask_source = 'segmentation'
+        self._active_mask_source = 'none'
         
         # Reset multi-channel tracking data
         self.multi_channel_tracking_data = {}
@@ -2826,59 +1859,86 @@ class MicroLiveGUI(QMainWindow):
         elif index == 7:  # Time Course
             # Update tracking channel combo with tracked channels (single channel only)
             if hasattr(self, 'time_course_tracking_channel_combo'):
-                self.time_course_tracking_channel_combo.clear()
-                
-                if self.tracked_channels:
-                    # Multi-channel tracking: show each tracked channel
-                    for ch in sorted(self.tracked_channels):
-                        self.time_course_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
-                    # Get unique spot_type values from data
-                    unique_channels = sorted(self.df_tracking['spot_type'].unique())
-                    for ch in unique_channels:
-                        self.time_course_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                else:
-                    # No tracking data at all
-                    self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
-                self.time_course_tracking_channel_combo.updateGeometry()
+                combo = self.time_course_tracking_channel_combo
+                prev_ch = combo.currentData()
+                prev_blocked = combo.blockSignals(True)
+                try:
+                    combo.clear()
+                    if self.tracked_channels:
+                        # Multi-channel tracking: show each tracked channel
+                        for ch in sorted(self.tracked_channels):
+                            combo.addItem(f"Ch {ch}", ch)
+                    elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
+                        # Get unique spot_type values from data
+                        unique_channels = sorted(self.df_tracking['spot_type'].unique())
+                        for ch in unique_channels:
+                            combo.addItem(f"Ch {ch}", ch)
+                    else:
+                        # No tracking data at all
+                        combo.addItem("No tracked channels", -1)
+                    if prev_ch is not None and prev_ch != -1:
+                        restore_idx = combo.findData(prev_ch)
+                        if restore_idx >= 0:
+                            combo.setCurrentIndex(restore_idx)
+                finally:
+                    combo.blockSignals(prev_blocked)
+                combo.updateGeometry()
                 if self.time_course_tab.layout() is not None:
                     self.time_course_tab.layout().activate()
         elif index == 8:  # Correlation
             # Update tracking channel combo with tracked channels (single channel only)
             if hasattr(self, 'correlation_tracking_channel_combo'):
-                self.correlation_tracking_channel_combo.clear()
-                
-                if self.tracked_channels:
-                    # Multi-channel tracking: show each tracked channel
-                    for ch in sorted(self.tracked_channels):
-                        self.correlation_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
-                    # Get unique spot_type values from data
-                    unique_channels = sorted(self.df_tracking['spot_type'].unique())
-                    for ch in unique_channels:
-                        self.correlation_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                else:
-                    # No tracking data at all
-                    self.correlation_tracking_channel_combo.addItem("No tracked channels", -1)
+                combo = self.correlation_tracking_channel_combo
+                prev_ch = combo.currentData()
+                prev_blocked = combo.blockSignals(True)
+                try:
+                    combo.clear()
+                    if self.tracked_channels:
+                        # Multi-channel tracking: show each tracked channel
+                        for ch in sorted(self.tracked_channels):
+                            combo.addItem(f"Ch {ch}", ch)
+                    elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
+                        # Get unique spot_type values from data
+                        unique_channels = sorted(self.df_tracking['spot_type'].unique())
+                        for ch in unique_channels:
+                            combo.addItem(f"Ch {ch}", ch)
+                    else:
+                        # No tracking data at all
+                        combo.addItem("No tracked channels", -1)
+                    if prev_ch is not None and prev_ch != -1:
+                        restore_idx = combo.findData(prev_ch)
+                        if restore_idx >= 0:
+                            combo.setCurrentIndex(restore_idx)
+                finally:
+                    combo.blockSignals(prev_blocked)
             self.display_correlation_plot()
         elif index == 9:  # Colocalization (includes Visual, Distance, Manual sub-tabs)
             self._apply_colocalization_run_button_style()
             # Update Visual (ML/Intensity) sub-tab tracking channel combo
             if hasattr(self, 'colocalization_tracking_channel_combo'):
-                self.colocalization_tracking_channel_combo.clear()
+                combo = self.colocalization_tracking_channel_combo
+                prev_ch = combo.currentData()
+                prev_blocked = combo.blockSignals(True)
+                try:
+                    combo.clear()
+                    if self.tracked_channels:
+                        for ch in sorted(self.tracked_channels):
+                            combo.addItem(f"Ch {ch}", ch)
+                    elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
+                        unique_channels = sorted(self.df_tracking['spot_type'].unique())
+                        for ch in unique_channels:
+                            combo.addItem(f"Ch {ch}", ch)
+                    else:
+                        combo.addItem("No tracked channels", -1)
+                    if prev_ch is not None and prev_ch != -1:
+                        restore_idx = combo.findData(prev_ch)
+                        if restore_idx >= 0:
+                            combo.setCurrentIndex(restore_idx)
+                finally:
+                    combo.blockSignals(prev_blocked)
                 
-                if self.tracked_channels:
-                    for ch in sorted(self.tracked_channels):
-                        self.colocalization_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                elif hasattr(self, 'df_tracking') and not self.df_tracking.empty and 'spot_type' in self.df_tracking.columns:
-                    unique_channels = sorted(self.df_tracking['spot_type'].unique())
-                    for ch in unique_channels:
-                        self.colocalization_tracking_channel_combo.addItem(f"Ch {ch}", ch)
-                else:
-                    self.colocalization_tracking_channel_combo.addItem("No tracked channels", -1)
-                
-                # Auto-sync Reference channel to match tracking channel
-                self.on_colocalization_tracking_channel_changed(0)
+                # Auto-sync Reference channel to match restored tracking channel
+                self.on_colocalization_tracking_channel_changed(combo.currentIndex())
             
             # Populate cell selector with available cells (Visual sub-tab)
             self._populate_coloc_cell_selector()
@@ -3549,27 +2609,7 @@ class MicroLiveGUI(QMainWindow):
         self.frames_label.setText(str(T))
         _, Z, Y, X, _ = self.image_stack.shape
         self.z_scales_label.setText(str(Z))
-        # Configure the Z-slider range and default position (max -> max projection if Z>1)
-        self.z_slider_display.setMinimum(0)
-        if Z > 1:
-            self.z_slider_display.setMaximum(Z)      # extra top value for max projection
-        else:
-            self.z_slider_display.setMaximum(0)      # single-plane image
-        self.z_slider_display.setValue(Z if Z > 1 else 0)
-        # Reset Z-label to default
-        if hasattr(self, 'z_label_display'):
-            self._style_z_label(self.z_label_display, "Max")
-        # Configure Tracking tab Z-slider (same range, defaults to max projection)
-        if hasattr(self, 'z_slider_tracking'):
-            self.z_slider_tracking.setMinimum(0)
-            if Z > 1:
-                self.z_slider_tracking.setMaximum(Z)
-            else:
-                self.z_slider_tracking.setMaximum(0)
-            self.z_slider_tracking.setValue(Z if Z > 1 else 0)
-        # Reset Tracking Z-label to default
-        if hasattr(self, 'z_label_tracking'):
-            self._style_z_label(self.z_label_tracking, "Max")
+        self._configure_z_sliders(Z)
         self.y_pixels_label.setText(str(Y))
         self.x_pixels_label.setText(str(X))
         self.channels_label.setText(str(C))
@@ -3705,27 +2745,7 @@ class MicroLiveGUI(QMainWindow):
         self.frames_label.setText(str(self.image_stack.shape[0]))
         _, Z, Y, X, _ = self.image_stack.shape
         self.z_scales_label.setText(str(Z))
-        # Configure the Z-slider range and default position (max -> max projection)
-        self.z_slider_display.setMinimum(0)
-        if Z > 1:
-            self.z_slider_display.setMaximum(Z) 
-        else:
-            self.z_slider_display.setMaximum(0) 
-        self.z_slider_display.setValue(Z if Z > 1 else 0)
-        # Reset Z-label to default
-        if hasattr(self, 'z_label_display'):
-            self._style_z_label(self.z_label_display, "Max")
-        # Configure Tracking tab Z-slider (same range, defaults to max projection)
-        if hasattr(self, 'z_slider_tracking'):
-            self.z_slider_tracking.setMinimum(0)
-            if Z > 1:
-                self.z_slider_tracking.setMaximum(Z)
-            else:
-                self.z_slider_tracking.setMaximum(0)
-            self.z_slider_tracking.setValue(Z if Z > 1 else 0)
-        # Reset Tracking Z-label to default
-        if hasattr(self, 'z_label_tracking'):
-            self._style_z_label(self.z_label_tracking, "Max")
+        self._configure_z_sliders(Z)
         self.y_pixels_label.setText(str(Y))
         self.x_pixels_label.setText(str(X))
         self.channels_label.setText(str(self.number_color_channels))
@@ -3957,16 +2977,7 @@ class MicroLiveGUI(QMainWindow):
             self.figure_display.clear()
             self.ax_display = self.figure_display.add_subplot(111)
             # Initialize RectangleSelector only when creating new axes
-            self.display_zoom_selector = RectangleSelector(
-                self.ax_display,
-                self._on_display_zoom_select,
-                useblit=True,
-                button=[1],  # Left mouse button only
-                minspanx=5, minspany=5,
-                spancoords='pixels',
-                interactive=False,
-                props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-            )
+            self._attach_zoom_selector('display_zoom_selector', self.ax_display, self._on_display_zoom_select)
         
         self.ax_display.set_facecolor('black')
         self.ax_display.axis('off')
@@ -4312,16 +3323,7 @@ class MicroLiveGUI(QMainWindow):
         self.ax_display = self.figure_display.add_subplot(111)
         
         # Recreate RectangleSelector on new axes (fixes zoom after tab switch)
-        self.display_zoom_selector = RectangleSelector(
-            self.ax_display,
-            self._on_display_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('display_zoom_selector', self.ax_display, self._on_display_zoom_select)
         
         # Apply background removal if requested
         img_to_show = merged_img
@@ -4431,23 +3433,15 @@ class MicroLiveGUI(QMainWindow):
         self.open_button.clicked.connect(self.open_image)
         display_left_layout.addWidget(self.open_button)
         # Display figure
-        self.figure_display, self.ax_display = plt.subplots(figsize=(8, 8))
+        self.figure_display = Figure(figsize=(8, 8))
+        self.ax_display = self.figure_display.add_subplot(111)
         self.figure_display.patch.set_facecolor('black')
         self.canvas_display = FigureCanvas(self.figure_display)
         self.canvas_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_display.setMinimumSize(0, 0)
         
         # Set up zoom feature: RectangleSelector for left-click drag
-        self.display_zoom_selector = RectangleSelector(
-            self.ax_display,
-            self._on_display_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('display_zoom_selector', self.ax_display, self._on_display_zoom_select)
         
         # Connect double-click to reset zoom
         self.canvas_display.mpl_connect('button_press_event', self._on_display_canvas_click)
@@ -4684,16 +3678,7 @@ class MicroLiveGUI(QMainWindow):
             self.display_zoom_label.setStyleSheet("color: #888888; font-size: 10px;")
         
         # Recreate RectangleSelector for new axes
-        self.display_zoom_selector = RectangleSelector(
-            self.ax_display,
-            self._on_display_zoom_select,
-            useblit=True,
-            button=[1],
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('display_zoom_selector', self.ax_display, self._on_display_zoom_select)
         
         self.canvas_display.draw()
         self.time_slider_display.setValue(0)
@@ -6796,25 +5781,6 @@ class MicroLiveGUI(QMainWindow):
             new_masks[masks == old_id] = new_id
         return new_masks
 
-    def _remove_labels_from_tyx(self, masks_tyx, labels_to_remove):
-        """Remove specified labels from TYX mask array and reindex IDs."""
-        if masks_tyx is None or not labels_to_remove:
-            return masks_tyx
-        
-        # Find all remaining IDs
-        all_ids = set(np.unique(masks_tyx))
-        all_ids.discard(0)
-        remaining_ids = all_ids - labels_to_remove
-        
-        # Create new TYX array with reindexed IDs
-        new_masks = np.zeros_like(masks_tyx)
-        new_id = 1
-        for old_id in sorted(remaining_ids):
-            new_masks[masks_tyx == old_id] = new_id
-            new_id += 1
-        
-        return new_masks
-
     def on_remove_unpaired_cells_changed(self, state):
         """Reversibly toggle removal of unpaired cells via the shared filter pipeline."""
         if state == Qt.Checked:
@@ -6850,26 +5816,6 @@ class MicroLiveGUI(QMainWindow):
         border_labels.update(np.unique(masks[:, -1]))   # Right
         border_labels.discard(0)  # Remove background
         return border_labels
-
-    def remove_labels_and_reindex(self, masks, labels_to_remove):
-        """Remove specified labels from masks and reindex remaining."""
-        if masks is None or np.max(masks) == 0:
-            return masks
-        
-        result = masks.copy()
-        for label in labels_to_remove:
-            result[result == label] = 0
-        
-        return self.reindex_masks(result)
-
-    def reindex_masks(self, masks):
-        """Reindex mask labels to be continuous starting from 1."""
-        unique_labels = np.unique(masks)
-        unique_labels = unique_labels[unique_labels > 0]
-        new_masks = np.zeros_like(masks)
-        for new_id, old_id in enumerate(unique_labels, start=1):
-            new_masks[masks == old_id] = new_id
-        return new_masks
 
     def get_closest_cell_to_center(self, mask):
         """Find the cell ID whose centroid is closest to the image center.
@@ -7639,7 +6585,8 @@ class MicroLiveGUI(QMainWindow):
         canvas_z_layout = QHBoxLayout()
         
         # Create segmentation figure and canvas
-        self.figure_segmentation, self.ax_segmentation = plt.subplots()
+        self.figure_segmentation = Figure()
+        self.ax_segmentation = self.figure_segmentation.add_subplot(111)
         self.figure_segmentation.patch.set_facecolor('black')
         self.canvas_segmentation = FigureCanvas(self.figure_segmentation)
         self.canvas_segmentation.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -11279,16 +10226,7 @@ class MicroLiveGUI(QMainWindow):
             self.figure_tracking.clear()
             self.ax_tracking = self.figure_tracking.add_subplot(111)
             # Initialize RectangleSelector only when creating new axes
-            self.tracking_zoom_selector = RectangleSelector(
-                self.ax_tracking,
-                self._on_tracking_zoom_select,
-                useblit=True,
-                button=[1],  # Left mouse button only
-                minspanx=5, minspany=5,
-                spancoords='pixels',
-                interactive=False,
-                props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-            )
+            self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
         
         self.ax_tracking.set_facecolor('black')
         self.ax_tracking.axis('off')
@@ -12493,23 +11431,15 @@ class MicroLiveGUI(QMainWindow):
         tracking_right_layout = QVBoxLayout()
         tracking_main_layout.addLayout(tracking_right_layout, 2)
         # Left side: Tracking Figure and Canvas
-        self.figure_tracking, self.ax_tracking = plt.subplots(figsize=(8, 8))
+        self.figure_tracking = Figure(figsize=(8, 8))
+        self.ax_tracking = self.figure_tracking.add_subplot(111)
         self.figure_tracking.patch.set_facecolor('black')
         self.canvas_tracking = FigureCanvas(self.figure_tracking)
         self.canvas_tracking.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_tracking.setMinimumSize(0, 0)
         
         # Set up zoom feature: RectangleSelector for left-click drag
-        self.tracking_zoom_selector = RectangleSelector(
-            self.ax_tracking,
-            self._on_tracking_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
         
         # Connect double-click to reset zoom
         self.canvas_tracking.mpl_connect('button_press_event', self._on_tracking_canvas_click)
@@ -12774,7 +11704,8 @@ class MicroLiveGUI(QMainWindow):
         source_threshold_layout.addWidget(threshold_group)
         
         # Histogram - reduced height for compact UI
-        self.figure_threshold_hist, self.ax_threshold_hist = plt.subplots(figsize=(6, 0.8))
+        self.figure_threshold_hist = Figure(figsize=(6, 0.8))
+        self.ax_threshold_hist = self.figure_threshold_hist.add_subplot(111)
         self.canvas_threshold_hist = FigureCanvas(self.figure_threshold_hist)
         self.canvas_threshold_hist.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.canvas_threshold_hist.setMaximumHeight(160)
@@ -13123,16 +12054,7 @@ class MicroLiveGUI(QMainWindow):
         )
         
         # Re-initialize RectangleSelector on the new axes
-        self.tracking_zoom_selector = RectangleSelector(
-            self.ax_tracking,
-            self._on_tracking_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
         
         self.canvas_tracking.draw()
         if hasattr(self, 'time_slider_tracking'):
@@ -13199,7 +12121,8 @@ class MicroLiveGUI(QMainWindow):
         msd_main_layout.addLayout(msd_left_layout, 3)
         
         # MSD Plot Canvas
-        self.figure_msd, self.ax_msd = plt.subplots(figsize=(8, 6))
+        self.figure_msd = Figure(figsize=(8, 6))
+        self.ax_msd = self.figure_msd.add_subplot(111)
         self.figure_msd.patch.set_facecolor('black')
         self.canvas_msd = FigureCanvas(self.figure_msd)
         self.canvas_msd.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -14741,7 +13664,8 @@ class MicroLiveGUI(QMainWindow):
         intensity_layout = QHBoxLayout(self.distribution_tab)
         # Left side: Matplotlib Figure (and bottom export layout)
         left_layout = QVBoxLayout()
-        self.figure_distribution, self.ax_intensity = plt.subplots()
+        self.figure_distribution = Figure()
+        self.ax_intensity = self.figure_distribution.add_subplot(111)
         self.canvas_distribution = FigureCanvas(self.figure_distribution)
         self.canvas_distribution.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_distribution.setMinimumSize(0, 0)
@@ -15023,7 +13947,8 @@ class MicroLiveGUI(QMainWindow):
         self.on_data_type_changed(self.data_type_combo.currentText())
 
         # Main figure for time courses
-        self.figure_time_course, self.ax_time_course = plt.subplots(figsize=(8, 10))
+        self.figure_time_course = Figure(figsize=(8, 10))
+        self.ax_time_course = self.figure_time_course.add_subplot(111)
         self.figure_time_course.patch.set_facecolor('black')
         self.canvas_time_course = FigureCanvas(self.figure_time_course)
         self.canvas_time_course.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -16218,11 +15143,27 @@ class MicroLiveGUI(QMainWindow):
             self._update_x_axis_limit(max_time)
 
     def _update_x_axis_limit(self, max_time):
-        """Update X-axis limit on correlation plot."""
+        """Update X-axis limit on correlation plot (symmetric for cross-correlation)."""
         if not hasattr(self, 'figure_correlation') or not self.figure_correlation.axes:
             return
-        for ax in self.figure_correlation.axes:
-            ax.set_xlim(0, max_time)
+        results = getattr(self, 'correlation_results', []) or []
+        axes = self.figure_correlation.axes
+        if results and len(axes) == len(results):
+            for ax, res in zip(axes, results):
+                if res.get('type') == 'crosscorrelation':
+                    ax.set_xlim(-max_time, max_time)
+                else:
+                    ax.set_xlim(0, max_time)
+        else:
+            is_cross = (
+                (bool(results) and all(r.get('type') == 'crosscorrelation' for r in results))
+                or (not results and hasattr(self, 'cross_corr_radio') and self.cross_corr_radio.isChecked())
+            )
+            for ax in axes:
+                if is_cross:
+                    ax.set_xlim(-max_time, max_time)
+                else:
+                    ax.set_xlim(0, max_time)
         self.canvas_correlation.draw_idle()
 
     def _on_y_percentile_changed(self):
@@ -16242,29 +15183,48 @@ class MicroLiveGUI(QMainWindow):
         self._update_y_axis_limits(min_pct, max_pct)
 
     def _update_y_axis_limits(self, min_pct, max_pct):
-        """Update Y-axis limits based on percentile values."""
+        """Update Y-axis limits based on percentile values using displayed curve scaling."""
         if not hasattr(self, 'correlation_results') or not self.correlation_results:
             return
-        # Collect all correlation values
-        all_values = []
+        if not hasattr(self, 'figure_correlation') or not self.figure_correlation.axes:
+            return
+        per_res_values = []
         for result in self.correlation_results:
-            if 'mean_corr' in result and result['mean_corr'] is not None:
-                all_values.extend(result['mean_corr'])
-        if not all_values:
-            return
-        # Clamp percentiles to valid [0, 100] range for np.nanpercentile;
-        # use any negative min_pct as extra padding below the data range.
-        safe_min_pct = max(0.0, min_pct)
-        safe_max_pct = min(100.0, max_pct)
-        y_min = np.nanpercentile(all_values, safe_min_pct)
-        y_max = np.nanpercentile(all_values, safe_max_pct)
-        if min_pct < 0:
-            y_range = y_max - y_min if y_max > y_min else 1.0
-            y_min -= abs(min_pct) / 100.0 * y_range
-        if y_min >= y_max:
-            return
-        for ax in self.figure_correlation.axes:
-            ax.set_ylim(y_min, y_max)
+            if 'mean_corr' not in result or result['mean_corr'] is None:
+                per_res_values.append(np.array([], dtype=float))
+                continue
+            vals = np.asarray(result['mean_corr'], dtype=float).copy()
+            normalize = bool(result.get('normalize_plot_with_g0', False))
+            if result.get('type') == 'crosscorrelation':
+                if normalize and vals.size > 0:
+                    lags_arr = np.asarray(result.get('lags', []), dtype=float)
+                    zero_hits = np.where(lags_arr == 0)[0]
+                    z_idx = int(zero_hits[0]) if zero_hits.size > 0 else len(vals) // 2
+                    if 0 <= z_idx < len(vals) and np.isfinite(vals[z_idx]) and vals[z_idx] != 0:
+                        vals = vals / vals[z_idx]
+            else:
+                s_lag = int(result.get('start_lag', 0))
+                if normalize and 0 <= s_lag < len(vals) and np.isfinite(vals[s_lag]) and vals[s_lag] != 0:
+                    vals = vals / vals[s_lag]
+                vals = vals[s_lag:] if s_lag < len(vals) else np.array([], dtype=float)
+            per_res_values.append(vals)
+
+        axes = self.figure_correlation.axes
+        if len(axes) == len(per_res_values):
+            for ax, vals in zip(axes, per_res_values):
+                y_min, y_max = _percentile_ylim_bounds(vals, min_pct, max_pct)
+                if np.isfinite(y_min) and np.isfinite(y_max) and y_min < y_max:
+                    ax.set_ylim(y_min, y_max)
+        else:
+            non_empty = [v for v in per_res_values if v.size > 0]
+            if not non_empty:
+                return
+            all_values = np.concatenate(non_empty)
+            y_min, y_max = _percentile_ylim_bounds(all_values, min_pct, max_pct)
+            if not (np.isfinite(y_min) and np.isfinite(y_max)) or y_min >= y_max:
+                return
+            for ax in axes:
+                ax.set_ylim(y_min, y_max)
         self.canvas_correlation.draw_idle()
 
     def _on_min_pct_slider_label_update(self, value):
@@ -16403,6 +15363,8 @@ class MicroLiveGUI(QMainWindow):
 
     def reset_correlation_tab(self):
         """Reset Correlation tab to default state (called when new image is loaded)."""
+        if getattr(self, '_correlation_recompute_timer', None) is not None:
+            self._correlation_recompute_timer.stop()
         # Clear plot
         self.figure_correlation.clear()
         self.ax_correlation = self.figure_correlation.add_subplot(111)
@@ -16476,24 +15438,48 @@ class MicroLiveGUI(QMainWindow):
         
         # Reset Start Lag and Fit Lag
         if hasattr(self, 'start_lag_input'):
-            self.start_lag_input.setValue(0)
+            prev = self.start_lag_input.blockSignals(True)
+            try:
+                self.start_lag_input.setValue(0)
+            finally:
+                self.start_lag_input.blockSignals(prev)
         if hasattr(self, 'fit_lag_slider'):
             self.fit_lag_slider.blockSignals(True)
             self.fit_lag_slider.setValue(99)
             self.fit_lag_slider.blockSignals(False)
             self.fit_lag_label.setText("99 frames")
         if hasattr(self, 'index_max_lag_for_fit_input'):
-            self.index_max_lag_for_fit_input.setValue(99)
+            prev = self.index_max_lag_for_fit_input.blockSignals(True)
+            try:
+                self.index_max_lag_for_fit_input.setValue(99)
+            finally:
+                self.index_max_lag_for_fit_input.blockSignals(prev)
         
         # Reset Quality Controls
         if hasattr(self, 'correct_baseline_checkbox'):
-            self.correct_baseline_checkbox.setChecked(True)
+            prev = self.correct_baseline_checkbox.blockSignals(True)
+            try:
+                self.correct_baseline_checkbox.setChecked(True)
+            finally:
+                self.correct_baseline_checkbox.blockSignals(prev)
         if hasattr(self, 'remove_outliers_checkbox'):
-            self.remove_outliers_checkbox.setChecked(True)
+            prev = self.remove_outliers_checkbox.blockSignals(True)
+            try:
+                self.remove_outliers_checkbox.setChecked(True)
+            finally:
+                self.remove_outliers_checkbox.blockSignals(prev)
         if hasattr(self, 'multiTauCheck'):
-            self.multiTauCheck.setChecked(False)
+            prev = self.multiTauCheck.blockSignals(True)
+            try:
+                self.multiTauCheck.setChecked(False)
+            finally:
+                self.multiTauCheck.blockSignals(prev)
         if hasattr(self, 'snr_threshold_for_acf'):
-            self.snr_threshold_for_acf.setValue(0.1)
+            prev = self.snr_threshold_for_acf.blockSignals(True)
+            try:
+                self.snr_threshold_for_acf.setValue(0.1)
+            finally:
+                self.snr_threshold_for_acf.blockSignals(prev)
             self.snr_threshold_for_acf_value = 0.1
         
         # Reset fit type radio (block signals to prevent spurious recomputes)
@@ -16617,8 +15603,11 @@ class MicroLiveGUI(QMainWindow):
             ])
             finite_vals = all_vals[np.isfinite(all_vals)]
             if finite_vals.size > 0:
-                ymin = float(np.percentile(finite_vals, self.correlation_min_percentile_input.value()))
-                ymax = float(np.percentile(finite_vals, self.correlation_max_percentile_input.value()))
+                ymin, ymax = _percentile_ylim_bounds(
+                    finite_vals,
+                    self.correlation_min_percentile_input.value(),
+                    self.correlation_max_percentile_input.value(),
+                )
                 y_top = ymax * 1.1 if ymax != 0 else 0.1
                 if np.isfinite(ymin) and np.isfinite(y_top) and y_top > ymin:
                     ax.set_ylim(ymin, y_top)
@@ -17473,16 +16462,7 @@ class MicroLiveGUI(QMainWindow):
                     horizontalalignment='center', verticalalignment='center',
                     fontsize=12, color='white', transform=ax.transAxes)
             self.ax_dist_coloc = ax
-            self.dist_coloc_zoom_selector = RectangleSelector(
-                ax,
-                self._on_dist_coloc_zoom_select,
-                useblit=True,
-                button=[1],
-                minspanx=5, minspany=5,
-                spancoords='pixels',
-                interactive=False,
-                props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-            )
+            self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
             self.canvas_dist_coloc.draw_idle()
         self.reset_manual_colocalization()
 
@@ -17567,16 +16547,7 @@ class MicroLiveGUI(QMainWindow):
             
             # Store axes reference and recreate RectangleSelector
             self.ax_dist_coloc = ax
-            self.dist_coloc_zoom_selector = RectangleSelector(
-                ax,
-                self._on_dist_coloc_zoom_select,
-                useblit=True,
-                button=[1],
-                minspanx=5, minspany=5,
-                spancoords='pixels',
-                interactive=False,
-                props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-            )
+            self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
             
             self.canvas_dist_coloc.draw()
         if hasattr(self, 'dist_frame_slider'):
@@ -18065,6 +17036,10 @@ class MicroLiveGUI(QMainWindow):
             'motion_notify_event',
             self.on_colocalization_hover
         )
+        self.cid_leave_coloc = self.canvas_colocalization.mpl_connect(
+            'figure_leave_event',
+            self.on_colocalization_leave
+        )
 
     def setup_coloc_distance_subtab(self):
         """Setup Distance-based colocalization sub-tab.
@@ -18182,16 +17157,7 @@ class MicroLiveGUI(QMainWindow):
         self.dist_coloc_zoom_roi = None
         
         # Set up zoom feature: RectangleSelector for left-click drag
-        self.dist_coloc_zoom_selector = RectangleSelector(
-            self.ax_dist_coloc,
-            self._on_dist_coloc_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('dist_coloc_zoom_selector', self.ax_dist_coloc, self._on_dist_coloc_zoom_select)
         
         # Connect double-click to reset zoom
         self.canvas_dist_coloc.mpl_connect('button_press_event', self._on_dist_coloc_canvas_click)
@@ -19135,16 +18101,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Re-initialize RectangleSelector on new axes
         self.ax_dist_coloc = ax
-        self.dist_coloc_zoom_selector = RectangleSelector(
-            ax,
-            self._on_dist_coloc_zoom_select,
-            useblit=True,
-            button=[1],
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
         
         results = self.distance_coloc_results
         ch0, ch1 = results['channel_0'], results['channel_1']
@@ -20477,16 +19434,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Store main axes reference and recreate RectangleSelector
         self.ax_tracking_vis_main = ax_main
-        self.tracking_vis_zoom_selector = RectangleSelector(
-            ax_main,
-            self._on_tracking_vis_zoom_select,
-            useblit=True,
-            button=[1],
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('tracking_vis_zoom_selector', ax_main, self._on_tracking_vis_zoom_select)
         
         # 2D crop subgrid
         gs2 = gs[0, 1].subgridspec(C, 1, hspace=0.1)
@@ -20688,16 +19636,7 @@ class MicroLiveGUI(QMainWindow):
         )
         
         # Recreate RectangleSelector on new axes
-        self.tracking_vis_zoom_selector = RectangleSelector(
-            self.ax_tracking_vis,
-            self._on_tracking_vis_zoom_select,
-            useblit=True,
-            button=[1],
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('tracking_vis_zoom_selector', self.ax_tracking_vis, self._on_tracking_vis_zoom_select)
         
         # Reset zoom ROI
         self.tracking_vis_zoom_roi = None
@@ -20732,7 +19671,8 @@ class MicroLiveGUI(QMainWindow):
         right_scroll.setWidget(right_controls_widget)
         tracking_vis_layout.addWidget(right_scroll, 2)
         # Left side: Video display and controls
-        self.figure_tracking_vis, self.ax_tracking_vis = plt.subplots(figsize=(8, 8))
+        self.figure_tracking_vis = Figure(figsize=(8, 8))
+        self.ax_tracking_vis = self.figure_tracking_vis.add_subplot(111)
         self.figure_tracking_vis.patch.set_facecolor('black')
         self.canvas_tracking_vis = FigureCanvas(self.figure_tracking_vis)
         left_layout.addWidget(self.canvas_tracking_vis)
@@ -20740,16 +19680,7 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_tracking_vis.setMinimumSize(0, 0)
         
         # Set up zoom feature: RectangleSelector for left-click drag
-        self.tracking_vis_zoom_selector = RectangleSelector(
-            self.ax_tracking_vis,
-            self._on_tracking_vis_zoom_select,
-            useblit=True,
-            button=[1],  # Left mouse button only
-            minspanx=5, minspany=5,
-            spancoords='pixels',
-            interactive=False,
-            props=dict(facecolor='cyan', edgecolor='white', alpha=0.3, linewidth=2)
-        )
+        self._attach_zoom_selector('tracking_vis_zoom_selector', self.ax_tracking_vis, self._on_tracking_vis_zoom_select)
         
         # Connect double-click to reset zoom
         self.canvas_tracking_vis.mpl_connect('button_press_event', self._on_tracking_vis_canvas_click)
@@ -22667,52 +21598,6 @@ def get_aurora_app_icon_path():
     return icon_path if icon_path.exists() else get_icon_path()
 
 
-_AURORA_QSS_ICON_CACHE = {}
-
-
-def _ensure_aurora_qss_icons(dark: bool) -> dict:
-    """Create tiny cached SVG icons for Qt QSS combo/spinbox/checkbox indicators."""
-    key = "dark" if dark else "light"
-    cached = _AURORA_QSS_ICON_CACHE.get(key)
-    if cached and all(Path(p).exists() for p in cached.values()):
-        return cached
-    stroke = "#c8ccd6" if dark else "#4a4f5c"
-    icon_dir = Path(tempfile.gettempdir()) / "microlive_aurora_icons"
-    icon_dir.mkdir(parents=True, exist_ok=True)
-    specs = {
-        "chevron_down": (
-            f"chevron_down_{key}.svg",
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
-            f'<path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="{stroke}" '
-            f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        ),
-        "spin_up": (
-            f"spin_up_{key}.svg",
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 6">'
-            f'<path d="M1.8 4.8L5 1.6L8.2 4.8" fill="none" stroke="{stroke}" '
-            f'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        ),
-        "spin_down": (
-            f"spin_down_{key}.svg",
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 6">'
-            f'<path d="M1.8 1.2L5 4.4L8.2 1.2" fill="none" stroke="{stroke}" '
-            f'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        ),
-        "check_white": (
-            "check_white.svg",
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
-            '<path d="M2.3 6.2L4.9 8.8L9.7 3.2" fill="none" stroke="#ffffff" '
-            'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        ),
-    }
-    paths = {}
-    for name, (filename, svg) in specs.items():
-        path = icon_dir / filename
-        if not path.exists() or path.read_text(encoding="utf-8") != svg:
-            path.write_text(svg, encoding="utf-8")
-        paths[name] = path.as_posix()
-    _AURORA_QSS_ICON_CACHE[key] = paths
-    return paths
 
 
 class CompactCanvasToolbar(QFrame):
@@ -23349,28 +22234,7 @@ class AuroraGUI(MicroLiveGUI):
             self.themeToggle.blockSignals(prev_blocked)
         app = QApplication.instance()
         if app is not None:
-            palette = QPalette()
-            if useDarkTheme:
-                palette.setColor(QPalette.Window, QColor("#15161b"))
-                palette.setColor(QPalette.WindowText, QColor("#f3f4f7"))
-                palette.setColor(QPalette.Base, QColor("#191b21"))
-                palette.setColor(QPalette.AlternateBase, QColor("#1c1d24"))
-                palette.setColor(QPalette.Text, QColor("#f3f4f7"))
-                palette.setColor(QPalette.Button, QColor("#24262f"))
-                palette.setColor(QPalette.ButtonText, QColor("#f3f4f7"))
-                palette.setColor(QPalette.Highlight, QColor("#9b8cff"))
-                palette.setColor(QPalette.HighlightedText, Qt.white)
-            else:
-                palette.setColor(QPalette.Window, QColor("#f2f2f5"))
-                palette.setColor(QPalette.WindowText, QColor("#22242b"))
-                palette.setColor(QPalette.Base, QColor("#ffffff"))
-                palette.setColor(QPalette.AlternateBase, QColor("#fbfbfd"))
-                palette.setColor(QPalette.Text, QColor("#22242b"))
-                palette.setColor(QPalette.Button, QColor("#ffffff"))
-                palette.setColor(QPalette.ButtonText, QColor("#22242b"))
-                palette.setColor(QPalette.Highlight, QColor("#7162db"))
-                palette.setColor(QPalette.HighlightedText, Qt.white)
-            app.setPalette(palette)
+            app.setPalette(build_aurora_palette(useDarkTheme))
             app.setStyleSheet(self._stylesheet(useDarkTheme))
         if hasattr(self, "themeToggle"):
             self.themeToggle.setStyleSheet("")
@@ -23404,134 +22268,7 @@ class AuroraGUI(MicroLiveGUI):
 
     @staticmethod
     def _stylesheet(dark: bool) -> str:
-        base_font = _aurora_font_size(11)
-        small_font = _aurora_font_size(10)
-        tiny_font = _aurora_font_size(9)
-        icons = _ensure_aurora_qss_icons(dark)
-        if dark:
-            c = {
-                "base": "#15161b", "surface": "#1c1d24", "raised": "#24262f",
-                "field": "#191b21", "border": "#343741", "border_hi": "#505461",
-                "text": "#f3f4f7", "muted": "#a9adb8", "faint": "#777c89",
-                "accent": "#9b8cff", "accent_hover": "#b3a8ff", "accent_soft": "#302c50",
-                "blue": "#7188ff", "blue_hover": "#8fa1ff", "selection": "#2b3040",
-                "danger": "#aeb9d8", "danger_soft": "#292d3b", "disabled": "#686d78",
-                "ws_green": "#39ff88", "ws_border": "#00aa55", "teal": "#00d4aa",
-            }
-        else:
-            c = {
-                "base": "#f2f2f5", "surface": "#fbfbfd", "raised": "#ffffff",
-                "field": "#ffffff", "border": "#d8d9e0", "border_hi": "#b8bac6",
-                "text": "#22242b", "muted": "#626775", "faint": "#9296a3",
-                "accent": "#7162db", "accent_hover": "#5e50c7", "accent_soft": "#ebe9ff",
-                "blue": "#4c69df", "blue_hover": "#3d58c1", "selection": "#edeef6",
-                "danger": "#6478a7", "danger_soft": "#edf0f7", "disabled": "#a7aab5",
-                "ws_green": "#157347", "ws_border": "#198754", "teal": "#00796b",
-            }
-        return f"""
-            QMainWindow, QWidget {{ background: {c['base']}; color: {c['text']}; font-size: {base_font}; }}
-            QLabel, QCheckBox, QRadioButton, QWidget#transparentContainer {{ background: transparent; }}
-            QListWidget#trackedChannelsList {{ background: {c['field']}; color: {c['teal']}; border: 1px solid {c['border']}; border-radius: 5px; font-size: {small_font}; }}
-            QLabel#watershedInstructions {{ background: {c['raised']}; color: {c['muted']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 6px 8px; font-size: {small_font}; }}
-            QFrame#regInstructionsFrame, QFrame#manualInstructionsFrame {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 6px 8px; }}
-            QLabel#regWorkflowLabel, QLabel#manualInstructionsLabel {{ color: {c['muted']}; font-size: {small_font}; }}
-            QLabel#trajectoryStatsLabel {{ background: {c['raised']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 4px; padding: 6px; font-family: monospace; font-size: {small_font}; }}
-            QGroupBox#watershedThresholdGroup {{ background: {c['surface']}; color: {c['ws_green']}; border: 2px solid {c['ws_border']}; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: bold; font-size: {base_font}; }}
-            QGroupBox#watershedThresholdGroup::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color: {c['ws_green']}; }}
-            QSlider#watershedThresholdSlider::groove:horizontal {{ border: 1px solid {c['border_hi']}; height: 8px; background: {c['raised']}; border-radius: 4px; }}
-            QSlider#watershedThresholdSlider::handle:horizontal {{ background: {c['ws_green']}; border: 2px solid {c['ws_border']}; width: 18px; height: 18px; margin: -6px 0; border-radius: 9px; }}
-            QSlider#watershedThresholdSlider::sub-page:horizontal {{ background: {c['ws_border']}; border-radius: 4px; }}
-            QSlider#trackingThresholdSlider::groove:horizontal {{ border: 1px solid {c['border_hi']}; height: 6px; background: {c['raised']}; border-radius: 3px; }}
-            QSlider#trackingThresholdSlider::handle:horizontal {{ background: {c['teal']}; border: 2px solid {c['teal']}; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; }}
-            QSlider#trackingThresholdSlider::sub-page:horizontal {{ background: {c['teal']}; border-radius: 3px; }}
-            QFrame#auroraHeader {{ background: {c['surface']}; border-bottom: 1px solid {c['border']}; }}
-            QLabel#auroraLogo {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 6px; }}
-            QFrame#auroraDivider {{ color: {c['border_hi']}; }}
-            QWidget#auroraNavigation {{ background: transparent; }}
-            QToolButton#auroraTab {{ background: transparent; color: {c['muted']}; border: none; border-bottom: 3px solid transparent; border-radius: 5px; padding: 8px 4px 6px; font-size: {small_font}; font-weight: 600; }}
-            QToolButton#auroraTab:hover:!checked {{ background: {c['raised']}; color: {c['text']}; }}
-            QToolButton#auroraTab:checked {{ color: {c['accent']}; border-bottom-color: {c['accent']}; background: {c['accent_soft']}; }}
-            QCheckBox#themeToggle {{ color: {c['muted']}; spacing: 5px; padding-right: 6px; min-width: 68px; font-size: {small_font}; font-weight: 600; }}
-            QCheckBox#themeToggle::indicator {{ width: 28px; height: 16px; border: 1px solid {c['border_hi']}; border-radius: 8px; background: {c['raised']}; image: none; }}
-            QCheckBox#themeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
-            QLabel#trackingModeLabel {{ color: {c['muted']}; font-size: {small_font}; font-weight: 600; }}
-            QCheckBox#trackingModeToggle {{ color: {c['text']}; spacing: 6px; min-width: 84px; font-size: {small_font}; font-weight: 700; }}
-            QCheckBox#trackingModeToggle::indicator {{ width: 44px; height: 22px; border: 1px solid {c['border_hi']}; border-radius: 11px; background: {c['raised']}; image: none; }}
-            QCheckBox#trackingModeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
-            QGroupBox#trackingSourceGroup,
-            QGroupBox#trackingThresholdGroup,
-            QGroupBox#trackingActionGroup,
-            QGroupBox#trackingParametersGroup {{ margin-top: 4px; padding: 4px 8px 6px; }}
-
-            QTabWidget::pane {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 8px; top: -1px; }}
-            QTabBar::tab {{ background: transparent; color: {c['muted']}; border: none; border-bottom: 2px solid transparent; padding: 8px 11px 7px; font-weight: 600; }}
-            QTabBar::tab:selected {{ color: {c['accent']}; border-bottom-color: {c['accent']}; }}
-            QTabBar::tab:hover:!selected {{ color: {c['text']}; background: {c['raised']}; }}
-
-            QGroupBox {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 8px; margin-top: 12px; padding: 10px 8px 8px; font-weight: 700; }}
-            QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 10px; padding: 0 5px; color: {c['muted']}; }}
-            QGroupBox#frameRangeGroup {{ margin-top: 8px; padding: 5px 6px 4px; }}
-            QGroupBox#frameRangeGroup::title {{ left: 8px; color: {c['faint']}; }}
-            QLabel#frameRangeMeta, QLabel#frameRangeSummary {{ color: {c['muted']}; font-size: {small_font}; }}
-            QLabel#frameRangeStatus {{ color: {c['faint']}; font-size: {tiny_font}; }}
-
-            QPushButton {{ background: {c['raised']}; color: {c['text']}; border: 1px solid {c['border_hi']}; border-radius: 6px; padding: 6px 11px; min-height: 18px; font-weight: 600; }}
-            QPushButton:hover {{ background: {c['selection']}; border-color: {c['accent']}; }}
-            QPushButton:pressed {{ padding-top: 7px; padding-bottom: 5px; }}
-            QPushButton:checked {{ background: {c['accent_soft']}; color: {c['accent']}; border-color: {c['accent']}; }}
-            QPushButton[buttonRole="primary"] {{ background: {c['accent']}; color: #ffffff; border-color: {c['accent']}; }}
-            QPushButton[buttonRole="primary"]:hover {{ background: {c['accent_hover']}; border-color: {c['accent_hover']}; }}
-            QPushButton[buttonRole="export"] {{ background: transparent; color: {c['blue']}; border-color: {c['blue']}; }}
-            QPushButton[buttonRole="export"]:hover {{ color: {c['blue_hover']}; border-color: {c['blue_hover']}; background: {c['selection']}; }}
-            QPushButton[buttonRole="danger"] {{ background: {c['danger_soft']}; color: {c['danger']}; border-color: {c['danger']}; }}
-            QPushButton:disabled {{ background: {c['raised']}; color: {c['disabled']}; border-color: {c['border']}; }}
-
-            QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QAbstractSpinBox {{ background: {c['field']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 5px; padding: 5px 7px; selection-background-color: {c['selection']}; }}
-            QComboBox, QAbstractSpinBox {{ padding-right: 20px; }}
-            QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover {{ border-color: {c['border_hi']}; }}
-            QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{ border-color: {c['accent']}; }}
-            QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {{ color: {c['disabled']}; background: {c['surface']}; border-color: {c['border']}; }}
-            QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 20px; }}
-            QComboBox::down-arrow {{ image: url("{icons['chevron_down']}"); width: 10px; height: 10px; }}
-            QAbstractSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 18px; border: none; border-left: 1px solid {c['border']}; border-top-right-radius: 4px; background: transparent; }}
-            QAbstractSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 18px; border: none; border-left: 1px solid {c['border']}; border-bottom-right-radius: 4px; background: transparent; }}
-            QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{ background: {c['selection']}; }}
-            QAbstractSpinBox::up-arrow {{ image: url("{icons['spin_up']}"); width: 8px; height: 5px; }}
-            QAbstractSpinBox::down-arrow {{ image: url("{icons['spin_down']}"); width: 8px; height: 5px; }}
-
-            QTreeWidget, QListWidget, QTableWidget {{ background: {c['field']}; alternate-background-color: {c['surface']}; border: 1px solid {c['border']}; border-radius: 6px; gridline-color: {c['border']}; outline: none; }}
-            QTreeWidget::item, QListWidget::item, QTableWidget::item {{ padding: 5px; }}
-            QTreeWidget::item:hover, QListWidget::item:hover {{ background: {c['raised']}; }}
-            QTreeWidget::item:selected, QListWidget::item:selected, QTableWidget::item:selected {{ background: {c['selection']}; color: {c['text']}; }}
-            QHeaderView::section {{ background: {c['raised']}; color: {c['muted']}; border: none; border-bottom: 1px solid {c['border']}; padding: 6px; font-weight: 700; }}
-
-            QSlider::groove:horizontal {{ height: 4px; background: {c['border']}; border-radius: 2px; }}
-            QSlider::sub-page:horizontal {{ background: {c['accent']}; border-radius: 2px; }}
-            QSlider::handle:horizontal {{ background: {c['raised']}; border: 2px solid {c['accent']}; width: 13px; margin: -6px 0; border-radius: 7px; }}
-            QSlider::groove:horizontal:disabled {{ background: {c['border']}; }}
-            QSlider::sub-page:horizontal:disabled {{ background: {c['disabled']}; }}
-            QSlider::handle:horizontal:disabled {{ background: {c['surface']}; border: 2px solid {c['disabled']}; }}
-            QSlider::groove:vertical {{ width: 4px; background: {c['border']}; border-radius: 2px; }}
-            QSlider::handle:vertical {{ background: {c['raised']}; border: 2px solid {c['accent']}; height: 13px; margin: 0 -6px; border-radius: 7px; }}
-            QLabel:disabled {{ color: {c['disabled']}; }}
-
-            QCheckBox, QRadioButton {{ color: {c['muted']}; spacing: 6px; }}
-            QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; border: 1px solid {c['border_hi']}; background: {c['field']}; }}
-            QCheckBox::indicator {{ border-radius: 4px; }}
-            QRadioButton::indicator {{ border-radius: 8px; }}
-            QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: url("{icons['check_white']}"); }}
-            QRadioButton::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
-
-            QScrollArea {{ background: transparent; border: none; }}
-            QScrollBar:vertical {{ background: transparent; width: 9px; margin: 1px; }}
-            QScrollBar::handle:vertical {{ background: {c['border_hi']}; min-height: 28px; border-radius: 4px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-            QScrollBar:horizontal {{ background: transparent; height: 9px; margin: 1px; }}
-            QScrollBar::handle:horizontal {{ background: {c['border_hi']}; min-width: 28px; border-radius: 4px; }}
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
-            QToolTip {{ background: {c['raised']}; color: {c['text']}; border: 1px solid {c['border_hi']}; border-radius: 5px; padding: 6px; }}
-            QStatusBar {{ background: {c['surface']}; color: {c['muted']}; border-top: 1px solid {c['border']}; }}
-        """
+        return build_aurora_stylesheet(dark)
 
 
 class AuroraV4GUI(AuroraGUI):
@@ -23926,101 +22663,7 @@ class GUI(AuroraV4GUI):
     @staticmethod
     def _stylesheet(dark: bool) -> str:
         """Extend Aurora v4 with the Export workspace card system."""
-        base = AuroraV4GUI._stylesheet(dark)
-        regular_font = _aurora_font_size(12)
-        small_font = _aurora_font_size(10)
-        tiny_font = _aurora_font_size(9)
-        if dark:
-            surface, raised, border, text, muted, accent, accent_soft = (
-                "#1c1d24", "#24262f", "#343741", "#f3f4f7", "#a9adb8", "#9b8cff", "#302c50"
-            )
-        else:
-            surface, raised, border, text, muted, accent, accent_soft = (
-                "#fbfbfd", "#ffffff", "#d8d9e0", "#22242b", "#626775", "#7162db", "#ebe9ff"
-            )
-        return base + f"""
-            QFrame#importSourceCard, QFrame#importControlsCard, QFrame#importDetailsCard {{
-                background-color: {surface}; border: 1px solid {border}; border-radius: 8px;
-            }}
-            QFrame#importCanvasFooter {{ background: transparent; border: none; }}
-            QFrame#importCompactRange, QFrame#importExportCard {{
-                background-color: {surface}; border: 1px solid {border}; border-radius: 7px;
-            }}
-            QLabel#importFileStatus {{
-                color: {accent}; background-color: {accent_soft}; border-radius: 8px;
-                padding: 3px 7px; font-size: {tiny_font}; font-weight: 700;
-            }}
-            QTreeWidget#importImageTree {{
-                background-color: {raised}; border: 1px solid {border}; border-radius: 5px;
-            }}
-            QTreeWidget#importImageTree::item {{ padding: 3px 6px; }}
-            QTreeWidget#importImageTree::item:selected {{
-                background-color: {accent_soft}; color: {text};
-            }}
-            QTabWidget#importChannelControls::pane {{
-                border: 1px solid {border}; border-radius: 5px; background-color: {raised};
-            }}
-            QTabWidget#importChannelControls QTabBar::tab {{ padding: 5px 9px 4px; min-width: 38px; }}
-            QScrollArea#importMetadataScroll {{
-                background-color: {raised}; border: 1px solid {border}; border-radius: 5px;
-            }}
-            QScrollArea#importSidebarScroll {{ background: transparent; border: none; }}
-            QWidget#importSidebarContent {{ background: transparent; }}
-            QFrame#exportHeader, QFrame#exportNotesCard, QFrame#exportSelectionCard,
-            QFrame#exportActionBar {{
-                background-color: {surface};
-                border: 1px solid {border};
-                border-radius: 8px;
-            }}
-            QLabel#exportTitle {{ color: {text}; font-size: {_aurora_font_size(14)}; font-weight: 750; }}
-            QLabel#exportSubtitle, QLabel#exportHint {{ color: {muted}; font-size: {small_font}; }}
-            QLabel#exportCardTitle {{ color: {text}; font-size: {regular_font}; font-weight: 750; }}
-            QLabel#exportFieldLabel {{ color: {muted}; font-size: {small_font}; font-weight: 700; }}
-            QLabel#exportSelectionSummary {{
-                color: {accent}; background-color: {accent_soft}; border-radius: 9px;
-                padding: 3px 8px; font-size: {small_font}; font-weight: 700;
-            }}
-            QLabel#exportActionSummary {{ color: {muted}; font-size: {small_font}; font-weight: 700; }}
-            QTableWidget#exportTable {{
-                background-color: {raised}; border: 1px solid {border}; border-radius: 6px;
-                alternate-background-color: {surface};
-            }}
-            QTableWidget#exportTable::item {{ padding: 5px 8px; }}
-            QTableWidget#exportTable::item:selected {{ background-color: {accent_soft}; color: {text}; }}
-            QTableWidget#exportTable QWidget#exportCheckboxHolder {{ background: transparent; }}
-            QTableWidget#exportTable QCheckBox {{ padding: 0; spacing: 0; }}
-            QTableWidget#exportTable QCheckBox::indicator {{ width: 16px; height: 16px; }}
-            QPushButton#exportPrimaryButton {{
-                background-color: {accent}; color: white; border-color: {accent}; min-width: 158px;
-            }}
-            QFrame#compactCanvasToolbar {{
-                background-color: {surface}; border: 1px solid {border}; border-radius: 6px;
-            }}
-            QToolButton#compactCanvasTool {{
-                background: transparent; color: {muted}; border: 1px solid transparent;
-                border-radius: 4px; padding: 3px 6px; font-size: {small_font}; font-weight: 650;
-            }}
-            QToolButton#compactCanvasTool:hover {{
-                color: {text}; background-color: {accent_soft}; border-color: {accent};
-            }}
-            QToolButton#compactCanvasTool:checked {{
-                color: {accent}; background-color: {accent_soft}; border-color: {accent};
-            }}
-            QToolButton#compactCanvasMore {{
-                color: {muted}; background: transparent; border: 1px solid transparent;
-                border-radius: 4px; padding: 1px 7px 4px; font-size: 17px;
-            }}
-            QToolButton#compactCanvasMore:hover {{
-                color: {text}; background-color: {accent_soft}; border-color: {accent};
-            }}
-            QLabel#compactCanvasCoordinates {{
-                color: {muted}; background: transparent; padding: 2px 5px;
-                font-size: {tiny_font}; font-family: monospace;
-            }}
-            QMenu {{ background-color: {surface}; color: {text}; border: 1px solid {border}; padding: 4px; }}
-            QMenu::item {{ padding: 6px 22px 6px 10px; border-radius: 4px; }}
-            QMenu::item:selected {{ background-color: {accent_soft}; color: {accent}; }}
-        """
+        return AuroraV4GUI._stylesheet(dark) + build_export_workspace_stylesheet(dark)
 
 
 def main():

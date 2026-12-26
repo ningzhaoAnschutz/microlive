@@ -159,6 +159,7 @@ artifacts = [
     "microlive/data/icons/icon_micro.png",
 ]
 exclude = [
+    "microlive/gui/security_app.py",
     "*.log",
     "**/micro_gui.log",
     "**/__pycache__",
@@ -181,6 +182,8 @@ artifacts = [
     "microlive/data/icons/icon_micro.png",
 ]
 exclude = [
+    # Local immutable GUI baseline copy (never distributed)
+    "microlive/gui/security_app.py",
     # Exclude development/research files from source distribution
     "/modeling",
     "/notebooks",

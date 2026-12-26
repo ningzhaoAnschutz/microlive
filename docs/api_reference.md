@@ -39,6 +39,11 @@ Main PyQt5 GUI module. Houses the `GUI` application window and supporting classe
 
 **Classes:** `CompactCanvasToolbar`, `MicroLiveGUI` (`MicroLiveGUI -> AuroraGUI -> AuroraV4GUI -> GUI`)
 
+**Companion modules (re-exported by `microlive.gui.app` for backward compatibility):**
+- `microlive.gui.plots` — `Plots` and `_percentile_ylim_bounds`
+- `microlive.gui.metadata` — `Metadata`
+- `microlive.gui.styles` — Aurora palette, QSS stylesheet, and DPI/metric helpers (`build_aurora_palette`, `build_aurora_stylesheet`, `build_export_workspace_stylesheet`)
+
 ---
 
 ### `Plots` *(gui)*
@@ -169,8 +174,6 @@ __init__(icon_path=None)
 | `on_remove_unpaired_cells_changed(state)` | Toggle unpaired-cell removal |
 | `on_keep_center_cell_changed(state)` | Toggle keep-center-cell mode |
 | `get_border_touching_labels(masks)` | Return labels touching image border |
-| `remove_labels_and_reindex(masks, labels_to_remove)` | Delete labels and reindex |
-| `reindex_masks(masks)` | Renumber mask labels sequentially |
 | `get_closest_cell_to_center(mask)` | Find label nearest image center |
 
 #### Photobleaching

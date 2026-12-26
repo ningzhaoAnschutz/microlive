@@ -1808,25 +1808,29 @@ def test_ml_threshold_spinbox_calibrated_range_and_reset(design_window):
 
 
 def test_gui_close_event_closes_pyplot_figures(qapp):
-    """Closing a GUI window must release its pyplot-registered figures."""
+    """OO Figure init leaks no pyplot managers, and closeEvent still closes attached pyplot figures."""
+    before_fignums = set(plt.get_fignums())
+    extra_fig = None
     with _standalone_gui_window(qapp) as temp_win:
-        tracked_nums = [
-            getattr(temp_win, attr).number
-            for attr in (
-                'figure_display',
-                'figure_segmentation',
-                'figure_tracking',
-                'figure_threshold_hist',
-                'figure_msd',
-                'figure_distribution',
-                'figure_time_course',
-                'figure_tracking_vis',
-            )
-            if hasattr(temp_win, attr)
-        ]
-        assert len(tracked_nums) == 8
-    remaining = set(plt.get_fignums())
-    assert all(num not in remaining for num in tracked_nums)
+        for attr in (
+            'figure_display',
+            'figure_segmentation',
+            'figure_tracking',
+            'figure_threshold_hist',
+            'figure_msd',
+            'figure_distribution',
+            'figure_time_course',
+            'figure_tracking_vis',
+        ):
+            fig = getattr(temp_win, attr, None)
+            assert fig is not None, f"Missing {attr}"
+            assert getattr(fig, 'number', None) is None, f"{attr} should not be registered with pyplot"
+        assert set(plt.get_fignums()) == before_fignums
+
+        extra_fig = plt.figure()
+        assert extra_fig.number in set(plt.get_fignums())
+        temp_win.figure_display = extra_fig
+    assert extra_fig.number not in set(plt.get_fignums())
 
 
 def test_windows_spot_scaling_and_playback_fast_path(design_window, monkeypatch):
@@ -3543,3 +3547,361 @@ def test_cellpose_v3_gui_controls_and_projection_modes(design_window):
             win._run_cellpose_compartment("cyto")
         assert captured["image"].shape == (16, 16, 1)
         assert float(captured["image"].mean()) == pytest.approx(30.0)
+
+
+# =============================================================================
+# Wave 1 GUI Audit Regression Tests (UI-01 through UI-07, UI-09)
+# All data below is explicitly synthetic.
+# =============================================================================
+
+
+def test_wave1_zero_pyplot_figure_managers_on_init(qapp):
+    """UI-01: Instantiating GUI must not leak any global matplotlib pyplot figure managers."""
+    import matplotlib._pylab_helpers as mpl_helpers
+
+    for mgr in list(mpl_helpers.Gcf.get_all_fig_managers()):
+        mpl_helpers.Gcf.destroy(mgr)
+
+    with _standalone_gui_window(qapp):
+        assert len(mpl_helpers.Gcf.get_all_fig_managers()) == 0
+
+
+@pytest.mark.parametrize("fit_type", ["linear", "exponential"])
+def test_wave1_decorr_slider_updates_tagged_axhline(design_window, fit_type):
+    """UI-02: Decorrelation threshold lines from Plots.plot_autocorrelation are tagged and updated."""
+    win = design_window
+    lags = np.arange(0, 15, dtype=float)
+    mean_corr = np.exp(-lags / 4.0)
+    err_corr = np.full_like(mean_corr, 0.05)
+
+    win.figure_correlation.clear()
+    ax = win.figure_correlation.add_subplot(111)
+    win.plots.plot_autocorrelation(
+        mean_correlation=mean_corr,
+        error_correlation=err_corr,
+        lags=lags,
+        fit_type=fit_type,
+        de_correlation_threshold=0.1,
+        axes=ax,
+    )
+    tagged = [ln for ln in ax.get_lines() if getattr(ln, "_is_decorr_line", False)]
+    assert len(tagged) >= 1
+
+    win._on_decorr_slider_label_update(250)  # 0.250
+    for ln in tagged:
+        ydata = np.asarray(ln.get_ydata(), dtype=float)
+        assert np.allclose(ydata, [0.25, 0.25])
+
+
+def test_wave1_crosscorr_x_lag_slider_preserves_negative_lags(design_window):
+    """UI-03: X-axis max lag slider applies symmetric (-max_time, max_time) limits on cross-correlation."""
+    win = design_window
+    prev_results = getattr(win, "correlation_results", [])
+    try:
+        lags = np.arange(-15, 16, dtype=float)
+        mean_cc = np.exp(-(lags ** 2) / 18.0)
+        err_cc = np.full_like(mean_cc, 0.05)
+        win.correlation_results = [
+            {
+                "type": "crosscorrelation",
+                "channel": (0, 1),
+                "mean_corr": mean_cc,
+                "std_corr": err_cc,
+                "lags": lags,
+                "step_size_in_sec": 1.0,
+                "normalize_plot_with_g0": False,
+                "start_lag": 0,
+            }
+        ]
+        win.display_correlation_plot()
+        win._update_x_axis_limit(10.0)
+        assert win.figure_correlation.axes[0].get_xlim() == pytest.approx((-10.0, 10.0))
+
+        # Autocorrelation stays (0, max_time)
+        lags_ac = np.arange(0, 16, dtype=float)
+        win.correlation_results = [
+            {
+                "type": "autocorrelation",
+                "channel": 0,
+                "mean_corr": np.exp(-lags_ac / 4.0),
+                "std_corr": np.full_like(lags_ac, 0.05),
+                "lags": lags_ac,
+                "step_size_in_sec": 1.0,
+                "normalize_plot_with_g0": False,
+                "start_lag": 0,
+            }
+        ]
+        win.display_correlation_plot()
+        win._update_x_axis_limit(10.0)
+        assert win.figure_correlation.axes[0].get_xlim() == pytest.approx((0.0, 10.0))
+    finally:
+        win.correlation_results = prev_results
+
+
+def test_wave1_negative_y_min_percentile_no_crash_and_normalized_ylim_scale(design_window):
+    """UI-04: Negative y_min_percentile never raises ValueError, and _update_y_axis_limits honors normalization."""
+    win = design_window
+    prev_results = getattr(win, "correlation_results", [])
+    prev_min_pct = win.correlation_min_percentile_input.value()
+    prev_max_pct = win.correlation_max_percentile_input.value()
+    try:
+        lags_ac = np.arange(0, 20, dtype=float)
+        raw_ac = 1e5 * np.exp(-lags_ac / 5.0)
+        err_ac = 1e3 * np.ones_like(raw_ac)
+
+        # Direct Plots helpers with y_min_percentile=-5.0
+        win.figure_correlation.clear()
+        ax_ac = win.figure_correlation.add_subplot(111)
+        win.plots.plot_autocorrelation(
+            mean_correlation=raw_ac,
+            error_correlation=err_ac,
+            lags=lags_ac,
+            normalize_plot_with_g0=True,
+            y_min_percentile=-5.0,
+            y_max_percentile=95.0,
+            axes=ax_ac,
+        )
+        lo, hi = ax_ac.get_ylim()
+        assert np.isfinite(lo) and np.isfinite(hi) and lo < hi
+
+        lags_cc = np.arange(-10, 11, dtype=float)
+        raw_cc = 1e4 * np.exp(-(lags_cc ** 2) / 10.0)
+        err_cc = 1e2 * np.ones_like(raw_cc)
+        win.figure_correlation.clear()
+        ax_cc = win.figure_correlation.add_subplot(111)
+        win.plots.plot_crosscorrelation(
+            mean_correlation=raw_cc,
+            error_correlation=err_cc,
+            lags=lags_cc,
+            normalize_plot_with_g0=True,
+            y_min_percentile=-5.0,
+            y_max_percentile=95.0,
+            axes=ax_cc,
+        )
+        lo, hi = ax_cc.get_ylim()
+        assert np.isfinite(lo) and np.isfinite(hi) and lo < hi
+
+        # GUI.display_correlation_plot single & multi-auto with -5%
+        win.correlation_min_percentile_input.blockSignals(True)
+        win.correlation_max_percentile_input.blockSignals(True)
+        win.correlation_min_percentile_input.setValue(-5.0)
+        win.correlation_max_percentile_input.setValue(95.0)
+        win.correlation_min_percentile_input.blockSignals(False)
+        win.correlation_max_percentile_input.blockSignals(False)
+
+        res_single = {
+            "type": "autocorrelation",
+            "channel": 0,
+            "mean_corr": raw_ac,
+            "std_corr": err_ac,
+            "lags": lags_ac,
+            "step_size_in_sec": 1.0,
+            "normalize_plot_with_g0": True,
+            "start_lag": 0,
+            "correlations_array": None,
+        }
+        win.correlation_results = [res_single]
+        win.display_correlation_plot()
+        win._update_y_axis_limits(5.0, 95.0)
+        lo, hi = win.figure_correlation.axes[0].get_ylim()
+        assert np.isfinite(lo) and np.isfinite(hi) and lo < hi
+        assert abs(hi) < 10.0  # normalized O(1) scale, not raw 1e5
+
+        win.correlation_results = [res_single, dict(res_single, channel=1, mean_corr=0.8 * raw_ac)]
+        win.display_correlation_plot()
+        lo, hi = win.figure_correlation.axes[0].get_ylim()
+        assert np.isfinite(lo) and np.isfinite(hi) and lo < hi
+    finally:
+        win.correlation_results = prev_results
+        win.correlation_min_percentile_input.blockSignals(True)
+        win.correlation_max_percentile_input.blockSignals(True)
+        win.correlation_min_percentile_input.setValue(prev_min_pct)
+        win.correlation_max_percentile_input.setValue(prev_max_pct)
+        win.correlation_min_percentile_input.blockSignals(False)
+        win.correlation_max_percentile_input.blockSignals(False)
+
+
+def test_wave1_reset_correlation_tab_stops_pending_recompute_timer(design_window):
+    """UI-05: reset_correlation_tab must cancel any active debounce timer."""
+    win = design_window
+    prev_tracked = getattr(win, "has_tracked", False)
+    prev_results = getattr(win, "correlation_results", [])
+    try:
+        win.has_tracked = True
+        win.correlation_results = [{"type": "autocorrelation"}]
+        win._trigger_correlation_recompute()
+        assert win._correlation_recompute_timer is not None
+        assert win._correlation_recompute_timer.isActive() is True
+
+        win.reset_correlation_tab()
+        assert win._correlation_recompute_timer.isActive() is False
+    finally:
+        if getattr(win, "_correlation_recompute_timer", None) is not None:
+            win._correlation_recompute_timer.stop()
+        win.has_tracked = prev_tracked
+        win.correlation_results = prev_results
+
+
+def test_wave1_tab_switch_preserves_selected_tracking_channel(design_window):
+    """UI-06: Switching away and back to Tabs 7, 8, and 9 preserves the selected tracking channel."""
+    win = design_window
+    prev_tracked = getattr(win, "tracked_channels", [])
+    prev_has_tracked = getattr(win, "has_tracked", False)
+    prev_df = getattr(win, "df_tracking", pd.DataFrame())
+    prev_tab = win.tabs.currentIndex()
+    try:
+        win.tracked_channels = [0, 1]
+        win.has_tracked = True
+        win.df_tracking = pd.DataFrame(
+            {
+                "frame": [0, 0],
+                "particle": [0, 0],
+                "unique_particle": ["0_0_0", "0_1_0"],
+                "cell_id": [0, 0],
+                "spot_type": [0, 1],
+                "x": [8.0, 8.0],
+                "y": [8.0, 8.0],
+                "z": [0.0, 0.0],
+            }
+        )
+        win.channel_names = ["Ch0", "Ch1"]
+        if hasattr(win, "populate_colocalization_channels"):
+            win.populate_colocalization_channels()
+
+        for tab_idx, combo in [
+            (7, win.time_course_tracking_channel_combo),
+            (8, win.correlation_tracking_channel_combo),
+            (9, win.colocalization_tracking_channel_combo),
+        ]:
+            win.tabs.setCurrentIndex(tab_idx)
+            idx1 = combo.findData(1)
+            assert idx1 >= 0
+            combo.setCurrentIndex(idx1)
+            win.tabs.setCurrentIndex(0)
+            win.tabs.setCurrentIndex(tab_idx)
+            assert combo.currentData() == 1
+            if tab_idx == 9 and hasattr(win, "channel_combo_box_1") and win.channel_combo_box_1.count() >= 2:
+                assert win.channel_combo_box_1.currentIndex() == 1
+    finally:
+        win.tracked_channels = prev_tracked
+        win.has_tracked = prev_has_tracked
+        win.df_tracking = prev_df
+        win.tabs.setCurrentIndex(prev_tab)
+
+
+def test_wave1_reset_all_state_sets_active_mask_source_none(design_window):
+    """UI-07: reset_all_state clears _active_mask_source to 'none'."""
+    win = design_window
+    with (
+        patch.object(QMessageBox, "information", lambda *a, **k: None),
+        patch.object(QMessageBox, "warning", lambda *a, **k: None),
+        patch.object(QMessageBox, "critical", lambda *a, **k: None),
+    ):
+        win._active_mask_source = "cellpose"
+        win.reset_all_state()
+        assert win._active_mask_source == "none"
+
+
+# =============================================================================
+# Wave 2 GUI Deduplication & Dead-Code Removal Regression Tests
+# All data below is explicitly synthetic.
+# =============================================================================
+
+
+def test_wave2_attach_zoom_selector_detaches_previous_without_callback_leak(design_window):
+    """_attach_zoom_selector deactivates/disconnects prior selectors without leaking callbacks."""
+    win = design_window
+    canvas = win.canvas_display
+
+    def _counts():
+        cbs = canvas.callbacks.callbacks
+        return {
+            ev: len(cbs.get(ev, {}))
+            for ev in ("button_press_event", "motion_notify_event", "button_release_event")
+        }
+
+    first = win._attach_zoom_selector("display_zoom_selector", win.ax_display, win._on_display_zoom_select)
+    baseline = _counts()
+    prev = first
+
+    # Re-attach repeatedly on the same axes
+    for _ in range(3):
+        nxt = win._attach_zoom_selector("display_zoom_selector", win.ax_display, win._on_display_zoom_select)
+        assert prev.get_active() is False
+        assert nxt is win.display_zoom_selector
+        assert _counts() == baseline
+        prev = nxt
+
+    # Re-attach repeatedly on fresh subplots
+    for _ in range(3):
+        win.figure_display.clear()
+        win.ax_display = win.figure_display.add_subplot(111)
+        nxt = win._attach_zoom_selector("display_zoom_selector", win.ax_display, win._on_display_zoom_select)
+        assert prev.get_active() is False
+        assert nxt is win.display_zoom_selector
+        assert _counts() == baseline
+        prev = nxt
+
+
+def test_wave2_configure_z_sliders_sets_ranges_without_premature_replot(design_window):
+    """_configure_z_sliders updates ranges/labels with signals blocked and zero premature replots."""
+    win = design_window
+    calls = {"display": 0, "tracking": 0}
+    with (
+        patch.object(win, "plot_image", lambda *a, **k: calls.__setitem__("display", calls["display"] + 1)),
+        patch.object(win, "plot_tracking", lambda *a, **k: calls.__setitem__("tracking", calls["tracking"] + 1)),
+    ):
+        win._configure_z_sliders(5)
+        for s_attr, l_attr in (("z_slider_display", "z_label_display"), ("z_slider_tracking", "z_label_tracking")):
+            slider = getattr(win, s_attr)
+            assert (slider.minimum(), slider.maximum(), slider.value()) == (0, 5, 5)
+            assert getattr(win, l_attr).text() == "Max"
+        assert calls == {"display": 0, "tracking": 0}
+
+        win._configure_z_sliders(1)
+        for s_attr, l_attr in (("z_slider_display", "z_label_display"), ("z_slider_tracking", "z_label_tracking")):
+            slider = getattr(win, s_attr)
+            assert (slider.minimum(), slider.maximum(), slider.value()) == (0, 0, 0)
+            assert getattr(win, l_attr).text() == "Max"
+        assert calls == {"display": 0, "tracking": 0}
+
+
+def test_wave2_dead_code_methods_removed_and_single_rectangle_selector_site():
+    """Approved dead-code methods are deleted and RectangleSelector has one shared helper site."""
+    assert not hasattr(GUI, "_remove_labels_from_tyx")
+    assert not hasattr(GUI, "remove_labels_and_reindex")
+    assert not hasattr(GUI, "reindex_masks")
+    assert hasattr(GUI, "_attach_zoom_selector")
+    assert hasattr(GUI, "_configure_z_sliders")
+    app_src = Path(gui_app.__file__).read_text(encoding="utf-8")
+    assert app_src.count("RectangleSelector(") == 1
+
+
+def test_wave3_modularized_gui_exports_and_style_parity():
+    """Wave 3 modules are re-exported identically from app.py and excluded cleanly in pyproject.toml."""
+    from microlive.gui import metadata as metadata_mod
+    from microlive.gui import plots as plots_mod
+    from microlive.gui import styles as styles_mod
+
+    assert plots_mod.Plots is gui_app.Plots
+    assert plots_mod._percentile_ylim_bounds is gui_app._percentile_ylim_bounds
+    assert metadata_mod.Metadata is gui_app.Metadata
+
+    for dark in (True, False):
+        assert styles_mod.build_aurora_stylesheet(dark) == gui_app.AuroraGUI._stylesheet(dark)
+        assert gui_app.GUI._stylesheet(dark) == (
+            gui_app.AuroraV4GUI._stylesheet(dark)
+            + styles_mod.build_export_workspace_stylesheet(dark)
+        )
+
+    assert styles_mod.build_aurora_palette(True).color(QPalette.Window).name().lower() == "#15161b"
+    assert styles_mod.build_aurora_palette(False).color(QPalette.Window).name().lower() == "#f2f2f5"
+
+    pyproject = (Path(gui_app.__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    wheel_section = pyproject.split("[tool.hatch.build.targets.wheel]", 1)[1].split("[tool.hatch.build.targets.sdist]", 1)[0]
+    sdist_section = pyproject.split("[tool.hatch.build.targets.sdist]", 1)[1].split("# =============================================================================", 1)[0]
+    assert "microlive/gui/security_app.py" in wheel_section
+    assert "microlive/gui/security_app.py" in sdist_section
+
+
+
