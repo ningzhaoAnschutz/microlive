@@ -916,6 +916,7 @@ class MicroLiveGUI(QMainWindow):
 
     def _invalidate_mask_dependent_state(self):
         """Invalidate photobleaching and all tracking/downstream results after any mask change."""
+        self._tracking_mask_overlay_cache = {}
         self.corrected_image = None
         self.photobleaching_calculated = False
         self.photobleaching_data = None
@@ -1762,6 +1763,20 @@ class MicroLiveGUI(QMainWindow):
         self.reset_cellpose_tab()
         
         # Reset shared state variables
+        for t_attr in (
+            '_watershed_debounce_timer',
+            '_threshold_debounce_timer',
+            '_msd_debounce_timer',
+        ):
+            t_obj = getattr(self, t_attr, None)
+            if t_obj is not None:
+                t_obj.stop()
+        self._tracking_mask_overlay_cache = {}
+        self._tracking_im = None
+        self._dist_coloc_im = None
+        self._vis_cached_layout = None
+        self._tracking_canvas_dirty = False
+        self._threshold_hist_dirty = False
         self.has_tracked = False
         self.photobleaching_calculated = False
         self.detected_spots_frame = None
@@ -2193,7 +2208,7 @@ class MicroLiveGUI(QMainWindow):
         return True, values
 
     def onChannelParamsChanged(self, channel, params):
-        """Handle display parameter changes for a channel and refresh all views."""
+        """Handle display parameter changes for a channel and refresh active views."""
         self.channelDisplayParams[channel] = dict(params)
         if self.merged_mode:
             self.merge_color_channels()
@@ -2201,7 +2216,8 @@ class MicroLiveGUI(QMainWindow):
             self.plot_image()
             if hasattr(self, 'min_percentile_spinbox_tracking'):
                 self.update_tracking_sliders()
-        self.plot_segmentation()
+        if self.tabs.currentIndex() == 2:
+            self.plot_segmentation()
         self.plot_tracking()
 
     def create_channel_buttons(self):
@@ -3816,7 +3832,7 @@ class MicroLiveGUI(QMainWindow):
         source_actions.setSpacing(6)
         self.close_file_button.setParent(source_card)
         self.close_all_files_button.setParent(source_card)
-        source_button_height = _aurora_metric(26, 34)
+        source_button_height = _aurora_metric(26, 28)
         self.close_file_button.setFixedHeight(source_button_height)
         self.close_all_files_button.setFixedHeight(source_button_height)
         source_actions.addWidget(self.close_file_button)
@@ -6237,6 +6253,15 @@ class MicroLiveGUI(QMainWindow):
         else:
             logging.warning("No image loaded")
 
+    def _on_watershed_threshold_slider_moved(self, value):
+        """Update label immediately; debounce full watershed recompute while dragging."""
+        if hasattr(self, 'watershed_threshold_label'):
+            self.watershed_threshold_label.setText(f"{value / 100.0:.2f}")
+        if self.watershed_threshold_slider.isSliderDown():
+            self._watershed_debounce_timer.start()
+        else:
+            self.update_watershed_threshold_factor(value)
+
     def update_watershed_threshold_factor(self, value):
         """Update the threshold factor for watershed segmentation and re-segment."""
         # Convert slider value (int) to float factor (value/100)
@@ -6511,6 +6536,7 @@ class MicroLiveGUI(QMainWindow):
             
             # Add subtle grid lines
             self.ax_segmentation.grid(True, linewidth=0.3, alpha=0.3, color='white')
+            self._maybe_tight_layout(self.figure_segmentation, normalized_image.shape[:2])
         else:
             self.ax_segmentation.text(
                 0.5, 0.5, 'No image loaded.',
@@ -6518,8 +6544,7 @@ class MicroLiveGUI(QMainWindow):
                 fontsize=12, color='white', transform=self.ax_segmentation.transAxes
             )
             self.ax_segmentation.axis('off')
-        self.figure_segmentation.tight_layout()
-        self.canvas_segmentation.draw()
+        self.canvas_segmentation.draw_idle()
 
     def setup_segmentation_tab(self):
         """
@@ -6907,7 +6932,19 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         self.watershed_threshold_slider.setToolTip("Drag to adjust detection threshold")
-        self.watershed_threshold_slider.valueChanged.connect(self.update_watershed_threshold_factor)
+        self._watershed_debounce_timer = QTimer(self)
+        self._watershed_debounce_timer.setSingleShot(True)
+        self._watershed_debounce_timer.setInterval(70)
+        self._watershed_debounce_timer.timeout.connect(
+            lambda: self.update_watershed_threshold_factor(self.watershed_threshold_slider.value())
+        )
+        self.watershed_threshold_slider.valueChanged.connect(self._on_watershed_threshold_slider_moved)
+        self.watershed_threshold_slider.sliderReleased.connect(
+            lambda: (
+                self._watershed_debounce_timer.stop(),
+                self.update_watershed_threshold_factor(self.watershed_threshold_slider.value()),
+            )
+        )
         threshold_group_layout.addWidget(self.watershed_threshold_slider)
         
         # Value label showing current threshold factor (centered below slider)
@@ -8063,8 +8100,8 @@ class MicroLiveGUI(QMainWindow):
             title = "Select a mask to edit"
         self.ax_segmentation.set_title(title, color='white', fontsize=10)
         
-        self.figure_segmentation.tight_layout()
-        self.canvas_segmentation.draw()
+        self._maybe_tight_layout(self.figure_segmentation, normalized_image.shape[:2])
+        self.canvas_segmentation.draw_idle()
 
     def _connect_edit_mouse_events(self):
         """Connect mouse event handlers for edit mode."""
@@ -9161,6 +9198,38 @@ class MicroLiveGUI(QMainWindow):
     def _sync_tracking_channel(self):
         self.channels_spots = [self.current_channel]
 
+    def _compute_spot_marker_metrics(self, fig, ax, visible_w, visible_h, spot_px=None, scale=1.0):
+        """Compute DPI-independent, aspect-ratio-exact spot marker sizing in points.
+
+        Uses the limiting axis of ``ax.get_position(original=True)`` so equal-aspect
+        microscopy images never inflate marker sizes on wide monitors or cap rings
+        inside zoomed PSFs.
+        """
+        if spot_px is None:
+            spot_px = getattr(self, 'yx_spot_size_in_px', 5.0)
+        ax_pos = ax.get_position(original=True)
+        avail_w_pts = max(120.0, float(fig.get_figwidth()) * float(ax_pos.width) * 72.0)
+        avail_h_pts = max(120.0, float(fig.get_figheight()) * float(ax_pos.height) * 72.0)
+        pts_per_data_px = min(
+            avail_w_pts / max(float(visible_w), 1.0),
+            avail_h_pts / max(float(visible_h), 1.0),
+        )
+        max_diam_pts = min(72.0, 0.35 * min(avail_w_pts, avail_h_pts))
+        spot_diameter_pts = float(
+            np.clip((float(spot_px) + 2.0) * pts_per_data_px, 4.8, max(4.8, max_diam_pts))
+        )
+        spot_marker_s = (spot_diameter_pts ** 2) * float(scale)
+        dpr = 1.0
+        canvas = getattr(fig, 'canvas', None)
+        if canvas is not None and hasattr(canvas, 'devicePixelRatioF'):
+            try:
+                dpr = max(1.0, float(canvas.devicePixelRatioF()))
+            except Exception:
+                dpr = 1.0
+        lw_floor = 1.35 if dpr <= 1.05 else 1.2
+        spot_linewidth = float(np.clip(1.25 * (spot_diameter_pts / 7.5), lw_floor, 2.2))
+        return spot_diameter_pts, spot_marker_s, spot_linewidth
+
     def scale_spots(self):
         """Return consistent spot marker scale across platforms under HiDPI scaling."""
         return 1
@@ -9421,7 +9490,11 @@ class MicroLiveGUI(QMainWindow):
         # Reserve space for the x-axis label on the initial render as well as
         # on redraws caused by slider movement.
         figure.subplots_adjust(left=0.035, right=0.985, top=0.96, bottom=0.29)
-        self.canvas_threshold_hist.draw_idle()
+        if self.tabs.currentIndex() == 4 or self.canvas_threshold_hist.isVisible():
+            self.canvas_threshold_hist.draw_idle()
+            self._threshold_hist_dirty = False
+        else:
+            self._threshold_hist_dirty = True
         return upper_limit
 
     def _image_has_negative_values(self, image_to_use=None, channel=None):
@@ -9544,6 +9617,21 @@ class MicroLiveGUI(QMainWindow):
             raw_pos = (float(self.user_selected_threshold) - offset) / scale if scale > 0 else 0.0
             self.threshold_slider.setValue(int(np.clip(round(raw_pos), slider_min, slider_max)))
         self.threshold_slider.blockSignals(prev_block)
+
+    def _on_threshold_slider_moved(self, value):
+        """Update label immediately; debounce detection preview while dragging."""
+        scale = float(getattr(self, '_threshold_slider_scale', 1.0))
+        offset = float(getattr(self, '_threshold_slider_offset', 0.0))
+        actual_val = float(value) if (scale == 1.0 and offset == 0.0) else float(offset + value * scale)
+        if hasattr(self, 'threshold_value_label'):
+            if scale == 1.0 and offset == 0.0:
+                self.threshold_value_label.setText(f"Value: {value}")
+            else:
+                self.threshold_value_label.setText(f"Value: {actual_val:.4g}")
+        if self.threshold_slider.isSliderDown():
+            self._threshold_debounce_timer.start()
+        else:
+            self.update_threshold_value(value)
 
     def update_threshold_value(self, value):
         scale = float(getattr(self, '_threshold_slider_scale', 1.0))
@@ -10284,28 +10372,30 @@ class MicroLiveGUI(QMainWindow):
 
     def plot_tracking(self):
         """Render the Tracking tab view with detected spots and trajectory overlays."""
-        # Check if ax_tracking is still valid (in the figure's axes list)
-        ax_valid = (hasattr(self, 'ax_tracking') and 
-                   self.ax_tracking is not None and 
-                   self.ax_tracking in self.figure_tracking.axes)
-        
-        if ax_valid:
-            # Clear axes content instead of entire figure to preserve RectangleSelector
-            self.ax_tracking.clear()
-        else:
-            # Need to create new axes
-            self.figure_tracking.clear()
-            self.ax_tracking = self.figure_tracking.add_subplot(111)
-            # Initialize RectangleSelector only when creating new axes
-            self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
-        
-        self.ax_tracking.set_facecolor('black')
-        self.ax_tracking.axis('off')
-        
         SCALE_SPOTS = self.scale_spots()
         image_to_use = self.get_tracking_image_source()
         if image_to_use is None:
-            self.canvas_tracking.draw_idle()
+            self._tracking_im = None
+            self._tracking_base_key = None
+            self._tracking_dynamic_artists = []
+            ax_valid = (
+                hasattr(self, 'ax_tracking')
+                and self.ax_tracking is not None
+                and self.ax_tracking in self.figure_tracking.axes
+            )
+            if ax_valid:
+                self.ax_tracking.clear()
+            else:
+                self.figure_tracking.clear()
+                self.ax_tracking = self.figure_tracking.add_subplot(111)
+                self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
+            self.ax_tracking.set_facecolor('black')
+            self.ax_tracking.axis('off')
+            if self.tabs.currentIndex() == 4 or self.canvas_tracking.isVisible():
+                self.canvas_tracking.draw_idle()
+                self._tracking_canvas_dirty = False
+            else:
+                self._tracking_canvas_dirty = True
             return
         ch = self.current_channel
 
@@ -10346,32 +10436,99 @@ class MicroLiveGUI(QMainWindow):
             if mask.shape == normalized_image.shape:
                 normalized_image = normalized_image * mask
         cmap_imagej = cmap_list_imagej[ch % len(cmap_list_imagej)]
-        self.ax_tracking.imshow(normalized_image, cmap=cmap_imagej, vmin=0, vmax=1)
-        
-        # Apply zoom immediately after imshow to prevent other elements from resetting limits
+        img_H, img_W = normalized_image.shape[:2]
+        voxel_nm = getattr(self, 'voxel_yx_nm', None)
+        scalebar_key = float(voxel_nm) if (voxel_nm is not None and np.isfinite(voxel_nm) and voxel_nm > 0) else None
+        base_key = (img_H, img_W, ch % len(cmap_list_imagej), scalebar_key, image_to_use.shape[2], image_to_use.shape[3])
+
+        ax_valid = (
+            hasattr(self, 'ax_tracking')
+            and self.ax_tracking is not None
+            and self.ax_tracking in self.figure_tracking.axes
+        )
+        can_reuse = (
+            ax_valid
+            and getattr(self, '_tracking_im', None) is not None
+            and self._tracking_im in self.ax_tracking.images
+            and getattr(self, '_tracking_base_key', None) == base_key
+        )
+
+        if can_reuse:
+            # Remove only dynamic overlay artists (keep base AxesImage, ScaleBar, img_border, RectangleSelector)
+            for artist in list(getattr(self, '_tracking_dynamic_artists', [])):
+                try:
+                    artist.remove()
+                except Exception:
+                    pass
+            # Defensive sweep for any stray legend/collections/lines/texts
+            old_legend = self.ax_tracking.get_legend()
+            if old_legend is not None:
+                try:
+                    old_legend.remove()
+                except Exception:
+                    pass
+            self._tracking_dynamic_artists = []
+            self._tracking_im.set_data(normalized_image)
+            self._tracking_im.set_clim(0, 1)
+        else:
+            if ax_valid:
+                # Clear axes content instead of entire figure to preserve RectangleSelector
+                self.ax_tracking.clear()
+            else:
+                # Need to create new axes
+                self.figure_tracking.clear()
+                self.ax_tracking = self.figure_tracking.add_subplot(111)
+                # Initialize RectangleSelector only when creating new axes
+                self._attach_zoom_selector('tracking_zoom_selector', self.ax_tracking, self._on_tracking_zoom_select)
+            self.ax_tracking.set_facecolor('black')
+            self.ax_tracking.axis('off')
+            self._tracking_im = self.ax_tracking.imshow(normalized_image, cmap=cmap_imagej, vmin=0, vmax=1)
+            self._tracking_base_key = base_key
+            self._tracking_dynamic_artists = []
+            if scalebar_key is not None:
+                font_props = {'size': 10}
+                microns_per_pixel = scalebar_key / 1000.0
+                scalebar = ScaleBar(
+                    microns_per_pixel, units='um', length_fraction=0.2,
+                    location='lower right', box_color='black', color='white',
+                    font_properties=font_props
+                )
+                self.ax_tracking.add_artist(scalebar)
+            if self.image_stack is not None:
+                H_b, W_b = self.image_stack.shape[2], self.image_stack.shape[3]
+                img_border = patches.Rectangle((0, 0), W_b - 1, H_b - 1, linewidth=0.8,
+                                               edgecolor='#555555', facecolor='none', linestyle='-')
+                self.ax_tracking.add_patch(img_border)
+
+        # Apply zoom limits (or reset to full image when unzoomed)
         zoom_scale = 1.0  # Default: no zoom adjustment
         REFERENCE_IMAGE_SIZE = 512  # Reference size for trajectory line scaling
         if self.tracking_zoom_roi is not None:
             x_min, x_max, y_min, y_max = self.tracking_zoom_roi
             self.ax_tracking.set_xlim(x_min, x_max)
             self.ax_tracking.set_ylim(y_max, y_min)  # Inverted for image coordinates
-            visible_width = x_max - x_min if (x_max - x_min) > 0 else max(normalized_image.shape[1], normalized_image.shape[0])
+            visible_width = x_max - x_min if (x_max - x_min) > 0 else float(img_W)
+            visible_height = y_max - y_min if (y_max - y_min) > 0 else float(img_H)
             if visible_width > 0:
                 zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / visible_width)
         else:
-            visible_width = max(normalized_image.shape[1], normalized_image.shape[0])
-            zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / visible_width)
+            self.ax_tracking.set_xlim(-0.5, img_W - 0.5)
+            self.ax_tracking.set_ylim(img_H - 0.5, -0.5)
+            visible_width = float(img_W)
+            visible_height = float(img_H)
+            zoom_scale = min(1.0, REFERENCE_IMAGE_SIZE / max(visible_width, visible_height))
 
-        # Compute crisp, DPI-independent spot rings in typographic points (1/72 inch)
-        ax_pos = self.ax_tracking.get_position()
-        ax_width_pts = max(120.0, float(self.figure_tracking.get_figwidth()) * float(ax_pos.width) * 72.0)
-        pts_per_data_px = ax_width_pts / max(float(visible_width), 1.0)
-        spot_diameter_pts = float(
-            np.clip((float(self.yx_spot_size_in_px) + 2.0) * pts_per_data_px, 4.8, 22.0)
+        # Compute crisp, DPI-independent, aspect-ratio-exact spot rings in typographic points
+        spot_diameter_pts, spot_marker_s, spot_linewidth = self._compute_spot_marker_metrics(
+            self.figure_tracking,
+            self.ax_tracking,
+            visible_width,
+            visible_height,
+            spot_px=self.yx_spot_size_in_px,
+            scale=SCALE_SPOTS,
         )
-        spot_marker_s = (spot_diameter_pts ** 2) * SCALE_SPOTS
-        spot_linewidth = float(np.clip(1.25 * (spot_diameter_pts / 7.5), 1.1, 1.9))
         legend_marker_s = 36.0
+        dyn = self._tracking_dynamic_artists
         
         # Get tracking data for current frame
         # Priority: 1) Multi-channel tracking data for this frame (filtered by channel if needed)
@@ -10469,20 +10626,20 @@ class MicroLiveGUI(QMainWindow):
                         cluster_spots = pd.DataFrame()
                     
                     if not single_spots.empty:
-                        self.ax_tracking.scatter(
+                        dyn.append(self.ax_tracking.scatter(
                             single_spots['x'], single_spots['y'],
                             s=spot_marker_s,
                             marker='o', linewidth=spot_linewidth,
                             edgecolors=edge_color, facecolors='none'
-                        )
+                        ))
                     
                     if not cluster_spots.empty:
-                        self.ax_tracking.scatter(
+                        dyn.append(self.ax_tracking.scatter(
                             cluster_spots['x'], cluster_spots['y'],
                             s=spot_marker_s,
                             marker='s', linewidth=spot_linewidth,
                             edgecolors=edge_color, facecolors='none'
-                        )
+                        ))
                     
                     # Add legend entry for this channel
                     total_count = len(df_ch)
@@ -10490,6 +10647,7 @@ class MicroLiveGUI(QMainWindow):
                                                          s=legend_marker_s,
                                                          marker='o', linewidth=1.2,
                                                          edgecolors=edge_color, facecolors='none')
+                    dyn.append(ch_legend)
                     legend_handles.append(ch_legend)
                     legend_labels.append(f"Ch {int(spot_type)}: {total_count}")
             else:
@@ -10505,43 +10663,47 @@ class MicroLiveGUI(QMainWindow):
                     cluster_spots = pd.DataFrame()
                 
                 if not single_spots.empty:
-                    self.ax_tracking.scatter(
+                    dyn.append(self.ax_tracking.scatter(
                         single_spots['x'], single_spots['y'],
                         s=spot_marker_s,
                         marker='o', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
-                    )
+                    ))
                     count_spots = single_spots.shape[0]
                     spot_legend = self.ax_tracking.scatter([], [],
                                                            s=legend_marker_s,
                                                            marker='o', linewidth=1.2,
                                                            edgecolors=edge_color, facecolors='none')
+                    dyn.append(spot_legend)
                     legend_handles.append(spot_legend)
                     legend_labels.append(f"Spots: {count_spots}")
                 else:
-                    self.ax_tracking.scatter(
+                    dyn.append(self.ax_tracking.scatter(
                         [], [],
                         s=spot_marker_s,
                         marker='o', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
-                    )
+                    ))
                     legend_labels.append("Spots: 0")
-                    legend_handles.append(self.ax_tracking.scatter([], [],
-                                                                   s=legend_marker_s,
-                                                                   marker='o', linewidth=1.2,
-                                                                   edgecolors=edge_color, facecolors='none'))
+                    empty_leg = self.ax_tracking.scatter([], [],
+                                                         s=legend_marker_s,
+                                                         marker='o', linewidth=1.2,
+                                                         edgecolors=edge_color, facecolors='none')
+                    dyn.append(empty_leg)
+                    legend_handles.append(empty_leg)
                 if not cluster_spots.empty:
-                    self.ax_tracking.scatter(
+                    dyn.append(self.ax_tracking.scatter(
                         cluster_spots['x'], cluster_spots['y'],
                         s=spot_marker_s,
                         marker='s', linewidth=spot_linewidth,
                         edgecolors=edge_color, facecolors='none'
-                    )
+                    ))
                     count_clusters = cluster_spots.shape[0]
                     cluster_legend = self.ax_tracking.scatter([], [],
                                                               s=legend_marker_s,
                                                               marker='s', linewidth=1.2,
                                                               edgecolors=edge_color, facecolors='none')
+                    dyn.append(cluster_legend)
                     legend_handles.append(cluster_legend)
                     legend_labels.append(f"Clusters: {count_clusters}")
             if self.show_cluster_size_checkbox.isChecked() and 'cluster_size' in df_frame.columns:
@@ -10559,10 +10721,10 @@ class MicroLiveGUI(QMainWindow):
                 for i_lbl in range(len(xs_lbl)):
                     label_color = channel_colors[int(st_lbl[i_lbl]) % len(channel_colors)] if has_st else 'white'
                     # Position: bottom-right of spot to avoid overlap with particle ID
-                    self.ax_tracking.text(xs_lbl[i_lbl] + 2, ys_lbl[i_lbl] + 2,
-                                           f"{int(cs_lbl[i_lbl])}",
-                                           color=label_color, fontsize=7,
-                                           ha='left', va='top')
+                    dyn.append(self.ax_tracking.text(xs_lbl[i_lbl] + 2, ys_lbl[i_lbl] + 2,
+                                                     f"{int(cs_lbl[i_lbl])}",
+                                                     color=label_color, fontsize=7,
+                                                     ha='left', va='top'))
             if self.show_intensity_checkbox.isChecked():
                 # Filter to ROI if zoomed
                 df_to_label = df_frame
@@ -10587,10 +10749,10 @@ class MicroLiveGUI(QMainWindow):
                         label_color = channel_colors[ch % len(channel_colors)] if (show_all_channels and has_st_col) else 'white'
                         # Position: bottom-left of spot to avoid overlap with
                         # cluster size (bottom-right) and particle ID (top-left)
-                        self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] + 2,
-                                               f"{int(val)}",
-                                               color=label_color, fontsize=6,
-                                               ha='right', va='top')
+                        dyn.append(self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] + 2,
+                                                         f"{int(val)}",
+                                                         color=label_color, fontsize=6,
+                                                         ha='right', va='top'))
             if self.show_particle_id_checkbox.isChecked() and 'particle' in df_frame.columns:
                 # Filter to ROI if zoomed
                 df_to_label = df_frame
@@ -10606,10 +10768,10 @@ class MicroLiveGUI(QMainWindow):
                 for i_lbl in range(len(xs_lbl)):
                     label_color = channel_colors[int(st_lbl[i_lbl]) % len(channel_colors)] if has_st else 'white'
                     # Position: top-left of spot to avoid overlap with cluster size
-                    self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] - 2,
-                                           f"{int(pids_lbl[i_lbl])}",
-                                           color=label_color, fontsize=6,
-                                           ha='right', va='bottom')
+                    dyn.append(self.ax_tracking.text(xs_lbl[i_lbl] - 2, ys_lbl[i_lbl] - 2,
+                                                     f"{int(pids_lbl[i_lbl])}",
+                                                     color=label_color, fontsize=6,
+                                                     ha='right', va='bottom'))
             # Only show legend when viewing full image (not zoomed)
             # because counts are for entire image, not just the zoomed region
             if legend_handles and self.tracking_zoom_roi is None:
@@ -10619,6 +10781,7 @@ class MicroLiveGUI(QMainWindow):
                                                  labelcolor='white', framealpha=0.8)
                 for text in legend.get_texts():
                     text.set_color("w")
+                dyn.append(legend)
         if self.show_trajectories_checkbox.isChecked() and not self.df_tracking.empty:
             # Use unique_particle to avoid cross-cell trajectory connections
             particle_col = 'unique_particle' if 'unique_particle' in self.df_tracking.columns else 'particle'
@@ -10647,8 +10810,8 @@ class MicroLiveGUI(QMainWindow):
                         else:
                             traj_color = 'white'
                         traj_lw = max(1.0, 2.0 * zoom_scale)
-                        self.ax_tracking.plot(grp['x'], grp['y'], '-', linewidth=traj_lw, color=traj_color, alpha=0.7)
-        # Draw mask contours and IDs if checkbox is checked
+                        dyn.extend(self.ax_tracking.plot(grp['x'], grp['y'], '-', linewidth=traj_lw, color=traj_color, alpha=0.7))
+        # Draw mask contours and IDs if checkbox is checked (cached per mask array/frame)
         if self.tracking_show_masks_checkbox.isChecked():
             masks_to_draw = []
             
@@ -10662,70 +10825,65 @@ class MicroLiveGUI(QMainWindow):
                 # Segmentation mask (binary)
                 masks_to_draw.append(('seg', self.segmentation_mask, 'cyan'))
             
+            mask_cache = getattr(self, '_tracking_mask_overlay_cache', None)
+            if mask_cache is None:
+                mask_cache = {}
+                self._tracking_mask_overlay_cache = mask_cache
+            if len(mask_cache) > 12:
+                mask_cache.clear()
+            tracking_label_map = self._get_active_mask_label_to_cell_id_map()
+            map_sig = tuple(sorted(tracking_label_map.items()))
             for mask_type, labeled_mask, color in masks_to_draw:
                 if labeled_mask is not None:
-                    # Draw contours for each labeled region
-                        # Optimized mask visualization
-                    if labeled_mask.max() > 0:
-                        # Draw boundaries efficiently using FIND_BOUNDARIES (vectorized)
-                        # mode='inner' draws boundaries inside the object
-                        boundaries = find_boundaries(labeled_mask, mode='inner', background=0)
-                        boundaries = np.ma.masked_where(boundaries == 0, boundaries)
-                        
-                        # Convert named color to RGB for Colormap
-                        color_rgb = mcolors.to_rgb(color)
-                        cmap_boundary = mcolors.ListedColormap([color_rgb])
-                        
-                        self.ax_tracking.imshow(boundaries, cmap=cmap_boundary, alpha=0.7, interpolation='none')
-
-                        # Optimized label placement using CENTER_OF_MASS
-                        unique_labels = np.unique(labeled_mask)
-                        unique_labels = unique_labels[unique_labels > 0]  # Exclude background
-                        
-                        # Limit text labels for performance if too many cells
-                        if len(unique_labels) > 0 and len(unique_labels) < 500:
-                            # Use labeled_mask for geometric center calculation
-                            centers = center_of_mass(labeled_mask, labels=labeled_mask, index=unique_labels)
-                            # center_of_mass returns a list of tuples [(y, x), ...] when index is an array
-                            if not isinstance(centers, list): 
-                                centers = [centers]
-                                
-                            tracking_label_map = self._get_active_mask_label_to_cell_id_map()
-                            for label_id, center in zip(unique_labels, centers):
-                                if center is None or np.isnan(center).any():
-                                    continue
-                                cy, cx = center
-                                disp_id = tracking_label_map.get(int(label_id), int(label_id) - 1)
-                                self.ax_tracking.text(cx, cy, str(disp_id),
-                                                    color=color, fontsize=6, ha='center', va='center',
-                                                    fontweight='bold', alpha=0.9)
+                    cache_key = (
+                        mask_type,
+                        id(labeled_mask),
+                        labeled_mask.shape,
+                        self.current_frame if getattr(self, 'use_tyx_masks', False) else 0,
+                        color,
+                        map_sig,
+                    )
+                    cached_entry = mask_cache.get(cache_key)
+                    if cached_entry is None:
+                        if labeled_mask.max() > 0:
+                            boundaries = find_boundaries(labeled_mask, mode='inner', background=0)
+                            boundaries = np.ma.masked_where(boundaries == 0, boundaries)
+                            color_rgb = mcolors.to_rgb(color)
+                            cmap_boundary = mcolors.ListedColormap([color_rgb])
+                            unique_labels = np.unique(labeled_mask)
+                            unique_labels = unique_labels[unique_labels > 0]
+                            label_positions = []
+                            if 0 < len(unique_labels) < 500:
+                                centers = center_of_mass(labeled_mask, labels=labeled_mask, index=unique_labels)
+                                if not isinstance(centers, list):
+                                    centers = [centers]
+                                for label_id, center in zip(unique_labels, centers):
+                                    if center is None or np.isnan(center).any():
+                                        continue
+                                    cy, cx = center
+                                    disp_id = tracking_label_map.get(int(label_id), int(label_id) - 1)
+                                    label_positions.append((float(cx), float(cy), str(disp_id)))
+                            cached_entry = (boundaries, cmap_boundary, label_positions)
+                        else:
+                            cached_entry = (None, None, [])
+                        mask_cache[cache_key] = cached_entry
+                    boundaries, cmap_boundary, label_positions = cached_entry
+                    if boundaries is not None:
+                        dyn.append(self.ax_tracking.imshow(boundaries, cmap=cmap_boundary, alpha=0.7, interpolation='none'))
+                        for cx, cy, txt in label_positions:
+                            dyn.append(self.ax_tracking.text(cx, cy, txt,
+                                                             color=color, fontsize=6, ha='center', va='center',
+                                                             fontweight='bold', alpha=0.9))
         if self.tracking_time_text_checkbox.isChecked():
             current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
             time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
-            self.ax_tracking.text(0.05, 0.99, time_str,
-                                   transform=self.ax_tracking.transAxes,
-                                   verticalalignment='top',
-                                   color='white',
-                                   fontsize=12,
-                                   bbox=dict(facecolor='black', alpha=0.5, pad=2))
+            dyn.append(self.ax_tracking.text(0.05, 0.99, time_str,
+                                             transform=self.ax_tracking.transAxes,
+                                             verticalalignment='top',
+                                             color='white',
+                                             fontsize=12,
+                                             bbox=dict(facecolor='black', alpha=0.5, pad=2)))
         self.ax_tracking.axis('off')
-        # show scale bar if voxel size is available
-        if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
-                font_props = {'size': 10}
-                microns_per_pixel = self.voxel_yx_nm / 1000.0
-                scalebar = ScaleBar(
-                    microns_per_pixel, units='um', length_fraction=0.2,
-                    location='lower right', box_color='black', color='white',
-                    font_properties=font_props
-                )
-                self.ax_tracking.add_artist(scalebar)
-        
-        # Add thin border to show image boundaries
-        if self.image_stack is not None:
-            H, W = self.image_stack.shape[2], self.image_stack.shape[3]
-            img_border = patches.Rectangle((0, 0), W-1, H-1, linewidth=0.8, 
-                                            edgecolor='#555555', facecolor='none', linestyle='-')
-            self.ax_tracking.add_patch(img_border)
         
         # Run tight_layout only when figure geometry or image shape changes
         self._maybe_tight_layout(self.figure_tracking, normalized_image.shape[:2])
@@ -10736,7 +10894,11 @@ class MicroLiveGUI(QMainWindow):
             self.ax_tracking.set_xlim(x_min, x_max)
             self.ax_tracking.set_ylim(y_max, y_min)  # Inverted for image coordinates
         
-        self.canvas_tracking.draw_idle()
+        if self.tabs.currentIndex() == 4 or self.canvas_tracking.isVisible():
+            self.canvas_tracking.draw_idle()
+            self._tracking_canvas_dirty = False
+        else:
+            self._tracking_canvas_dirty = True
 
     def _should_auto_preview_tracking_frame(self):
         return (
@@ -11909,7 +12071,19 @@ class MicroLiveGUI(QMainWindow):
                 border-radius: 3px;
             }
         """)
-        self.threshold_slider.valueChanged.connect(self.update_threshold_value)
+        self._threshold_debounce_timer = QTimer(self)
+        self._threshold_debounce_timer.setSingleShot(True)
+        self._threshold_debounce_timer.setInterval(70)
+        self._threshold_debounce_timer.timeout.connect(
+            lambda: self.update_threshold_value(self.threshold_slider.value())
+        )
+        self.threshold_slider.valueChanged.connect(self._on_threshold_slider_moved)
+        self.threshold_slider.sliderReleased.connect(
+            lambda: (
+                self._threshold_debounce_timer.stop(),
+                self.update_threshold_value(self.threshold_slider.value()),
+            )
+        )
         threshold_layout.addWidget(self.threshold_slider)
         # Compact action group; the three buttons describe their own actions.
         spot_det_track_group = QGroupBox()
@@ -12112,6 +12286,10 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'tracked_channels_list'):
             self.tracked_channels_list.clear()
         
+        self._tracking_im = None
+        self._tracking_base_key = None
+        self._tracking_dynamic_artists = []
+        self._tracking_mask_overlay_cache = {}
         self.figure_tracking.clear()
         self.ax_tracking = self.figure_tracking.add_subplot(111)
         self.ax_tracking.patch.set_facecolor('black')
@@ -12280,7 +12458,19 @@ class MicroLiveGUI(QMainWindow):
             "Four points are required for alpha and K_alpha; use an early-lag "
             "window and five points is the default."
         )
-        self.msd_fit_points_slider.valueChanged.connect(self._on_msd_fit_points_changed)
+        self._msd_debounce_timer = QTimer(self)
+        self._msd_debounce_timer.setSingleShot(True)
+        self._msd_debounce_timer.setInterval(70)
+        self._msd_debounce_timer.timeout.connect(
+            lambda: self._on_msd_fit_points_changed(self.msd_fit_points_slider.value())
+        )
+        self.msd_fit_points_slider.valueChanged.connect(self._on_msd_fit_points_slider_moved)
+        self.msd_fit_points_slider.sliderReleased.connect(
+            lambda: (
+                self._msd_debounce_timer.stop(),
+                self._on_msd_fit_points_changed(self.msd_fit_points_slider.value()),
+            )
+        )
         fit_frames_layout.addWidget(self.msd_fit_points_slider, 1)
 
         self.msd_fit_points_value_label = QLabel("2 lag points")
@@ -12455,6 +12645,15 @@ class MicroLiveGUI(QMainWindow):
         else:
             combo.addItem("No tracked channels", -1)
         combo.blockSignals(False)
+
+    def _on_msd_fit_points_slider_moved(self, value):
+        """Update MSD fit-points label immediately; debounce recompute while dragging."""
+        if hasattr(self, 'msd_fit_points_value_label'):
+            self.msd_fit_points_value_label.setText(f"{int(value)} lag points")
+        if self.msd_fit_points_slider.isSliderDown():
+            self._msd_debounce_timer.start()
+        else:
+            self._on_msd_fit_points_changed(value)
 
     def _on_msd_fit_points_changed(self, value):
         """Update the fit setting and recalculate MSD while the user moves the slider."""
@@ -17616,6 +17815,9 @@ class MicroLiveGUI(QMainWindow):
 
     def _clear_distance_colocalization_state(self):
         """Clear Distance colocalization and Verify Distance UI/state completely (FLOW-17)."""
+        self._dist_coloc_im = None
+        self._dist_coloc_im_shape = None
+        self._dist_coloc_dynamic_artists = []
         self.distance_coloc_results = None
         if isinstance(getattr(self, 'df_tracking', None), pd.DataFrame) and not self.df_tracking.empty:
             for col in ('is_colocalized_distance', 'is_colocalized_distance_manual'):
@@ -18173,28 +18375,28 @@ class MicroLiveGUI(QMainWindow):
         # Early return if no results
         if not hasattr(self, 'distance_coloc_results') or self.distance_coloc_results is None:
             return
-        
+
         fig = self.figure_dist_coloc
-        fig.clear()
-        fig.patch.set_facecolor('black')
-        ax = fig.add_subplot(111)
-        ax.set_facecolor('black')
-        
-        # Re-initialize RectangleSelector on new axes
-        self.ax_dist_coloc = ax
-        self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
-        
         results = self.distance_coloc_results
         ch0, ch1 = results['channel_0'], results['channel_1']
-        
+
         # Get current frame image from the tracked channel's recorded source
         frame_idx = self.dist_frame_slider.value() if hasattr(self, 'dist_frame_slider') else self.current_frame
         img_src, _ = self._resolve_tracked_channel_image_source(ch0)
-        
+
         if img_src is None:
+            self._dist_coloc_im = None
+            self._dist_coloc_im_shape = None
+            self._dist_coloc_dynamic_artists = []
+            fig.clear()
+            fig.patch.set_facecolor('black')
+            ax = fig.add_subplot(111)
+            ax.set_facecolor('black')
+            self.ax_dist_coloc = ax
+            self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
             ax.text(0.5, 0.5, 'No image available.',
                     ha='center', va='center', fontsize=12, color='white', transform=ax.transAxes)
-            self.canvas_dist_coloc.draw()
+            self.canvas_dist_coloc.draw_idle()
             return
         
         # Get current Z-plane selection (-1 = max projection)
@@ -18247,14 +18449,59 @@ class MicroLiveGUI(QMainWindow):
                 rgb[:, :, i] += ch1_norm * c * brightness
         
         rgb = np.clip(rgb, 0, 1)
-        
-        ax.imshow(rgb)
-        
-        # Apply zoom if ROI is set
+
+        # Reuse axes, AxesImage, and RectangleSelector whenever (H, W) is unchanged
+        ax_valid = (
+            hasattr(self, 'ax_dist_coloc')
+            and self.ax_dist_coloc is not None
+            and self.ax_dist_coloc in fig.axes
+        )
+        can_reuse = (
+            ax_valid
+            and getattr(self, '_dist_coloc_im', None) is not None
+            and self._dist_coloc_im in self.ax_dist_coloc.images
+            and getattr(self, '_dist_coloc_im_shape', None) == (H, W)
+        )
+        if can_reuse:
+            ax = self.ax_dist_coloc
+            for artist in list(getattr(self, '_dist_coloc_dynamic_artists', [])):
+                try:
+                    artist.remove()
+                except Exception:
+                    pass
+            old_legend = ax.get_legend()
+            if old_legend is not None:
+                try:
+                    old_legend.remove()
+                except Exception:
+                    pass
+            self._dist_coloc_dynamic_artists = []
+            self._dist_coloc_im.set_data(rgb)
+        else:
+            fig.clear()
+            fig.patch.set_facecolor('black')
+            ax = fig.add_subplot(111)
+            ax.set_facecolor('black')
+            self.ax_dist_coloc = ax
+            self._attach_zoom_selector('dist_coloc_zoom_selector', ax, self._on_dist_coloc_zoom_select)
+            self._dist_coloc_im = ax.imshow(rgb)
+            self._dist_coloc_im_shape = (H, W)
+            self._dist_coloc_dynamic_artists = []
+            ax.axis('off')
+            fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
+
+        # Apply zoom (or restore full view limits)
         if self.dist_coloc_zoom_roi is not None:
             x_min, x_max, y_min, y_max = self.dist_coloc_zoom_roi
             ax.set_xlim(x_min, x_max)
             ax.set_ylim(y_max, y_min)  # Inverted for image coordinates
+            visible_w = abs(x_max - x_min) or float(W)
+            visible_h = abs(y_max - y_min) or float(H)
+        else:
+            ax.set_xlim(-0.5, W - 0.5)
+            ax.set_ylim(H - 0.5, -0.5)
+            visible_w = float(W)
+            visible_h = float(H)
         
         # Filter spots by current frame using the original tracking dataframe
         # Read-only slicing avoids duplicating large tracking DataFrames on redraw.
@@ -18301,41 +18548,31 @@ class MicroLiveGUI(QMainWindow):
             spots_ch0_only = list(zip(df_ch0_frame['x'].to_numpy(), df_ch0_frame['y'].to_numpy()))
             spots_ch1_only = list(zip(df_ch1_frame['x'].to_numpy(), df_ch1_frame['y'].to_numpy()))
         
-        # Calculate dynamic marker size based on zoom level (V-curve pattern from Tracking tab)
-        # This makes markers smaller at full view, larger when zoomed in
-        zoom_scale = 1.0
-        if self.dist_coloc_zoom_roi is not None:
-            x_min, x_max, y_min, y_max = self.dist_coloc_zoom_roi
-            full_width = W
-            visible_width = x_max - x_min
-            if full_width > 0 and visible_width > 0:
-                zoom_ratio = visible_width / full_width
-                # Invert scale: full view (ratio=1) gets smaller markers, zoomed (ratio=0.1) gets larger
-                zoom_scale = max(0.4, min(1.0, 1.0 - (zoom_ratio ** 0.5) * 0.6))
-        else:
-            # Full view: scale based on image size (smaller images get smaller markers)
-            image_scale = min(1.0, max(0.3, (W / 2048.0) ** 0.5))
-            zoom_scale = image_scale
-        
-        # Plot markers - DPI-safe sizing (unfilled circles/squares)
-        marker_size = max(22.0, 38.0 * zoom_scale)
-        linewidth = max(1.1, 1.25 * zoom_scale)
-        
+        # Compute DPI-independent, aspect-ratio-exact marker sizes matching Tracking tab
+        _, marker_size, linewidth = self._compute_spot_marker_metrics(
+            fig,
+            ax,
+            visible_w,
+            visible_h,
+            spot_px=getattr(self, 'yx_spot_size_in_px', 5.0),
+            scale=1.0,
+        )
+        dyn = self._dist_coloc_dynamic_artists
         if spots_ch0_only:
             xs, ys = zip(*spots_ch0_only)
-            ax.scatter(xs, ys, facecolors='none', edgecolors=color_ch0, 
-                       s=marker_size, alpha=0.9, marker='s', linewidths=linewidth)
+            dyn.append(ax.scatter(xs, ys, facecolors='none', edgecolors=color_ch0,
+                                  s=marker_size, alpha=0.9, marker='s', linewidths=linewidth))
         if spots_ch1_only:
             xs, ys = zip(*spots_ch1_only)
-            ax.scatter(xs, ys, facecolors='none', edgecolors=color_ch1,
-                       s=marker_size, alpha=0.9, marker='s', linewidths=linewidth)
+            dyn.append(ax.scatter(xs, ys, facecolors='none', edgecolors=color_ch1,
+                                  s=marker_size, alpha=0.9, marker='s', linewidths=linewidth))
         if spots_colocalized:
             xs, ys = zip(*spots_colocalized)
-            ax.scatter(xs, ys, facecolors='none', edgecolors='yellow',
-                       s=marker_size * 1.2, alpha=1.0, marker='o', linewidths=linewidth * 1.5)
-        
+            dyn.append(ax.scatter(xs, ys, facecolors='none', edgecolors='yellow',
+                                  s=marker_size * 1.15, alpha=1.0, marker='o', linewidths=min(2.6, linewidth * 1.25)))
+
         ax.axis('off')
-        
+
         # Add compact legend in upper right corner
         legend_elements = [
             Line2D([0], [0], marker='s', color='w', markerfacecolor='none', markeredgecolor=color_ch0,
@@ -18345,23 +18582,14 @@ class MicroLiveGUI(QMainWindow):
             Line2D([0], [0], marker='o', color='w', markerfacecolor='none',
                    markeredgecolor='yellow', markersize=7, label=f'Colocalized ({len(spots_colocalized)})', linestyle='None', markeredgewidth=1.5)
         ]
-        ax.legend(handles=legend_elements, loc='upper right', facecolor='#333333', 
-                  edgecolor='none', labelcolor='white', fontsize=8)
-        
+        dyn.append(ax.legend(handles=legend_elements, loc='upper right', facecolor='#333333',
+                             edgecolor='none', labelcolor='white', fontsize=8))
+
         # Update frame label
         total_frames = getattr(self, 'total_frames', 1)
         self.dist_frame_label.setText(f"{frame_idx}/{total_frames - 1}")
-        
-        fig.tight_layout(pad=0)
-        fig.subplots_adjust(left=0, right=1, top=1, bottom=0)
-        
-        # Re-apply zoom limits AFTER tight_layout (which can reset them)
-        if self.dist_coloc_zoom_roi is not None:
-            x_min, x_max, y_min, y_max = self.dist_coloc_zoom_roi
-            ax.set_xlim(x_min, x_max)
-            ax.set_ylim(y_max, y_min)  # Inverted for image coordinates
-        
-        self.canvas_dist_coloc.draw()
+
+        self.canvas_dist_coloc.draw_idle()
 
     def _get_channel_color_for_scatter(self, channel_idx):
         """Get a color for a given channel index for scatter plots."""
@@ -19437,7 +19665,6 @@ class MicroLiveGUI(QMainWindow):
         else:
             found_spot = True
         fig = self.figure_tracking_vis
-        fig.clear()
         frame_idx = int(self.current_frame)
         img_src = self._get_tracking_visualization_image_source()
         if img_src is None:
@@ -19484,7 +19711,8 @@ class MicroLiveGUI(QMainWindow):
         if selected_channelIndex is None or selected_channelIndex >= num_channels:
             selected_channelIndex = min(self.current_channel, num_channels - 1)
         crop_sz = 15
-        row, col = spot_coord
+        row = int(round(float(spot_coord[0])))
+        col = int(round(float(spot_coord[1])))
         x0 = max(0, min(col - crop_sz // 2, W - crop_sz))
         y0 = max(0, min(row - crop_sz // 2, H - crop_sz))
         x1, y1 = x0 + crop_sz, y0 + crop_sz
@@ -19516,166 +19744,206 @@ class MicroLiveGUI(QMainWindow):
             main_img = norm_stack[selected_channelIndex]
             main_cmap = cmap_list_imagej[selected_channelIndex % len(cmap_list_imagej)]
         
-        # Always show 3D intensity profile for spot quality assessment
-        show_3d_profile = True
-        
-        # 3-column layout: main image + 2D crops + 3D surfaces
-        gs = fig.add_gridspec(1, 3, width_ratios=[3, 1, 1.5], hspace=0.1, wspace=0.15)
-        ax_main = fig.add_subplot(gs[0, 0])
-        
-        # Store main axes reference and recreate RectangleSelector
-        self.ax_tracking_vis_main = ax_main
-        self._attach_zoom_selector('tracking_vis_zoom_selector', ax_main, self._on_tracking_vis_zoom_select)
-        
-        # 2D crop subgrid
-        gs2 = gs[0, 1].subgridspec(C, 1, hspace=0.1)
-        axes_zoom = [fig.add_subplot(gs2[i, 0]) for i in range(C)]
-        
-        # 3D profile subgrid (only create if enabled)
-        axes_3d = []
-        if show_3d_profile:
-            gs3 = gs[0, 2].subgridspec(C, 1, hspace=0.35)
-            axes_3d = [fig.add_subplot(gs3[i, 0], projection='3d') for i in range(C)]        
+        # Honor user "Show 3D Profile" toggle (default True)
+        show_3d_profile = (
+            bool(self.checkbox_show_3d_profile.isChecked())
+            if hasattr(self, 'checkbox_show_3d_profile')
+            else True
+        )
+
         # remove background if requested (uses frame-aware active_mask, FLOW-13)
         if hasattr(self, 'checkbox_remove_bg') and self.checkbox_remove_bg.isChecked():
             seg_mask = self.active_mask
             if seg_mask is not None:
                 mask_2d = (seg_mask > 0)
-                # If main_img is single‐channel (2D) and mask matches:
                 if seg_mask.shape == main_img.shape:
                     main_img = main_img * mask_2d
-                # If main_img is merged RGB (3D) and mask matches height/width:
                 elif main_img.ndim == 3 and seg_mask.shape == main_img.shape[:2]:
                     main_img = main_img * mask_2d[..., None]
-        if main_cmap:
-            ax_main.imshow(main_img, cmap=main_cmap, interpolation='nearest', vmin=0, vmax=1)
+
+        want_scalebar = bool(hasattr(self, 'checkbox_scalebar') and self.checkbox_scalebar.isChecked())
+        voxel_nm = getattr(self, 'voxel_yx_nm', None)
+        sb_key = float(voxel_nm) if (want_scalebar and voxel_nm is not None and np.isfinite(voxel_nm) and voxel_nm > 0) else None
+        cmap_key = main_cmap if isinstance(main_cmap, str) else (getattr(main_cmap, 'name', None) if main_cmap is not None else 'rgb')
+        layout_key = (C, H, W, show_3d_profile, cmap_key, sb_key, main_img.ndim)
+
+        cached = getattr(self, '_vis_cached_layout', None)
+        can_reuse = (
+            cached is not None
+            and cached.get('key') == layout_key
+            and cached.get('ax_main') in fig.axes
+            and all(ax in fig.axes for ax in cached.get('axes_zoom', []))
+            and all(ax in fig.axes for ax in cached.get('axes_3d', []))
+        )
+
+        if can_reuse:
+            ax_main = cached['ax_main']
+            self.ax_tracking_vis_main = ax_main
+            cached['im_main'].set_data(main_img)
+            if main_cmap is not None:
+                cached['im_main'].set_clim(0, 1)
+            for artist in cached['dyn_main']:
+                try:
+                    artist.remove()
+                except Exception:
+                    pass
+            cached['dyn_main'] = []
+            old_leg = ax_main.get_legend()
+            if old_leg is not None:
+                try:
+                    old_leg.remove()
+                except Exception:
+                    pass
+            rect = cached['rect']
+            if found_spot:
+                rect.set_xy((x0, y0))
+                rect.set_width(crop_sz)
+                rect.set_height(crop_sz)
+                rect.set_visible(True)
+            else:
+                rect.set_visible(False)
+            axes_zoom = cached['axes_zoom']
+            im_zooms = cached['im_zooms']
+            axes_3d = cached['axes_3d']
+            for ci, im_z in enumerate(im_zooms):
+                crop = norm_stack[ci, y0:y1, x0:x1] if found_spot else np.zeros((crop_sz, crop_sz))
+                im_z.set_data(crop)
+                im_z.set_clim(0, 1)
         else:
-            ax_main.imshow(main_img, interpolation='nearest')
-         # Add scalebar if requested
-        if hasattr(self, 'checkbox_scalebar') and self.checkbox_scalebar.isChecked():
-            font_props = {'size': 10}
-            if getattr(self, 'voxel_yx_nm', None) is not None and np.isfinite(self.voxel_yx_nm) and self.voxel_yx_nm > 0:
-                microns_per_pixel = self.voxel_yx_nm / 1000.0
+            fig.clear()
+            if show_3d_profile:
+                gs = fig.add_gridspec(1, 3, width_ratios=[3, 1, 1.5], hspace=0.1, wspace=0.15)
+            else:
+                gs = fig.add_gridspec(1, 2, width_ratios=[3, 1], hspace=0.1, wspace=0.12)
+            ax_main = fig.add_subplot(gs[0, 0])
+            self.ax_tracking_vis_main = ax_main
+            self._attach_zoom_selector('tracking_vis_zoom_selector', ax_main, self._on_tracking_vis_zoom_select)
+
+            gs2 = gs[0, 1].subgridspec(C, 1, hspace=0.1)
+            axes_zoom = [fig.add_subplot(gs2[i, 0]) for i in range(C)]
+
+            axes_3d = []
+            if show_3d_profile:
+                gs3 = gs[0, 2].subgridspec(C, 1, hspace=0.35)
+                axes_3d = [fig.add_subplot(gs3[i, 0], projection='3d') for i in range(C)]
+
+            if main_cmap:
+                im_main = ax_main.imshow(main_img, cmap=main_cmap, interpolation='nearest', vmin=0, vmax=1)
+            else:
+                im_main = ax_main.imshow(main_img, interpolation='nearest')
+            if sb_key is not None:
                 scalebar = ScaleBar(
-                    microns_per_pixel, units='um', length_fraction=0.2,
+                    sb_key / 1000.0, units='um', length_fraction=0.2,
                     location='lower right', box_color='black', color='white',
-                    font_properties=font_props
+                    font_properties={'size': 10}
                 )
                 ax_main.add_artist(scalebar)
-        # Add timestamp if requested (format in seconds, ms, or minutes)
+            rect = patches.Rectangle((x0, y0), crop_sz, crop_sz, edgecolor='white', facecolor='none', linewidth=2)
+            rect.set_visible(bool(found_spot))
+            ax_main.add_patch(rect)
+            ax_main.axis('off')
+            if self.image_stack is not None:
+                img_H_b, img_W_b = main_img.shape[:2]
+                ax_main.add_patch(patches.Rectangle((-0.5, -0.5), img_W_b, img_H_b, linewidth=0.8,
+                                                    edgecolor='#555555', facecolor='none', linestyle='-'))
+            for spine in ax_main.spines.values():
+                spine.set_visible(True)
+                spine.set_color('white')
+                spine.set_linewidth(0.5)
+
+            im_zooms = []
+            for ci, ax in enumerate(axes_zoom):
+                crop = norm_stack[ci, y0:y1, x0:x1] if found_spot else np.zeros((crop_sz, crop_sz))
+                im_z = ax.imshow(crop, cmap=cmap_list_imagej[ci % len(cmap_list_imagej)], interpolation='nearest', vmin=0, vmax=1)
+                ax.axis('off')
+                crop_h, crop_w = crop.shape[:2]
+                ax.add_patch(patches.Rectangle((-0.5, -0.5), crop_w, crop_h, linewidth=0.8,
+                                               edgecolor='#555555', facecolor='none', linestyle='-'))
+                im_zooms.append(im_z)
+
+            if show_3d_profile and axes_3d:
+                for ci, ax3d in enumerate(axes_3d):
+                    ax3d.set_facecolor('black')
+                    ax3d.set_xlabel('X', fontsize=7, color='white', labelpad=-2)
+                    ax3d.set_ylabel('Y', fontsize=7, color='white', labelpad=-2)
+                    ax3d.set_zlabel('I', fontsize=7, color='white', labelpad=-2)
+                    ax3d.tick_params(axis='both', which='major', labelsize=5, colors='white', pad=0)
+                    ax3d.tick_params(axis='z', which='major', labelsize=5, colors='white', pad=0)
+                    ax3d.set_zlim(0, 1)
+                    ax3d.xaxis.pane.fill = False
+                    ax3d.yaxis.pane.fill = False
+                    ax3d.zaxis.pane.fill = False
+                    ax3d.xaxis.pane.set_edgecolor('gray')
+                    ax3d.yaxis.pane.set_edgecolor('gray')
+                    ax3d.zaxis.pane.set_edgecolor('gray')
+                    ax3d.grid(True, alpha=0.3, color='gray')
+                    ax3d.set_title(f'Ch{ci}', fontsize=8, color='white', pad=2)
+                    ax3d.view_init(elev=25, azim=-45)
+
+            fig.subplots_adjust(left=0.02, right=0.97, top=0.94, bottom=0.04)
+            cached = {
+                'key': layout_key,
+                'ax_main': ax_main,
+                'im_main': im_main,
+                'rect': rect,
+                'axes_zoom': axes_zoom,
+                'im_zooms': im_zooms,
+                'axes_3d': axes_3d,
+                'dyn_main': [],
+                'surf_3d': [None] * len(axes_3d),
+                'grid_3d': None,
+            }
+            self._vis_cached_layout = cached
+
+        # Add dynamic timestamp & trajectory overlays on ax_main
+        pre_lines = len(ax_main.lines)
+        pre_texts = len(ax_main.texts)
         if hasattr(self, 'checkbox_show_timestamp') and self.checkbox_show_timestamp.isChecked():
             if getattr(self, 'time_interval_value', None) is not None:
                 time_val = float(self.current_frame) * float(self.time_interval_value)
                 ts = self._format_time_interval(time_val, reference_interval=self.time_interval_value)
                 ax_main.text(
-                    0.02, 0.02,
-                    ts,
-                    color='white',
-                    fontsize=10,
-                    va='bottom',
-                    ha='left',
-                    transform=ax_main.transAxes,
-                    zorder=101,
+                    0.02, 0.02, ts, color='white', fontsize=10, va='bottom', ha='left',
+                    transform=ax_main.transAxes, zorder=101,
                     bbox=dict(boxstyle='round,pad=0.25', facecolor='black', edgecolor='none', alpha=0.75),
                 )
-        
-        # Draw trajectories if enabled
         if hasattr(self, 'checkbox_show_trajectories') and self.checkbox_show_trajectories.isChecked():
             self._draw_trajectories_on_axes(ax_main, frame_idx)
-            
-            # Add small color legend if multiple trajectories are drawn
             self._add_trajectory_legend(ax_main)
-        
-        # Draw rectangle around selected spot
-        if found_spot:
-            rect = patches.Rectangle((x0, y0), crop_sz, crop_sz, edgecolor='white', facecolor='none', linewidth=2)
-            ax_main.add_patch(rect)
-        ax_main.axis('off')
-        
-        # Add thin border to show image boundaries (matching Tracking tab style)
-        # Use -0.5 origin and full size to place border outside the image
-        if self.image_stack is not None:
-            img_H, img_W = main_img.shape[:2]
-            img_border = patches.Rectangle((-0.5, -0.5), img_W, img_H, linewidth=0.8, 
-                                            edgecolor='#555555', facecolor='none', linestyle='-')
-            ax_main.add_patch(img_border)
-        
-        for ci, ax in enumerate(axes_zoom):
-            if found_spot:
-                crop = norm_stack[ci, y0:y1, x0:x1]
-            else:
-                crop = np.zeros((crop_sz, crop_sz))
-            ax.imshow(crop, cmap=cmap_list_imagej[ci % len(cmap_list_imagej)], interpolation='nearest', vmin=0, vmax=1)
-            ax.axis('off')
-            # Add gray frame border to 2D crops using Rectangle (spines hidden by axis('off'))
-            # Use -0.5 origin and full size to place border outside the image (matplotlib centers pixels at integers)
-            crop_h, crop_w = crop.shape[:2]
-            crop_border = patches.Rectangle((-0.5, -0.5), crop_w, crop_h, linewidth=0.8, 
-                                              edgecolor='#555555', facecolor='none', linestyle='-')
-            ax.add_patch(crop_border)
-        
-        # Render 3D intensity profiles if enabled
+        cached['dyn_main'] = list(ax_main.lines[pre_lines:]) + list(ax_main.texts[pre_texts:])
+
+        # Update 3D intensity surface collections in place (no Axes recreation)
         if show_3d_profile and axes_3d:
-            # Create meshgrid for surface plot (only once, using crop dimensions)
             crop_example = norm_stack[0, y0:y1, x0:x1] if found_spot else np.zeros((crop_sz, crop_sz))
-            Y_grid, X_grid = np.meshgrid(np.arange(crop_example.shape[0]), 
-                                          np.arange(crop_example.shape[1]), indexing='ij')
-            
+            g_shape = crop_example.shape[:2]
+            if cached.get('grid_3d') is None or cached['grid_3d'][0].shape != g_shape:
+                cached['grid_3d'] = np.meshgrid(np.arange(g_shape[0]), np.arange(g_shape[1]), indexing='ij')
+            Y_grid, X_grid = cached['grid_3d']
             for ci, ax3d in enumerate(axes_3d):
-                if found_spot:
-                    crop = norm_stack[ci, y0:y1, x0:x1]
-                else:
-                    crop = np.zeros((crop_sz, crop_sz))
-                
-                # Get channel colormap
+                old_surf = cached['surf_3d'][ci]
+                if old_surf is not None:
+                    try:
+                        old_surf.remove()
+                    except Exception:
+                        pass
+                crop = norm_stack[ci, y0:y1, x0:x1] if found_spot else np.zeros((crop_sz, crop_sz))
                 cmap = cmap_list_imagej[ci % len(cmap_list_imagej)]
-                
-                # Plot surface with matching colormap
-                ax3d.plot_surface(X_grid, Y_grid, crop, cmap=cmap, 
-                                   edgecolor='none', alpha=0.9, antialiased=True)
-                
-                # Style the 3D axes for dark theme
-                ax3d.set_facecolor('black')
-                ax3d.set_xlabel('X', fontsize=7, color='white', labelpad=-2)
-                ax3d.set_ylabel('Y', fontsize=7, color='white', labelpad=-2)
-                ax3d.set_zlabel('I', fontsize=7, color='white', labelpad=-2)
-                ax3d.tick_params(axis='both', which='major', labelsize=5, colors='white', pad=0)
-                ax3d.tick_params(axis='z', which='major', labelsize=5, colors='white', pad=0)
-                
-                # Set consistent Z limits for comparison across channels
-                ax3d.set_zlim(0, 1)
-                
-                # Make pane and grid styling match dark theme
-                ax3d.xaxis.pane.fill = False
-                ax3d.yaxis.pane.fill = False
-                ax3d.zaxis.pane.fill = False
-                ax3d.xaxis.pane.set_edgecolor('gray')
-                ax3d.yaxis.pane.set_edgecolor('gray')
-                ax3d.zaxis.pane.set_edgecolor('gray')
-                ax3d.grid(True, alpha=0.3, color='gray')
-                
-                # Add channel label
-                ax3d.set_title(f'Ch{ci}', fontsize=8, color='white', pad=2)
-                
-                # Set viewing angle for nice perspective
-                ax3d.view_init(elev=25, azim=-45)
-        
-        fig.tight_layout()
-        
-        # Add thin white frame border to main image
-        for spine in self.ax_tracking_vis_main.spines.values():
-            spine.set_visible(True)
-            spine.set_color('white')
-            spine.set_linewidth(0.5)
-        
-        # Apply zoom if set - must be after tight_layout
+                cached['surf_3d'][ci] = ax3d.plot_surface(
+                    X_grid, Y_grid, crop, cmap=cmap, edgecolor='none', alpha=0.9, antialiased=True
+                )
+
+        # Apply zoom (or full view bounds)
         if self.tracking_vis_zoom_roi is not None:
             x_min, x_max, y_min, y_max = self.tracking_vis_zoom_roi
-            self.ax_tracking_vis_main.set_xlim(x_min, x_max)
-            self.ax_tracking_vis_main.set_ylim(y_max, y_min)  # Inverted for image coordinates
-        
+            ax_main.set_xlim(x_min, x_max)
+            ax_main.set_ylim(y_max, y_min)  # Inverted for image coordinates
+        else:
+            img_H_f, img_W_f = main_img.shape[:2]
+            ax_main.set_xlim(-0.5, img_W_f - 0.5)
+            ax_main.set_ylim(img_H_f - 0.5, -0.5)
+
         self.canvas_tracking_vis.draw_idle()
-        
+
         # Update trajectory statistics panel
         self._update_trajectory_stats()
 
@@ -19720,6 +19988,7 @@ class MicroLiveGUI(QMainWindow):
         self.has_tracked = False
         self.tracking_vis_merged = False
         self.tracking_vis_channels = []
+        self._vis_cached_layout = None
         self.figure_tracking_vis.clear()
         self.ax_tracking_vis = self.figure_tracking_vis.add_subplot(111)
         self.ax_tracking_vis.set_facecolor('black')
@@ -19748,6 +20017,10 @@ class MicroLiveGUI(QMainWindow):
             self.checkbox_scalebar.setChecked(False)
         if hasattr(self, 'checkbox_show_timestamp'):
             self.checkbox_show_timestamp.setChecked(False)
+        if hasattr(self, 'checkbox_show_3d_profile'):
+            prev_3d = self.checkbox_show_3d_profile.blockSignals(True)
+            self.checkbox_show_3d_profile.setChecked(True)
+            self.checkbox_show_3d_profile.blockSignals(prev_3d)
         if hasattr(self, 'time_slider_tracking_vis'):
             self.time_slider_tracking_vis.setValue(0)
         self.canvas_tracking_vis.draw_idle()
@@ -19931,11 +20204,17 @@ class MicroLiveGUI(QMainWindow):
         self.checkbox_show_timestamp = QCheckBox("Show Time Stamp")
         self.checkbox_show_timestamp.setChecked(False) 
         right_layout.addWidget(self.checkbox_show_timestamp)
+
+        self.checkbox_show_3d_profile = QCheckBox("Show 3D Profile")
+        self.checkbox_show_3d_profile.setChecked(True)
+        self.checkbox_show_3d_profile.setToolTip("Disable 3D intensity surfaces for faster playback and scrubbing.")
+        right_layout.addWidget(self.checkbox_show_3d_profile)
         
         # Connect checkboxes to update visualization    
         self.checkbox_remove_bg.stateChanged.connect(self.display_tracking_visualization)
         self.checkbox_scalebar.stateChanged.connect(self.display_tracking_visualization)   
         self.checkbox_show_timestamp.stateChanged.connect(self.display_tracking_visualization)
+        self.checkbox_show_3d_profile.stateChanged.connect(self.display_tracking_visualization)
         
         # Separator
         right_layout.addWidget(QLabel(""))
@@ -21653,7 +21932,15 @@ class MicroLiveGUI(QMainWindow):
                 self.stop_all_playback()
             except Exception:
                 pass
-        for timer_attr in ('reg_timer', '_correlation_recompute_timer', 'dist_play_timer', '_apply_btn_restore_timer'):
+        for timer_attr in (
+            'reg_timer',
+            '_correlation_recompute_timer',
+            'dist_play_timer',
+            '_apply_btn_restore_timer',
+            '_watershed_debounce_timer',
+            '_threshold_debounce_timer',
+            '_msd_debounce_timer',
+        ):
             timer = getattr(self, timer_attr, None)
             if timer is not None:
                 try:
@@ -21954,7 +22241,7 @@ class AuroraGUI(MicroLiveGUI):
 
         footer = QFrame(self.display_tab)
         footer.setObjectName("importCanvasFooter")
-        footer.setFixedHeight(_aurora_metric(72, 82))
+        footer.setFixedHeight(_aurora_metric(72, 74))
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(0, 0, 0, 0)
         footer_layout.setSpacing(2)
@@ -21973,7 +22260,7 @@ class AuroraGUI(MicroLiveGUI):
 
         for button in (self.apply_frame_range_button, self.use_full_movie_button):
             button.setParent(footer)
-            button.setFixedHeight(_aurora_metric(23, 32))
+            button.setFixedHeight(_aurora_metric(23, 26))
             action_row.addWidget(button)
 
         export_layout = self.import_export_card.layout()
@@ -21994,9 +22281,9 @@ class AuroraGUI(MicroLiveGUI):
             self.export_tif_button,
             self.export_video_button,
         ):
-            button.setFixedHeight(_aurora_metric(23, 32))
+            button.setFixedHeight(_aurora_metric(23, 26))
 
-        self.import_export_card.setFixedHeight(_aurora_metric(32, 40))
+        self.import_export_card.setFixedHeight(_aurora_metric(32, 34))
         self.import_export_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         action_row.addWidget(self.import_export_card, 3)
 
@@ -22013,7 +22300,7 @@ class AuroraGUI(MicroLiveGUI):
         group = self.frame_range_group
         bar = QFrame(parent)
         bar.setObjectName("importCompactRange")
-        bar.setFixedHeight(_aurora_metric(32, 40))
+        bar.setFixedHeight(_aurora_metric(32, 34))
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(8, 2, 8, 2)
         layout.setSpacing(5)
@@ -22022,7 +22309,7 @@ class AuroraGUI(MicroLiveGUI):
         title.setObjectName("importRangeTitle")
         self.frame_range_available_label.setParent(bar)
         self.frame_range_available_label.setObjectName("importRangeAvailability")
-        self.frame_range_available_label.setFixedHeight(_aurora_metric(22, 28))
+        self.frame_range_available_label.setFixedHeight(_aurora_metric(22, 24))
         self.frame_range_summary_label.setParent(group)
         self.frame_range_summary_label.setVisible(False)
         self.frame_range_status_label.setParent(group)
@@ -22033,13 +22320,13 @@ class AuroraGUI(MicroLiveGUI):
         self.frame_crop_start_spin.setPrefix("Start ")
         self.frame_crop_end_spin.setPrefix("End ")
         for spinbox in (self.frame_crop_start_spin, self.frame_crop_end_spin):
-            spinbox.setFixedHeight(_aurora_metric(23, 32))
+            spinbox.setFixedHeight(_aurora_metric(23, 26))
             spinbox.setMinimumWidth(82)
             spinbox.setMaximumWidth(102)
 
         self.apply_frame_range_button.setText("Apply")
         self.use_full_movie_button.setText("Full movie")
-        compact_button_height = _aurora_metric(23, 32)
+        compact_button_height = _aurora_metric(23, 26)
         self.apply_frame_range_button.setFixedHeight(compact_button_height)
         self.use_full_movie_button.setFixedHeight(compact_button_height)
         self.apply_frame_range_button.setMinimumWidth(62)
@@ -22259,19 +22546,19 @@ class AuroraGUI(MicroLiveGUI):
         central_layout = self.centralWidget().layout()
         header = QFrame(self)
         header.setObjectName("auroraHeader")
-        header.setFixedHeight(_aurora_metric(48, 54))
+        header.setFixedHeight(_aurora_metric(48, 50))
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(10, 4, 14, 4)
         header_layout.setSpacing(8)
 
         logo = QLabel(header)
         logo.setObjectName("auroraLogo")
-        logo_size = _aurora_metric(28, 32)
+        logo_size = _aurora_metric(28, 30)
         logo.setFixedSize(logo_size, logo_size)
         if icon_path:
             pixmap = QPixmap(str(icon_path))
             if not pixmap.isNull():
-                pixmap_size = _aurora_metric(25, 29)
+                pixmap_size = _aurora_metric(25, 27)
                 logo.setPixmap(
                     pixmap.scaled(
                         pixmap_size,
@@ -22285,7 +22572,7 @@ class AuroraGUI(MicroLiveGUI):
         divider = QFrame(header)
         divider.setObjectName("auroraDivider")
         divider.setFrameShape(QFrame.VLine)
-        divider.setFixedHeight(_aurora_metric(20, 24))
+        divider.setFixedHeight(_aurora_metric(20, 22))
         header_layout.addWidget(divider)
 
         self.aurora_navigation = QWidget(header)
@@ -22318,7 +22605,7 @@ class AuroraGUI(MicroLiveGUI):
             button.setCheckable(True)
             button.setToolButtonStyle(Qt.ToolButtonTextOnly)
             button.setCursor(Qt.PointingHandCursor)
-            navigation_height = _aurora_metric(36, 40)
+            navigation_height = _aurora_metric(36, 38)
             button.setMinimumSize(0, navigation_height)
             button.setMaximumHeight(navigation_height)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -22411,39 +22698,39 @@ class AuroraGUI(MicroLiveGUI):
             prev_blocked = self.themeToggle.blockSignals(True)
             self.themeToggle.setChecked(bool(useDarkTheme))
             self.themeToggle.blockSignals(prev_blocked)
-        app = QApplication.instance()
-        if app is not None:
-            app.setPalette(build_aurora_palette(useDarkTheme))
-            app.setStyleSheet(self._stylesheet(useDarkTheme))
-        if hasattr(self, "themeToggle"):
-            self.themeToggle.setStyleSheet("")
-        if hasattr(self, "channelControlsTabs"):
-            self.channelControlsTabs.setStyleSheet("")
-        if hasattr(self, "tracked_channels_list"):
-            self.tracked_channels_list.setStyleSheet("")
-        if hasattr(self, "watershed_instructions_label"):
-            self.watershed_instructions_label.setStyleSheet("")
-        for obj_name in ("regInstructionsFrame", "manualInstructionsFrame"):
-            frame = self.findChild(QFrame, obj_name)
-            if frame is not None:
-                frame.setStyleSheet("")
-        for attr in (
-            "reg_workflow_label",
-            "manual_instructions_label",
-            "watershed_threshold_group",
-            "watershed_threshold_slider",
-            "threshold_slider",
-            "trajectory_stats_label",
-        ):
-            widget = getattr(self, attr, None)
-            if widget is not None:
-                widget.setStyleSheet("")
-        if hasattr(self, "_refresh_semantic_label_colors"):
-            self._refresh_semantic_label_colors()
-        icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
-        for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
-            if hasattr(toolbar, "apply_icon_color"):
-                toolbar.apply_icon_color(icon_color)
+        self.setUpdatesEnabled(False)
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                app.setPalette(build_aurora_palette(useDarkTheme))
+                app.setStyleSheet(self._stylesheet(useDarkTheme))
+            for attr in (
+                "themeToggle",
+                "channelControlsTabs",
+                "tracked_channels_list",
+                "watershed_instructions_label",
+                "reg_workflow_label",
+                "manual_instructions_label",
+                "watershed_threshold_group",
+                "watershed_threshold_slider",
+                "threshold_slider",
+                "trajectory_stats_label",
+            ):
+                widget = getattr(self, attr, None)
+                if widget is not None and widget.styleSheet():
+                    widget.setStyleSheet("")
+            for obj_name in ("regInstructionsFrame", "manualInstructionsFrame"):
+                frame = self.findChild(QFrame, obj_name)
+                if frame is not None and frame.styleSheet():
+                    frame.setStyleSheet("")
+            if hasattr(self, "_refresh_semantic_label_colors"):
+                self._refresh_semantic_label_colors()
+            icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
+            for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
+                if hasattr(toolbar, "apply_icon_color"):
+                    toolbar.apply_icon_color(icon_color)
+        finally:
+            self.setUpdatesEnabled(True)
 
     @staticmethod
     def _stylesheet(dark: bool) -> str:
@@ -22516,8 +22803,8 @@ class AuroraV4GUI(AuroraGUI):
 
     def _compact_action_buttons(self):
         """Reduce regular action-button height while retaining comfortable targets."""
-        compact_minimum = 32 if sys.platform == "win32" else 28
-        compact_maximum = 36 if sys.platform == "win32" else 30
+        compact_minimum = 29 if sys.platform == "win32" else 28
+        compact_maximum = 32 if sys.platform == "win32" else 30
         for button in self.findChildren(QPushButton):
             minimum_height = button.minimumHeight()
             maximum_height = button.maximumHeight()
@@ -22652,7 +22939,7 @@ class GUI(AuroraV4GUI):
 
         header = QFrame(self.export_tab)
         header.setObjectName("exportHeader")
-        header.setFixedHeight(_aurora_metric(52, 60))
+        header.setFixedHeight(_aurora_metric(52, 54))
         header_layout = QVBoxLayout(header)
         header_layout.setContentsMargins(12, 7, 12, 7)
         header_layout.setSpacing(1)
@@ -22672,8 +22959,8 @@ class GUI(AuroraV4GUI):
 
         notes_card = QFrame(self.export_tab)
         notes_card.setObjectName("exportNotesCard")
-        notes_card.setFixedWidth(_aurora_metric(360, 390))
-        notes_card.setFixedHeight(_aurora_metric(250, 290))
+        notes_card.setFixedWidth(_aurora_metric(360, 368))
+        notes_card.setFixedHeight(_aurora_metric(250, 260))
         notes_layout = QVBoxLayout(notes_card)
         notes_layout.setContentsMargins(12, 12, 12, 12)
         notes_layout.setSpacing(7)
@@ -22682,12 +22969,12 @@ class GUI(AuroraV4GUI):
         preset_label = QLabel("Preset", notes_card)
         preset_label.setObjectName("exportFieldLabel")
         comments_combo.setParent(notes_card)
-        comments_combo.setMinimumHeight(_aurora_metric(28, 32))
+        comments_combo.setMinimumHeight(_aurora_metric(28, 30))
         notes_label = QLabel("Optional comments", notes_card)
         notes_label.setObjectName("exportFieldLabel")
         user_comments.setParent(notes_card)
-        user_comments.setMinimumHeight(_aurora_metric(82, 92))
-        user_comments.setMaximumHeight(_aurora_metric(104, 116))
+        user_comments.setMinimumHeight(_aurora_metric(82, 86))
+        user_comments.setMaximumHeight(_aurora_metric(104, 108))
         user_comments.setPlaceholderText("Add a short note for this export…")
         notes_hint = QLabel("The note can be included as a text file in the results folder.", notes_card)
         notes_hint.setObjectName("exportHint")
@@ -22719,11 +23006,11 @@ class GUI(AuroraV4GUI):
         export_table.setObjectName("exportTable")
         export_table.setEditTriggers(QTableWidget.NoEditTriggers)
         export_table.verticalHeader().setVisible(False)
-        export_table.verticalHeader().setDefaultSectionSize(_aurora_metric(26, 30))
+        export_table.verticalHeader().setDefaultSectionSize(_aurora_metric(26, 28))
         export_table.horizontalHeader().setStretchLastSection(False)
         export_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         export_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
-        export_table.horizontalHeader().resizeSection(1, _aurora_metric(96, 106))
+        export_table.horizontalHeader().resizeSection(1, _aurora_metric(96, 100))
         export_table.setHorizontalHeaderLabels(["Output", "Include"])
         export_table.setMinimumHeight(430)
         export_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -22753,7 +23040,7 @@ class GUI(AuroraV4GUI):
 
         action_bar = QFrame(self.export_tab)
         action_bar.setObjectName("exportActionBar")
-        action_bar.setFixedHeight(_aurora_metric(42, 50))
+        action_bar.setFixedHeight(_aurora_metric(42, 46))
         action_layout = QHBoxLayout(action_bar)
         action_layout.setContentsMargins(9, 6, 9, 6)
         action_layout.setSpacing(7)
@@ -22859,11 +23146,13 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     if sys.platform == "win32":
-        # Match the legacy Windows typography.  Point sizing lets Qt combine
-        # the font with the active Windows display scale.
-        app.setFont(QFont("Segoe UI", 11))
+        # Match Windows 11 native 9 pt Segoe UI (12 px logical at 96 DPI)
+        # so text and controls align cleanly with macOS proportions.
+        app.setFont(QFont("Segoe UI", 9))
     elif sys.platform == "darwin":
-        app.setFont(QFont("SF Pro", 10))
+        mac_font = QFont()
+        mac_font.setPointSize(10)
+        app.setFont(mac_font)
     else:
         app.setFont(QFont("Inter", 10))
 

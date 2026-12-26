@@ -3426,17 +3426,9 @@ def test_wave_d_gui_flow08_flow09_flow13_flow14(design_window, tmp_path):
         ])
         if hasattr(win, "checkbox_remove_bg"):
             win.checkbox_remove_bg.setChecked(True)
-        captured = []
-        orig_imshow = plt.matplotlib.axes.Axes.imshow
-
-        def _spy(self, X, *a, **kw):
-            captured.append(np.asarray(X).copy())
-            return orig_imshow(self, X, *a, **kw)
-
-        with patch.object(plt.matplotlib.axes.Axes, "imshow", _spy):
-            win.display_tracking_visualization()
-        assert captured
-        main_arr = captured[0]
+        win.display_tracking_visualization()
+        assert win.ax_tracking_vis_main.images
+        main_arr = np.asarray(win.ax_tracking_vis_main.images[0].get_array())
         assert float(main_arr[0, 0].sum() if main_arr.ndim == 3 else main_arr[0, 0]) == 0.0
 
         # FLOW-14: Metadata counts unique positive labels (not np.max) & logs TYX + Visual/Manual coloc;
@@ -4401,6 +4393,163 @@ def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
         assert getattr(win, "_edit_cid_leave", None) is None
         assert getattr(win, "cid_zoom_coloc", None) is None
         assert getattr(win, "cid_leave_coloc", None) is None
+
+
+def test_cross_platform_spot_metrics_equal_aspect_and_zoom(qapp):
+    """P0: _compute_spot_marker_metrics uses equal-aspect limiting axis without 22 pt zoom cap."""
+    from matplotlib.figure import Figure
+
+    with _standalone_gui_window(qapp) as win:
+        fig = Figure(figsize=(10.0, 5.0), dpi=100)
+        ax = fig.add_subplot(111)
+        ax.set_position([0.0, 0.0, 1.0, 1.0])
+        # Wide 2:1 figure with 512x512 square image: limiting axis is height (5 in = 360 pt)
+        diam_full, s_full, lw_full = win._compute_spot_marker_metrics(fig, ax, 512.0, 512.0, spot_px=5.0)
+        expected_full = (5.0 + 2.0) * (360.0 / 512.0)
+        assert diam_full == pytest.approx(expected_full, rel=1e-3)
+        assert s_full == pytest.approx(expected_full ** 2, rel=1e-3)
+        assert lw_full >= 1.2
+
+        # Square 5x5 figure with identical limiting height must match wide figure exactly
+        fig_sq = Figure(figsize=(5.0, 5.0), dpi=100)
+        ax_sq = fig_sq.add_subplot(111)
+        ax_sq.set_position([0.0, 0.0, 1.0, 1.0])
+        diam_sq, s_sq, _ = win._compute_spot_marker_metrics(fig_sq, ax_sq, 512.0, 512.0, spot_px=5.0)
+        assert diam_full == pytest.approx(diam_sq, rel=1e-4)
+        assert s_full == pytest.approx(s_sq, rel=1e-4)
+
+        # Zoomed 80x80 ROI scales above old 22 pt ceiling (7 * 360/80 = 31.5 pt)
+        diam_zoom, s_zoom, _ = win._compute_spot_marker_metrics(fig, ax, 80.0, 80.0, spot_px=5.0)
+        assert diam_zoom == pytest.approx(31.5, rel=1e-3)
+        assert diam_zoom > 22.0
+        assert s_zoom == pytest.approx(31.5 ** 2, rel=1e-3)
+
+
+def test_tab10_float_spot_coord_and_3d_profile_toggle(qapp):
+    """P0/P2: Tab 10 accepts float spot_coord and toggles 3D profile axes cleanly."""
+    stack = np.zeros((4, 1, 64, 64, 2), dtype=np.uint16)
+    stack[:, 0, 20:30, 20:30, 0] = 800
+    stack[:, 0, 20:30, 20:30, 1] = 700
+    df = pd.DataFrame({
+        "frame": [0, 1, 2, 3, 0, 1, 2, 3],
+        "particle": [0, 0, 0, 0, 0, 0, 0, 0],
+        "unique_particle": ["1_0_0"] * 4 + ["1_1_0"] * 4,
+        "cell_id": [0] * 8,
+        "spot_type": [0] * 4 + [1] * 4,
+        "x": [25.0] * 8,
+        "y": [25.0] * 8,
+        "z": [0.0] * 8,
+        "intensity": [800.0] * 8,
+        "intensity_background": [50.0] * 8,
+        "snr": [16.0] * 8,
+    })
+    with _standalone_gui_window(qapp) as win:
+        win.image_stack = stack
+        win.source_image_stack = stack
+        win.total_frames = 4
+        win.number_color_channels = 2
+        win.has_tracked = True
+        win.df_tracking = df
+        win.tracked_channels = [0, 1]
+        win.current_frame = 0
+        win.current_channel = 0
+        assert win.checkbox_show_3d_profile.isChecked() is True
+
+        # Float spot_coord must not raise TypeError
+        win.display_tracking_visualization(selected_channelIndex=0, spot_coord=(25.4, 24.6))
+        axes_3d_on = [a for a in win.figure_tracking_vis.axes if a.name == "3d"]
+        assert len(axes_3d_on) == 2
+
+        # Reuse path on frame change keeps exact same main axes & selector
+        ax_main_before = win.ax_tracking_vis_main
+        cbs_before = len(win.canvas_tracking_vis.callbacks.callbacks.get("button_press_event", {}))
+        win.current_frame = 1
+        win.display_tracking_visualization(selected_channelIndex=0, spot_coord=(25.2, 25.1))
+        assert win.ax_tracking_vis_main is ax_main_before
+        assert len(win.canvas_tracking_vis.callbacks.callbacks.get("button_press_event", {})) == cbs_before
+
+        # Turning off 3D profile removes 3D axes cleanly
+        win.checkbox_show_3d_profile.setChecked(False)
+        win.display_tracking_visualization(selected_channelIndex=0, spot_coord=(25.0, 25.0))
+        axes_3d_off = [a for a in win.figure_tracking_vis.axes if a.name == "3d"]
+        assert len(axes_3d_off) == 0
+
+
+def test_aurora_font_size_uses_px_cross_platform(monkeypatch):
+    """P1: _aurora_font_size emits logical px (never pt) on both Windows and macOS."""
+    from microlive.gui import styles as styles_mod
+
+    monkeypatch.setattr(styles_mod.sys, "platform", "win32")
+    assert styles_mod._aurora_font_size(11) == "12px"
+    assert styles_mod._aurora_font_size(10) == "11px"
+    assert styles_mod._aurora_font_size(14) == "14px"
+
+    monkeypatch.setattr(styles_mod.sys, "platform", "darwin")
+    assert styles_mod._aurora_font_size(11) == "11px"
+    assert styles_mod._aurora_font_size(10) == "10px"
+    assert styles_mod._aurora_font_size(14) == "14px"
+
+
+def test_tab4_and_tab9_artist_reuse_and_no_callback_leak(qapp):
+    """P2: Repeated frame scrubs on Tab 4 and Tab 9 reuse AxesImage without leaking callbacks."""
+    stack = np.zeros((3, 1, 32, 32, 2), dtype=np.uint16)
+    stack[:, 0, 10:20, 10:20, 0] = 900
+    stack[:, 0, 10:20, 10:20, 1] = 850
+    df = pd.DataFrame({
+        "frame": [0, 0, 1, 1, 2, 2],
+        "spot_type": [0, 1, 0, 1, 0, 1],
+        "particle": [0, 0, 0, 0, 0, 0],
+        "unique_particle": ["1_0_0", "1_1_0", "1_0_0", "1_1_0", "1_0_0", "1_1_0"],
+        "x": [12.0, 12.0, 14.0, 14.0, 16.0, 16.0],
+        "y": [12.0, 12.0, 14.0, 14.0, 16.0, 16.0],
+        "z": [0.0] * 6,
+        "cell_id": [0] * 6,
+        "is_colocalized_distance": [True, True, False, False, True, True],
+    })
+    with _standalone_gui_window(qapp) as win:
+        win.image_stack = stack
+        win.source_image_stack = stack
+        win.total_frames = 3
+        win.number_color_channels = 2
+        win.df_tracking = df
+        win.tracked_channels = [0, 1]
+        win.has_tracked = True
+        win.distance_coloc_results = {"channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0, "use_3d": False}
+
+        win.current_frame = 0
+        win.plot_tracking()
+        im4_0 = win._tracking_im
+        cbs4_0 = len(win.canvas_tracking.callbacks.callbacks.get("button_press_event", {}))
+        win.current_frame = 1
+        win.plot_tracking()
+        win.current_frame = 2
+        win.plot_tracking()
+        assert win._tracking_im is im4_0
+        assert len(win.canvas_tracking.callbacks.callbacks.get("button_press_event", {})) == cbs4_0
+
+        win.dist_frame_slider.setRange(0, 2)
+        win.dist_frame_slider.setValue(0)
+        win._draw_distance_overlay()
+        im9_0 = win._dist_coloc_im
+        cbs9_0 = len(win.canvas_dist_coloc.callbacks.callbacks.get("button_press_event", {}))
+        win.dist_frame_slider.setValue(1)
+        win._draw_distance_overlay()
+        counts_f1 = [len(c.get_offsets()) for c in win.figure_dist_coloc.axes[0].collections]
+        assert sorted(counts_f1) == [1, 1]
+        win.dist_frame_slider.setValue(2)
+        win._draw_distance_overlay()
+        assert win._dist_coloc_im is im9_0
+        assert len(win.canvas_dist_coloc.callbacks.callbacks.get("button_press_event", {})) == cbs9_0
+
+
+def test_apply_theme_dark_light_roundtrip(qapp):
+    """P2: applyTheme toggles Dark <-> Light cleanly and restores updatesEnabled."""
+    with _standalone_gui_window(qapp) as win:
+        for dark in (False, True, False, True):
+            win.applyTheme(dark)
+            assert win._aurora_dark is dark
+            assert win.updatesEnabled() is True
+
 
 
 

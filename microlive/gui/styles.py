@@ -10,9 +10,15 @@ from PyQt5.QtGui import QColor, QPalette
 
 
 def _aurora_font_size(size):
-    """Return a DPI-aware Aurora font size without changing other platforms."""
-    unit = "pt" if sys.platform == "win32" else "px"
-    return f"{size}{unit}"
+    """Return a consistent logical pixel font size across macOS, Windows, and Linux.
+
+    Using ``pt`` on Windows inflates fonts by 96/72 (+33%) relative to macOS ``px``
+    sizing. Device-independent ``px`` keeps cross-platform proportions aligned while
+    Qt scales the whole UI smoothly for 125%, 150%, and 200% displays.
+    """
+    if sys.platform == "win32" and size <= 12:
+        return f"{size + 1}px"
+    return f"{size}px"
 
 
 def _aurora_metric(default, windows):
