@@ -50,8 +50,12 @@ def _run_runtime_verification(report_path: str | None = None) -> int:
             errors.append(f"Module {mod_name!r} import failed: {exc}")
 
     bioio_readers: list[str] = []
+    ome_types_lif_ready = False
     try:
         import bioio  # noqa: F401
+        import bioio_czi
+        import bioio_lif  # noqa: F401
+        import ome_types.model.ome  # noqa: F401
 
         eps = importlib.metadata.entry_points()
         if hasattr(eps, "select"):
@@ -62,8 +66,13 @@ def _run_runtime_verification(report_path: str | None = None) -> int:
         for required_reader in ("bioio-lif", "bioio-czi"):
             if required_reader not in bioio_readers:
                 errors.append(f"Missing bioio entry point {required_reader!r} (found: {bioio_readers})")
+        czi_xslt = Path(bioio_czi.__file__).parent / "czi-to-ome-xslt" / "xslt" / "czi-to-ome.xsl"
+        if not czi_xslt.is_file():
+            errors.append(f"Missing bioio-czi XSLT stylesheet: {czi_xslt}")
+        else:
+            ome_types_lif_ready = True
     except Exception as exc:
-        errors.append(f"bioio check failed: {exc}")
+        errors.append(f"bioio/ome_types check failed: {exc}")
 
     truststore_ok = False
     try:
@@ -108,6 +117,7 @@ def _run_runtime_verification(report_path: str | None = None) -> int:
         "platform": sys.platform,
         "device_type": device_type,
         "bioio_readers": bioio_readers,
+        "ome_types_lif_ready": ome_types_lif_ready,
         "truststore": truststore_ok,
         "qt_plugins_dir": str(plugin_dir) if plugin_dir is not None else "",
         "qt_platforms_present": qt_platforms_present,
@@ -145,6 +155,12 @@ def main() -> int:
         shots_dir = Path(args[1]) if len(args) >= 2 and args[1] else None
         report_path = Path(args[2]) if len(args) == 3 and args[2] else None
         return run_ui_smoke_verification(shots_dir, report_path)
+
+    if len(args) >= 1 and args[0] == "--verify-e2e":
+        configure_frozen_qt_plugins()
+        from microlive.gui.e2e_verify import main_from_cli
+
+        return main_from_cli(args[1:])
 
     configure_frozen_qt_plugins()
     from .app import main as launch_aurora

@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.44"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.0.44.0"
+  #define NumericVersion "1.1.0.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "build\dist\MicroLive"

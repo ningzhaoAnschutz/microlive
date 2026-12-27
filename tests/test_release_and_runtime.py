@@ -197,3 +197,39 @@ def test_cli_verify_ui_12_tabs(tmp_path):
     for shot in payload["screenshots"]:
         shot_path = Path(shot)
         assert shot_path.is_file() and shot_path.stat().st_size > 5000
+
+
+def test_cli_verify_e2e_synthetic(tmp_path):
+    """--verify-e2e must exercise all 12 tabs, buttons, Dark/Light quality, and teardown."""
+    out_dir = tmp_path / "e2e_out"
+    report_path = out_dir / "e2e_report.json"
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "microlive.gui.main",
+            "--verify-e2e",
+            "--output-dir",
+            str(out_dir),
+            "--report",
+            str(report_path),
+            "--qpa",
+            "offscreen",
+            "--skip-cellpose",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["ok"] is True, payload["errors"]
+    assert payload["synthetic_fixture"] is True
+    assert payload["button_audit"]["buttons_failed"] == 0
+    assert payload["gui_quality"]["zero_size_widgets_total"] == 0
+    assert payload["teardown"]["figs_after_close"] == 0
+    assert len(payload["gui_quality"]["dark_screenshots"]) == 12
+    assert len(payload["gui_quality"]["light_screenshots"]) == 12

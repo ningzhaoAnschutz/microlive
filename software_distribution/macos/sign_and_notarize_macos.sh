@@ -122,12 +122,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+codesign_with_retry() {
+  local attempt=1
+  local delays=(2 4 6 10 15)
+  while true; do
+    if codesign "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -gt "${#delays[@]}" ]]; then
+      echo "Error: codesign failed after ${attempt} attempts: codesign $*" >&2
+      return 1
+    fi
+    local wait_s="${delays[$((attempt - 1))]}"
+    echo "Warning: codesign failed (attempt ${attempt}); retrying in ${wait_s}s..." >&2
+    sleep "$wait_s"
+    attempt=$((attempt + 1))
+  done
+}
+
 sign_library() {
   local target="$1"
   if [[ "$AD_HOC" -eq 1 ]]; then
     codesign --force --sign - "$target"
   else
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$target"
+    codesign_with_retry --force --options runtime --timestamp --sign "$IDENTITY" "$target"
   fi
 }
 
@@ -136,7 +154,7 @@ sign_executable() {
   if [[ "$AD_HOC" -eq 1 ]]; then
     codesign --force --sign - "$target"
   else
-    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$target"
+    codesign_with_retry --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$target"
   fi
 }
 
@@ -242,7 +260,7 @@ hdiutil create \
 if [[ "$AD_HOC" -eq 1 ]]; then
   echo "Skipping Developer ID DMG signing and notarization (--ad-hoc)."
 else
-  codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+  codesign_with_retry --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
   if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
     echo "Submitting $DMG_PATH for Apple notarization..."
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
