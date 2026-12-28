@@ -1937,34 +1937,19 @@ def test_cross_platform_gui_visual_quality_invariants(qapp):
         qapp.processEvents()
         assert win.manual_status_label.sizeHint().width() >= 120
 
-        # 5. themeToggle fits its label and applyTheme updates QPalette + toolbar icon tint
+        # 5. themeToggle fits its label and applyTheme updates QPalette (no legacy toolbars)
         if sys.platform != "win32" or qapp.platformName() != "offscreen":
             assert win.themeToggle.width() >= win.themeToggle.sizeHint().width()
-        toolbar = next(iter(win.compact_canvas_toolbars.values()))
-        first_btn = toolbar.tool_buttons[0]
-
-        def _mean_visible_rgb(icon):
-            img = icon.pixmap(32, 32).toImage()
-            vals = []
-            for y in range(img.height()):
-                for x in range(img.width()):
-                    col = img.pixelColor(x, y)
-                    if col.alpha() > 128:
-                        vals.append((col.red() + col.green() + col.blue()) / 3.0)
-            assert vals, "Toolbar icon has no opaque pixels"
-            return float(np.mean(vals))
+        assert not hasattr(win, "compact_canvas_toolbars")
 
         win.applyTheme(False)
         qapp.processEvents()
         assert qapp.palette().color(QPalette.Window).lightness() > 200
-        light_icon_lum = _mean_visible_rgb(first_btn.icon())
-        assert light_icon_lum < 120, f"Light-mode toolbar icon too bright: {light_icon_lum}"
+        assert not hasattr(win, "compact_canvas_toolbars")
 
         win.applyTheme(True)
         qapp.processEvents()
         assert qapp.palette().color(QPalette.Window).lightness() < 60
-        dark_icon_lum = _mean_visible_rgb(first_btn.icon())
-        assert dark_icon_lum > 150, f"Dark-mode toolbar icon too dark: {dark_icon_lum}"
 
         # 6. Watershed instructions banner follows Dark/Light theme without inline dark box
         win.tabs.setCurrentIndex(2)
@@ -4186,18 +4171,14 @@ def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
         fire_mouse(win.canvas_reg_original, "button_release_event", None, None, None, button=1)
         assert win.reg_roi_rect is None and win.reg_roi_start is None
 
-        # Tab 2: Segmentation Manual + Edit + toolbar guards + tab-switch preservation (MOUSE-02/03/04)
+        # Tab 2: Segmentation Manual + Edit + tab-switch preservation (MOUSE-02/03/04)
         win.tabs.setCurrentIndex(2)
         qapp.processEvents()
-        ctb_seg = win.compact_canvas_toolbars["toolbar_segmentation"]
-        zb_seg = [b for b in ctb_seg.tool_buttons if b.text() == "Zoom"][0]
+        assert not hasattr(win, "toolbar_segmentation")
+        assert not hasattr(win, "compact_canvas_toolbars")
         win.segmentation_method_tabs.setCurrentIndex(2)  # Manual
         qapp.processEvents()
         win.manual_polygon_points = []
-        zb_seg.click(); qapp.processEvents()
-        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 30, 30, button=1)
-        assert len(win.manual_polygon_points) == 0
-        zb_seg.click(); qapp.processEvents()
         fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 30, 30, button=1)
         fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 90, 30, button=1)
         fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 90, 90, button=1)
@@ -4218,11 +4199,7 @@ def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
             win.edit_mask_selector.setCurrentIndex(1)
             qapp.processEvents()
         win.canvas_segmentation.draw()
-        # Knife cuts off smaller lobe & preserves largest piece (and ignores clicks while zoomed)
-        zb_seg.click(); qapp.processEvents()
-        fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 65, 25, button=1)
-        assert len(getattr(win, "knife_points", [])) == 0
-        zb_seg.click(); qapp.processEvents()
+        # Knife cuts off smaller lobe & preserves largest piece
         px_pre_cut = int(np.sum(win.edit_working_mask > 0))
         fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 55, 25, button=1)
         fire_mouse(win.canvas_segmentation, "button_press_event", win.ax_segmentation, 55, 105, button=1)
@@ -4264,43 +4241,18 @@ def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
         assert int(np.sum(win.edit_working_mask > 0)) == px_after_press2
         win.segmentation_method_tabs.setCurrentIndex(0)
 
-        # Tabs 3, 5, 6, 7, 8: CompactCanvasToolbar Zoom-drag, Pan toggle, Reset, coordinate readout
-        for tab_idx, tb_attr, canvas_attr, fig_attr in (
-            (3, "toolbar_photobleaching", "canvas_photobleaching", "figure_photobleaching"),
-            (5, "toolbar_msd", "canvas_msd", "figure_msd"),
-            (6, "toolbar_intensity", "canvas_distribution", "figure_distribution"),
-            (7, "toolbar_time_course", "canvas_time_course", "figure_time_course"),
-            (8, "toolbar_correlation", "canvas_correlation", "figure_correlation"),
+        # Tabs 3, 5, 6, 7, 8: legacy Reset/Pan/Zoom/Save toolbars removed everywhere
+        assert not hasattr(win, "compact_canvas_toolbars")
+        for tb_attr in (
+            "toolbar_segmentation",
+            "toolbar_photobleaching",
+            "toolbar_msd",
+            "toolbar_intensity",
+            "toolbar_time_course",
+            "toolbar_correlation",
+            "toolbar_colocalization",
         ):
-            win.tabs.setCurrentIndex(tab_idx)
-            qapp.processEvents()
-            fig = getattr(win, fig_attr)
-            canvas = getattr(win, canvas_attr)
-            ntb = getattr(win, tb_attr)
-            ctb = win.compact_canvas_toolbars[tb_attr]
-            fig.clear()
-            ax = fig.add_subplot(111)
-            ax.plot([0, 100], [0, 100])
-            canvas.draw()
-            xlim0 = ax.get_xlim()
-            fire_mouse(canvas, "motion_notify_event", ax, 50.0, 50.0, button=None)
-            assert ctb.coordinate_label.text() != ""
-            zb = [b for b in ctb.tool_buttons if b.text() == "Zoom"][0]
-            pb = [b for b in ctb.tool_buttons if b.text() == "Pan"][0]
-            rb = [b for b in ctb.tool_buttons if b.text() == "Reset"][0]
-            zb.click(); qapp.processEvents()
-            p1 = ax.transData.transform((20, 20))
-            p2 = ax.transData.transform((60, 60))
-            canvas.callbacks.process("button_press_event", MouseEvent("button_press_event", canvas, int(p1[0]), int(p1[1]), button=1))
-            canvas.callbacks.process("motion_notify_event", MouseEvent("motion_notify_event", canvas, int(p2[0]), int(p2[1]), button=1))
-            canvas.callbacks.process("button_release_event", MouseEvent("button_release_event", canvas, int(p2[0]), int(p2[1]), button=1))
-            assert (ax.get_xlim()[1] - ax.get_xlim()[0]) < (xlim0[1] - xlim0[0]) * 0.7
-            rb.click(); qapp.processEvents()
-            assert np.allclose(ax.get_xlim(), xlim0, atol=1e-3)
-            pb.click(); qapp.processEvents()
-            assert bool(str(ntb.mode))
-            pb.click(); qapp.processEvents()
-            assert str(ntb.mode) == ""
+            assert not hasattr(win, tb_attr), f"Legacy toolbar {tb_attr} should be removed"
 
         # Shared synthetic tracking fixture for Tabs 4, 9, 10
         df_trk = pd.DataFrame({
@@ -4346,11 +4298,8 @@ def test_all_12_tabs_mouse_events_and_toolbar_interactions(qapp):
         assert win.ax_inset is not None and win.ax_inset in win.figure_colocalization.axes
         win.canvas_colocalization.callbacks.process("figure_leave_event", LocationEvent("figure_leave_event", win.canvas_colocalization, 0, 0))
         assert win.ax_inset is None and win.rect_zoom is None
-        zb_col = [b for b in win.compact_canvas_toolbars["toolbar_colocalization"].tool_buttons if b.text() == "Zoom"][0]
-        zb_col.click(); qapp.processEvents()
-        fire_mouse(win.canvas_colocalization, "motion_notify_event", ax_c2, float(xs_nz2[0]), float(ys_nz2[0]), button=None)
-        assert win.ax_inset is None
-        zb_col.click(); qapp.processEvents()
+        assert not hasattr(win, "toolbar_colocalization")
+        assert not hasattr(win, "compact_canvas_toolbars")
 
         # Tab 9: Distance zoom drag + left-dblclick reset
         win.distance_coloc_results = {"channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0, "use_3d": False}
@@ -4549,6 +4498,1289 @@ def test_apply_theme_dark_light_roundtrip(qapp):
             win.applyTheme(dark)
             assert win._aurora_dark is dark
             assert win.updatesEnabled() is True
+
+
+def test_colocalization_all_subtabs_layout_and_frame_label(qapp):
+    """Colocalization subtabs stay unclipped, side-by-side, aligned, and avoid 0/-1 frame label."""
+    from PyQt5.QtWidgets import QComboBox, QGroupBox, QLabel, QPushButton
+
+    rng = np.random.default_rng(7)
+    T, Z, Y, X, C = 10, 1, 96, 96, 2
+    img = rng.normal(100.0, 8.0, size=(T, Z, Y, X, C)).clip(0, 65535).astype(np.float32)
+    yy, xx = np.mgrid[0:Y, 0:X]
+    spots = []
+    for p in range(12):
+        cy = 18.0 + (p // 4) * 28.0
+        cx = 18.0 + (p % 4) * 20.0
+        for t in range(T):
+            img[t, 0, :, :, 0] += 900.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 1.4 ** 2))
+            spots.append(dict(frame=t, z=0, y=cy, x=cx, cell_id=0, spot_type=0, particle=p, unique_particle=f"0_0_{p}", intensity=900.0, intensity_snr=15.0, is_nuc=False, is_cluster=False, cluster_size=1, time=float(t)))
+            if p < 8:
+                img[t, 0, :, :, 1] += 850.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 1.4 ** 2))
+                spots.append(dict(frame=t, z=0, y=cy + 0.2, x=cx - 0.1, cell_id=0, spot_type=1, particle=p, unique_particle=f"0_1_{p}", intensity=850.0, intensity_snr=14.0, is_nuc=False, is_cluster=False, cluster_size=1, time=float(t)))
+    df = pd.DataFrame(spots)
+
+    with _standalone_gui_window(qapp) as win:
+        win.show()
+        coloc_idx = win.tabs.indexOf(win.colocalization_tab)
+        win.tabs.setCurrentIndex(coloc_idx)
+
+        # Empty Distance canvas hides numeric 0.0-1.0 axes
+        assert win.ax_dist_coloc.axison is False
+
+        # Empty state across both target window sizes has zero clipped controls
+        for w_px, h_px in ((1200, 800), (1360, 860)):
+            win.resize(w_px, h_px)
+            for sub_idx in range(4):
+                win.coloc_subtabs.setCurrentIndex(sub_idx)
+                qapp.processEvents()
+                sub = win.coloc_subtabs.widget(sub_idx)
+                for cls in (QGroupBox, QPushButton, QComboBox):
+                    for child in sub.findChildren(cls):
+                        if child.isVisible():
+                            g = child.geometry()
+                            pos = child.mapTo(sub, child.rect().topLeft())
+                            assert pos.x() + g.width() <= sub.width() + 2, f"{cls.__name__} clipped right at {w_px}x{h_px} subtab {sub_idx}"
+                            assert g.width() >= child.sizeHint().width() - 4, f"{cls.__name__} narrower than hint at {w_px}x{h_px} subtab {sub_idx}: {g.width()} < {child.sizeHint().width()}"
+
+        # Populated state: Distance frame label never outputs 0/-1 even when total_frames == 0
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = 0
+        win.number_color_channels = 2
+        win.voxel_yx_nm = 160.0
+        win.voxel_z_nm = 500.0
+        win.time_interval_value = 1.0
+        win.channel_names = ["Ch 0", "Ch 1"]
+        win.df_tracking = df
+        win.has_tracked = True
+        win.multi_channel_tracking_data = {0: df[df["spot_type"] == 0].copy(), 1: df[df["spot_type"] == 1].copy()}
+        win.tracking_parameters_per_channel = {0: {"detection_only": False}, 1: {"detection_only": False}}
+        win.populate_colocalization_channels()
+        win.populate_distance_channel_combos()
+        win.dist_frame_slider.setRange(0, T - 1)
+        win.dist_frame_slider.setValue(0)
+        win.distance_coloc_results = {"channel_0": 0, "channel_1": 1, "threshold_distance_px": 2.0, "use_3d": False}
+        win._draw_distance_overlay()
+        assert win.dist_frame_label.text() == "Frame: 0/9"
+
+        # Verify Visual & Verify Distance thumbnails sit side-by-side and checkboxes align vertically
+        mean_crop = np.zeros((12 * 11, 11, 2), dtype=np.float32)
+        for sa, attr, sub_idx in (
+            (win.verify_visual_scroll_area, "verify_visual_checkboxes", 1),
+            (win.verify_distance_scroll_area, "verify_distance_checkboxes", 3),
+        ):
+            win.coloc_subtabs.setCurrentIndex(sub_idx)
+            win._create_verification_crops(sa, attr, mean_crop, 11, [True] * 12, (0, 1))
+            qapp.processEvents()
+            boxes = getattr(win, attr)
+            assert len(boxes) == 12
+            inner = sa.widget()
+            xs = {chk.mapTo(inner, chk.rect().topLeft()).x() for chk in boxes}
+            assert len(xs) == 1, f"Checkboxes not aligned vertically: {xs}"
+            crop_labels = [lbl for lbl in inner.findChildren(QLabel) if lbl.pixmap() is not None and not lbl.pixmap().isNull()]
+            assert len(crop_labels) == 24
+            for row in range(12):
+                l0, l1 = crop_labels[2 * row], crop_labels[2 * row + 1]
+                assert l0.size() == l0.pixmap().size()
+                assert l1.size() == l1.pixmap().size()
+                gap = l1.mapTo(inner, l1.rect().topLeft()).x() - (l0.mapTo(inner, l0.rect().topLeft()).x() + l0.width())
+                assert 0 <= gap <= 20, f"Crop thumbnails too far apart: gap={gap}px"
+
+
+def test_display_and_tracking_auto_stretch_toggle_and_fixed_contrast(qapp):
+    """Synced Auto-Stretch toggle is visual-only, defaults ON, locks movie-wide contrast when OFF, and never clips."""
+    from PyQt5.QtWidgets import QPushButton
+
+    rng = np.random.default_rng(11)
+    T, Z, Y, X, C = 8, 1, 64, 64, 2
+    img = np.zeros((T, Z, Y, X, C), dtype=np.float32)
+    yy, xx = np.mgrid[0:Y, 0:X]
+    # Synthetic decaying movie: frame 0 bright (~1000), frame 7 4x dimmer (~250)
+    for t in range(T):
+        decay = 0.25 + 0.75 * (1.0 - t / (T - 1))
+        for ch, cy, cx in ((0, 32.0, 28.0), (1, 32.0, 36.0)):
+            img[t, 0, :, :, ch] = (
+                20.0 * decay
+                + 1000.0 * decay * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * 5.0 ** 2))
+                + rng.normal(0.0, 2.0, size=(Y, X))
+            ).clip(0.0, 65535.0)
+    img_snapshot = img.copy()
+
+    with _standalone_gui_window(qapp) as win:
+        win.show()
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = T
+        win.number_color_channels = C
+        win.channel_names = ["Ch 0", "Ch 1"]
+        win.current_channel = 0
+        win.channelDisplayParams = {
+            0: {"min_percentile": 1.0, "max_percentile": 99.9, "sigma": 0.0, "low_sigma": 0.0},
+            1: {"min_percentile": 1.0, "max_percentile": 99.9, "sigma": 0.0, "low_sigma": 0.0},
+        }
+        win.update_tracking_sliders()
+
+        b_disp = win.auto_stretch_display_button
+        b_trk = win.auto_stretch_tracking_button
+        assert b_disp.isCheckable() and b_trk.isCheckable()
+        assert b_disp.isChecked() is True and b_trk.isChecked() is True
+        assert win.display_auto_stretch is True
+
+        # Syncing from Import -> Tracking and Tracking -> Import
+        b_disp.setChecked(False)
+        assert b_trk.isChecked() is False and win.display_auto_stretch is False
+        b_trk.setChecked(True)
+        assert b_disp.isChecked() is True and win.display_auto_stretch is True
+
+        # 1. Auto-Stretch ON: dim frame 7 pumps up to ~same brightness as bright frame 0
+        win.merged_mode = False
+        win.current_frame = 0
+        win.plot_image()
+        disp_on_f0 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        win.current_frame = T - 1
+        win.plot_image()
+        disp_on_f7 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        assert float(np.mean(disp_on_f7)) > 0.85 * float(np.mean(disp_on_f0))
+
+        # 2. Auto-Stretch OFF (Import single channel): frame 7 stays visibly dimmer than frame 0
+        b_disp.setChecked(False)
+        win.current_frame = 0
+        win.plot_image()
+        disp_off_f0 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        win.current_frame = T - 1
+        win.plot_image()
+        disp_off_f7 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        assert float(np.mean(disp_off_f7)) < 0.50 * float(np.mean(disp_off_f0))
+        assert len(win._fixed_display_contrast_cache) >= 1
+
+        # 3. Auto-Stretch OFF (Import merged RGB): frame 7 stays visibly dimmer than frame 0
+        win.merged_mode = True
+        win.current_frame = 0
+        win.plot_image()
+        m_off_f0 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        win.current_frame = T - 1
+        win.plot_image()
+        m_off_f7 = np.asarray(win._display_im_artist.get_array(), dtype=np.float32).copy()
+        assert m_off_f0.ndim == 3 and m_off_f7.ndim == 3
+        assert float(np.mean(m_off_f7)) < 0.50 * float(np.mean(m_off_f0))
+        win.merged_mode = False
+
+        # 4. Auto-Stretch OFF (Tracking tab): frame 7 stays visibly dimmer than frame 0
+        win.current_frame = 0
+        win.plot_tracking()
+        trk_off_f0 = np.asarray(win._tracking_im.get_array(), dtype=np.float32).copy()
+        win.current_frame = T - 1
+        win.plot_tracking()
+        trk_off_f7 = np.asarray(win._tracking_im.get_array(), dtype=np.float32).copy()
+        assert float(np.mean(trk_off_f7)) < 0.50 * float(np.mean(trk_off_f0))
+
+        # 5. Adjusting Min/Max Int and sigma while OFF updates display cleanly
+        win.max_percentile_spinbox_tracking.setValue(95.0)
+        qapp.processEvents()
+        trk_adj_f7 = np.asarray(win._tracking_im.get_array(), dtype=np.float32).copy()
+        assert float(np.mean(trk_adj_f7)) > float(np.mean(trk_off_f7))
+
+        # Underlying image_stack is completely untouched (bit-exact)
+        assert np.array_equal(win.image_stack, img_snapshot)
+
+        # 6. Zero clipping on Import and Tracking tabs at 1200x800 and 1360x860
+        for tab_idx, btn in ((0, b_disp), (4, b_trk)):
+            win.tabs.setCurrentIndex(tab_idx)
+            tab_w = win.tabs.widget(tab_idx)
+            for w_px, h_px in ((1200, 800), (1360, 860)):
+                win.resize(w_px, h_px)
+                qapp.processEvents()
+                g = btn.geometry()
+                pos = btn.mapTo(tab_w, btn.rect().topLeft())
+                assert pos.x() + g.width() <= tab_w.width() + 2
+                assert g.width() >= btn.sizeHint().width() - 4
+
+        # 7. reset_all_state() restores Auto-Stretch ON and clears cache
+        win.reset_all_state()
+        assert win.display_auto_stretch is True
+        assert b_disp.isChecked() is True and b_trk.isChecked() is True
+        assert len(win._fixed_display_contrast_cache) == 0
+
+
+def test_import_channel_bar_70_30_split_and_time_background_buttons(qapp):
+    """Time, Background, and Auto-Stretch sit compactly beside Merge/Ch i; Play is prominent; timestamps are borderless."""
+    rng = np.random.default_rng(7)
+    with _standalone_gui_window(qapp) as win:
+        win.show()
+        win.tabs.setCurrentIndex(0)
+        qapp.processEvents()
+
+        btn_time = win.display_time_button
+        btn_bg = win.display_remove_bg_button
+        btn_auto = win.auto_stretch_display_button
+        btn_play = win.play_button_display
+        cb_time = win.display_time_text_checkbox
+        cb_bg = win.display_remove_background_checkbox
+        merge_btn = win.merge_color_channels_button
+        ch_box = win.display_channels_container
+        ov_box = win.display_overlay_toggles_container
+
+        assert btn_time.isVisible() and btn_bg.isVisible() and btn_auto.isVisible()
+        assert btn_time.isCheckable() and btn_bg.isCheckable() and btn_auto.isCheckable()
+        assert not btn_time.isChecked() and not btn_bg.isChecked() and btn_auto.isChecked()
+        assert not cb_time.isChecked() and not cb_bg.isChecked()
+        assert not cb_time.isVisible() and not cb_bg.isVisible()
+        assert btn_time.property("buttonRole") != "danger"
+        assert btn_bg.property("buttonRole") != "danger"
+        assert btn_auto.property("buttonRole") != "danger"
+
+        # Time, Background, and Auto-Stretch sit on the same row as Merge Channels
+        tab_w = win.tabs.widget(0)
+        merge_cy = merge_btn.mapTo(tab_w, merge_btn.rect().center()).y()
+        for btn in (btn_time, btn_bg, btn_auto):
+            assert abs(btn.mapTo(tab_w, btn.rect().center()).y() - merge_cy) <= 2
+
+        # Play button is standalone & prominent on the slider row below
+        play_tl = btn_play.mapTo(tab_w, btn_play.rect().topLeft())
+        play_cy = play_tl.y() + btn_play.height() / 2.0
+        lbl_tl = win.frame_label_display.mapTo(tab_w, win.frame_label_display.rect().topLeft())
+        sldr_tl = win.time_slider_display.mapTo(tab_w, win.time_slider_display.rect().topLeft())
+        assert play_cy > merge_cy + 15
+        assert btn_play.width() >= 90
+        assert play_tl.x() >= lbl_tl.x() + win.frame_label_display.width()
+        assert play_tl.x() >= sldr_tl.x() + win.time_slider_display.width()
+
+        # Reclaimed footer height and vertical alignment preserved
+        assert win.import_canvas_footer.height() <= 38
+        assert abs(win.import_range_bar.geometry().center().y() - win.import_export_card.geometry().center().y()) <= 1
+
+        # Resolution-aware timestamp formatting (no trailing .0 for integer-second intervals)
+        assert win._format_time_interval(240.0, 60.0) == "240 s"
+        assert win._format_time_interval(1620.0, 60.0) == "1620 s"
+        assert win._format_time_interval(10.0, 10.0) == "10 s"
+        assert win._format_time_interval(2.0, 1.0) == "2 s"
+        assert win._format_time_interval(0.0, 1.0) == "0 s"
+        assert win._format_time_interval(0.5, 0.5) == "0.5 s"
+        assert win._format_time_interval(1.0, 0.5) == "1.0 s"
+        assert win._format_time_interval(1.5, 1.5) == "1.5 s"
+        assert win._format_time_interval(0.25, 0.25) == "0.25 s"
+        assert win._format_time_interval(0.05, 0.05) == "0.05 s"
+        assert win._format_time_interval(0.005, 0.005) == "5 ms"
+        assert win._format_time_interval(0.0005, 0.0005) == "500 µs"
+
+        # Bidirectional sync + immediate canvas refresh + borderless timestamp bbox
+        img = rng.integers(50, 500, size=(3, 1, 64, 64, 2), dtype=np.uint16)
+        mask = np.zeros((64, 64), dtype=np.int32)
+        mask[16:48, 16:48] = 1
+        win.image_stack = img
+        win.source_image_stack = img
+        win.total_frames = 3
+        win.number_color_channels = 2
+        win.time_interval_value = 60.0
+        win.current_frame = 2
+        win.current_channel = 0
+        win.merged_mode = False
+        win.segmentation_mask = mask
+        win._active_mask_source = "segmentation"
+        win.plot_image()
+        assert getattr(win, "_display_time_artist", None) is None
+
+        btn_time.click()
+        qapp.processEvents()
+        assert cb_time.isChecked() is True
+        ts_artist = getattr(win, "_display_time_artist", None)
+        assert ts_artist is not None
+        assert ts_artist.get_text() == "120 s"
+        assert ts_artist.get_bbox_patch().get_edgecolor()[3] == 0.0
+
+        # Tracking tab timestamp also has no border edge
+        win.tracking_time_text_checkbox.setChecked(True)
+        win.plot_tracking()
+        trk_ts = [t for t in win.ax_tracking.texts if t.get_text() == "120 s"]
+        assert len(trk_ts) == 1
+        assert trk_ts[0].get_bbox_patch().get_edgecolor()[3] == 0.0
+        win.tracking_time_text_checkbox.setChecked(False)
+
+        cb_time.setChecked(False)
+        qapp.processEvents()
+        assert btn_time.isChecked() is False
+        assert getattr(win, "_display_time_artist", None) is None
+
+        btn_bg.click()
+        qapp.processEvents()
+        assert cb_bg.isChecked() is True
+        arr_masked = np.asarray(win._display_im_artist.get_array(), dtype=np.float32)
+        assert float(arr_masked[mask == 0].max()) == 0.0
+
+        cb_bg.setChecked(False)
+        qapp.processEvents()
+        assert btn_bg.isChecked() is False
+        arr_unmasked = np.asarray(win._display_im_artist.get_array(), dtype=np.float32)
+        assert float(arr_unmasked[mask == 0].max()) > 0.0
+
+        # Compact right toggle group, compact Merge, expanding Ch i, zero cutoff, zero overlap across 0/1/2/4/6 channels
+        for n_ch in (0, 1, 2, 4, 6):
+            win.number_color_channels = n_ch
+            win.create_channel_buttons()
+            for w_px, h_px in ((1200, 800), (1360, 860)):
+                win.resize(w_px, h_px)
+                qapp.processEvents()
+                assert ov_box.width() <= ov_box.sizeHint().width() + 4, (
+                    f"ov_box expanded beyond content: {ov_box.width()} > {ov_box.sizeHint().width()}"
+                )
+                assert ch_box.width() > ov_box.width()
+                if n_ch in (1, 2, 4):
+                    assert merge_btn.width() <= merge_btn.sizeHint().width() + 8, (
+                        f"Merge expanded beyond content: {merge_btn.width()} > {merge_btn.sizeHint().width()}"
+                    )
+                if n_ch == 2:
+                    for ch_btn in win.channel_buttons_display:
+                        assert ch_btn.width() > ch_btn.sizeHint().width(), (
+                            f"{ch_btn.text()} ({ch_btn.width()}) should expand beyond its sizeHint ({ch_btn.sizeHint().width()})"
+                        )
+                        if merge_btn.sizeHint().width() <= 145:
+                            assert ch_btn.width() > merge_btn.width(), (
+                                f"{ch_btn.text()} ({ch_btn.width()}) should be wider than Merge ({merge_btn.width()})"
+                            )
+
+                row_buttons = [merge_btn, *win.channel_buttons_display, btn_time, btn_bg, btn_auto]
+                rects = []
+                for b in row_buttons:
+                    g = b.geometry()
+                    tl = b.mapTo(tab_w, b.rect().topLeft())
+                    assert tl.x() + g.width() <= tab_w.width() + 2, f"{b.text()!r} exits tab ({w_px}x{h_px})"
+                    assert g.width() >= b.fontMetrics().horizontalAdvance(b.text()) + 12, (
+                        f"{b.text()!r} text clipped: {g.width()}px"
+                    )
+                    assert g.width() >= b.sizeHint().width() - 2, (
+                        f"{b.text()!r} narrower than sizeHint: {g.width()} < {b.sizeHint().width()}"
+                    )
+                    rects.append((b.text(), tl.x(), tl.y(), tl.x() + g.width(), tl.y() + g.height()))
+                for i in range(len(rects)):
+                    for j in range(i + 1, len(rects)):
+                        n1, x1a, y1a, x1b, y1b = rects[i]
+                        n2, x2a, y2a, x2b, y2b = rects[j]
+                        assert not (x1a < x2b and x2a < x1b and y1a < y2b and y2a < y1b), (
+                            f"Overlap between {n1!r} and {n2!r} (n_ch={n_ch} {w_px}x{h_px})"
+                        )
+
+
+def test_segmentation_max_proj_and_show_mask_buttons_and_propagation(design_window, qapp):
+    """Segmentation Max Projection and Show Mask toggle pills are styled, unclipped, synced, and non-destructive."""
+    win = design_window
+    seg_tab = win.segmentation_tab
+    win.tabs.setCurrentWidget(seg_tab)
+
+    btn_mp = win.seg_max_proj_button
+    btn_mask = win.seg_show_mask_button
+    cb_mp = win.use_max_proj_checkbox
+    exp_img = win.export_segmentation_image_button
+    exp_mask = win.export_mask_button
+
+    # Defaults, visibility, role styling (secondary -> violet :checked highlight)
+    assert not hasattr(win, "toolbar_segmentation")
+    assert not hasattr(win, "compact_canvas_toolbars")
+    assert cb_mp.isHidden() is True
+    assert not hasattr(win, "max_proj_status_label")
+    assert btn_mp.isCheckable() is True and btn_mp.isChecked() is True
+    assert btn_mask.isCheckable() is True and btn_mask.isChecked() is True
+    assert cb_mp.isChecked() is True
+    assert win.use_max_proj_for_segmentation is True
+    assert win.segmentation_show_mask is True
+    assert btn_mp.property("buttonRole") != "danger"
+    assert btn_mask.property("buttonRole") != "danger"
+
+    # Build a synthetic multi-frame/multi-Z stack where T+Z max != frame 0 Z=0
+    t_dim, z_dim, h, w, c_dim = 3, 2, 64, 64, 1
+    img = np.full((t_dim, z_dim, h, w, c_dim), 10, dtype=np.uint16)
+    img[0, 0, 16:48, 16:48, 0] = 200
+    img[2, 1, 8:20, 8:20, 0] = 900  # bright feature only visible in max projection
+    cyto_mask = np.zeros((h, w), dtype=np.int32)
+    cyto_mask[16:48, 16:48] = 1
+    nuc_mask = np.zeros((h, w), dtype=np.int32)
+    nuc_mask[24:40, 24:40] = 1
+
+    win.image_stack = img
+    win.source_image_stack = img
+    win.registered_image = None
+    win.corrected_image = None
+    win.total_frames = t_dim
+    win.number_color_channels = c_dim
+    win.segmentation_current_channel = 0
+    win.segmentation_current_frame = 0
+    win.segmentation_current_z = 0
+    win.segmentation_maxproj = None
+    win.segmentation_mask = cyto_mask.copy()
+    win.segmentation_mode = "watershed"
+    win.cellpose_masks_cyto = None
+    win.cellpose_masks_nuc = None
+    win.reset_segmentation_z_slider()
+    win.segmentation_current_z = 0
+
+    # Geometry & non-overlap at 1200x800 and 1360x860:
+    # - Wider left canvas (>= 680px at 1200x800)
+    # - Single bottom-left row: ~75% channels/slider/Play, ~25% Export Image/Export Mask
+    # - Large equal-width right-panel toggles directly below Watershed Size Adjust
+    win.segmentation_method_tabs.setCurrentIndex(0)
+    play_btn = win.play_button_segmentation
+    play_box = win.seg_playback_container
+    exp_box = win.seg_export_container
+    for w_px, h_px in ((1200, 800), (1360, 860)):
+        win.resize(w_px, h_px)
+        qapp.processEvents()
+        if w_px == 1200:
+            assert win.canvas_segmentation.width() >= 680, (
+                f"Expected expanded left canvas >= 680px at 1200x800, got {win.canvas_segmentation.width()}px"
+            )
+        play_y = play_btn.mapTo(seg_tab, play_btn.rect().topLeft()).y()
+        exp_img_y = exp_img.mapTo(seg_tab, exp_img.rect().topLeft()).y()
+        exp_mask_y = exp_mask.mapTo(seg_tab, exp_mask.rect().topLeft()).y()
+        assert abs(play_y - exp_img_y) <= 6 and abs(play_y - exp_mask_y) <= 6, (
+            f"Play and Export buttons should share the same row: y=({play_y}, {exp_img_y}, {exp_mask_y})"
+        )
+        total_row_w = play_box.width() + exp_box.width()
+        playback_share = play_box.width() / float(total_row_w)
+        assert 0.68 <= playback_share <= 0.80, (
+            f"Expected ~75%/25% split, got playback={play_box.width()}px ({playback_share:.1%}) "
+            f"export={exp_box.width()}px"
+        )
+        canvas_right = (
+            win.canvas_segmentation.mapTo(seg_tab, win.canvas_segmentation.rect().topRight()).x()
+        )
+        size_bottom = (
+            win.watershed_size_slider.mapTo(seg_tab, win.watershed_size_slider.rect().bottomLeft()).y()
+        )
+        for b in (btn_mp, btn_mask):
+            g = b.geometry()
+            tl = b.mapTo(seg_tab, b.rect().topLeft())
+            gap_y = tl.y() - size_bottom
+            assert 0 <= gap_y <= 40, (
+                f"{b.text()!r} should sit directly under Size Adjust (gap={gap_y}px, {w_px}x{h_px})"
+            )
+            assert tl.x() > canvas_right, f"{b.text()!r} should be in right panel ({tl.x()} <= {canvas_right})"
+            assert g.height() >= 34, f"{b.text()!r} height too small: {g.height()}px"
+            assert g.width() >= 130, f"{b.text()!r} width too small: {g.width()}px"
+            assert tl.x() + g.width() <= seg_tab.width() + 2, f"{b.text()!r} exits tab ({w_px}x{h_px})"
+            assert g.width() >= b.fontMetrics().horizontalAdvance(b.text()) + 12, (
+                f"{b.text()!r} text clipped: {g.width()}px"
+            )
+        assert abs(btn_mp.width() - btn_mask.width()) <= 2, (
+            f"Toggle widths mismatch: {btn_mp.width()} vs {btn_mask.width()}"
+        )
+
+        # Non-overlap across channel, playback, export, and toggle buttons
+        rects = []
+        for b in (*win.segmentation_channel_buttons, play_btn, exp_img, exp_mask, btn_mp, btn_mask):
+            g = b.geometry()
+            tl = b.mapTo(seg_tab, b.rect().topLeft())
+            assert tl.x() + g.width() <= seg_tab.width() + 2, f"{b.text()!r} exits tab ({w_px}x{h_px})"
+            assert g.width() >= b.fontMetrics().horizontalAdvance(b.text()) + 12, (
+                f"{b.text()!r} text clipped: {g.width()}px"
+            )
+            rects.append((b.text(), tl.x(), tl.y(), tl.x() + g.width(), tl.y() + g.height()))
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                n1, x1a, y1a, x1b, y1b = rects[i]
+                n2, x2a, y2a, x2b, y2b = rects[j]
+                assert not (x1a < x2b and x2a < x1b and y1a < y2b and y2a < y1b), (
+                    f"Overlap between {n1!r} and {n2!r} ({w_px}x{h_px})"
+                )
+
+    # Right-panel toggles stay visible across all 5 segmentation sub-tabs
+    for sub_idx in range(5):
+        win.segmentation_method_tabs.setCurrentIndex(sub_idx)
+        qapp.processEvents()
+        assert btn_mp.isVisible() is True, f"Max Projection hidden on sub-tab {sub_idx}"
+        assert btn_mask.isVisible() is True, f"Show Mask hidden on sub-tab {sub_idx}"
+    win.segmentation_method_tabs.setCurrentIndex(0)
+    win.segmentation_mask = cyto_mask.copy()
+    win.segmentation_mode = "watershed"
+    win.edit_mode_active = False
+
+    # Show Mask hides/restores overlay on Watershed without touching mask array or export
+    win.segmentation_method_tabs.setCurrentIndex(0)
+    win.plot_segmentation()
+    assert len(win.ax_segmentation.images) == 2
+    btn_mask.click()
+    qapp.processEvents()
+    assert win.segmentation_show_mask is False
+    assert len(win.ax_segmentation.images) == 1
+    assert np.array_equal(win.segmentation_mask, cyto_mask)
+    collected = win._collect_masks_for_export()
+    assert collected is not None and len(collected) > 0
+    btn_mask.click()
+    qapp.processEvents()
+    assert win.segmentation_show_mask is True
+    assert len(win.ax_segmentation.images) == 2
+
+    # Cellpose/Import sub-tab respects BOTH Show Mask and Max Projection
+    win.segmentation_mask = None
+    win.cellpose_masks_cyto = cyto_mask.copy()
+    win.cellpose_masks_nuc = nuc_mask.copy()
+    win.segmentation_method_tabs.setCurrentIndex(1)
+    win.plot_cellpose_results()
+    assert len(win.ax_segmentation.collections) >= 1 or len(win.ax_segmentation.texts) >= 1
+    maxproj_img = np.asarray(win.ax_segmentation.images[0].get_array(), dtype=np.float32)
+
+    btn_mask.click()
+    qapp.processEvents()
+    assert len(win.ax_segmentation.collections) == 0
+    assert len(win.ax_segmentation.texts) == 0
+    assert np.array_equal(win.cellpose_masks_cyto, cyto_mask)
+    assert np.array_equal(win.cellpose_masks_nuc, nuc_mask)
+    btn_mask.click()
+    qapp.processEvents()
+
+    # Toggling Max Projection button updates hidden checkbox, sliders, and Cellpose canvas
+    btn_mp.click()
+    qapp.processEvents()
+    assert cb_mp.isChecked() is False
+    assert win.use_max_proj_for_segmentation is False
+    assert win.segmentation_time_slider.isEnabled() is True
+    assert win.segmentation_z_slider.isEnabled() is True
+    single_img = np.asarray(win.ax_segmentation.images[0].get_array(), dtype=np.float32)
+    assert not np.allclose(maxproj_img, single_img)
+
+    # Reverse sync from hidden checkbox back to button
+    cb_mp.setChecked(True)
+    qapp.processEvents()
+    assert btn_mp.isChecked() is True
+    assert win.segmentation_time_slider.isEnabled() is False
+    assert win.segmentation_z_slider.isEnabled() is False
+
+    # Edit sub-tab respects Show Mask
+    win.edit_mode_active = True
+    win.edit_working_mask = cyto_mask.copy()
+    win.segmentation_method_tabs.setCurrentIndex(4)
+    win.plot_edit_mode()
+    assert len(win.ax_segmentation.images) == 2
+    btn_mask.click()
+    qapp.processEvents()
+    assert len(win.ax_segmentation.images) == 1
+    assert np.array_equal(win.edit_working_mask, cyto_mask)
+
+    # Reset restores both buttons to ON
+    win.reset_segmentation_tab()
+    assert win.use_max_proj_for_segmentation is True
+    assert win.segmentation_show_mask is True
+    assert btn_mp.isChecked() is True
+    assert btn_mask.isChecked() is True
+    assert cb_mp.isChecked() is True
+
+
+def test_colocalization_visual_control_bar_compact_and_method_switching(design_window, qapp):
+    """Colocalization Visual uses one compact card without QGroupBoxes, switching only the active threshold."""
+    from PyQt5.QtWidgets import QPushButton
+
+    win = design_window
+    win.tabs.setCurrentWidget(win.colocalization_tab)
+    win.coloc_subtabs.setCurrentIndex(0)
+    bar = win.coloc_visual_control_bar
+
+    assert bar.findChildren(QGroupBox) == []
+    assert not hasattr(win, "toolbar_colocalization")
+    assert not hasattr(win, "compact_canvas_toolbars")
+    assert win.colocalization_tracking_channel_combo.minimumWidth() >= 150
+
+    # Method radio buttons switch both stack page and enabled state
+    win.method_ml_radio.setChecked(True)
+    qapp.processEvents()
+    assert win.coloc_threshold_stack.currentIndex() == 0
+    assert win.ml_threshold_input.isEnabled() is True
+    assert win.snr_threshold_input.isEnabled() is False
+
+    win.method_intensity_radio.setChecked(True)
+    qapp.processEvents()
+    assert win.coloc_threshold_stack.currentIndex() == 1
+    assert win.ml_threshold_input.isEnabled() is False
+    assert win.snr_threshold_input.isEnabled() is True
+
+    win.method_ml_radio.setChecked(True)
+    qapp.processEvents()
+
+    # Compact height, containment, non-overlap, and no clipped text across themes and sizes
+    for dark in (True, False):
+        win.applyTheme(dark)
+        for w_px, h_px in ((1200, 800), (1360, 860)):
+            win.resize(w_px, h_px)
+            qapp.processEvents()
+            assert bar.height() <= 112, f"Control bar too tall: {bar.height()}px (dark={dark}, {w_px}x{h_px})"
+            visible_widgets = [
+                win.colocalization_tracking_channel_combo,
+                win.coloc_cell_combo,
+                win.channel_combo_box_1,
+                win.channel_combo_box_2,
+                win.method_ml_radio,
+                win.method_intensity_radio,
+                win.ml_threshold_input,
+                win.columns_spinbox,
+                win.compute_colocalization_button,
+            ]
+            rects = []
+            for w in visible_widgets:
+                g = w.geometry()
+                tl = w.mapTo(bar, w.rect().topLeft())
+                assert tl.x() >= 0 and tl.y() >= 0, f"{w} outside bar left/top ({w_px}x{h_px})"
+                assert tl.x() + g.width() <= bar.width() + 2, f"{w} exits bar right ({w_px}x{h_px})"
+                assert tl.y() + g.height() <= bar.height() + 2, f"{w} exits bar bottom ({w_px}x{h_px})"
+                if isinstance(w, QPushButton):
+                    assert g.width() >= w.fontMetrics().horizontalAdvance(w.text()) + 12
+                rects.append((repr(w), tl.x(), tl.y(), tl.x() + g.width(), tl.y() + g.height()))
+            for i in range(len(rects)):
+                for j in range(i + 1, len(rects)):
+                    n1, x1a, y1a, x1b, y1b = rects[i]
+                    n2, x2a, y2a, x2b, y2b = rects[j]
+                    assert not (x1a < x2b and x2a < x1b and y1a < y2b and y2a < y1b), (
+                        f"Overlap between {n1} and {n2} (dark={dark}, {w_px}x{h_px})"
+                    )
+
+
+def test_no_canvas_toolbars_and_clean_tab_layouts(design_window, qapp):
+    """Zero Reset/Pan/Zoom/Save toolbars exist across all tabs, with clean card layouts."""
+    from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
+    import microlive.gui.app as app_mod
+
+    win = design_window
+    assert not hasattr(app_mod, "CompactCanvasToolbar")
+    assert not hasattr(win, "compact_canvas_toolbars")
+    assert win.findChildren(NavigationToolbar2QT) == []
+
+    for dark in (True, False):
+        win.applyTheme(dark)
+        win.resize(1200, 800)
+
+        # Correlation: unified top bar with no QGroupBoxes
+        win.tabs.setCurrentWidget(win.correlation_tab)
+        qapp.processEvents()
+        assert win.corr_top_control_bar.findChildren(QGroupBox) == []
+        assert win.corr_top_control_bar.height() <= 64
+
+        # Colocalization Distance: unified top bar with no QGroupBoxes
+        win.tabs.setCurrentWidget(win.colocalization_tab)
+        win.coloc_subtabs.setCurrentIndex(2)
+        qapp.processEvents()
+        assert win.coloc_distance_control_bar.findChildren(QGroupBox) == []
+
+        # Visualization: right-panel QGroupBox cards & Play/Export on the same row
+        win.tabs.setCurrentWidget(win.tracking_visualization_tab)
+        qapp.processEvents()
+        groups = win.tracking_visualization_tab.findChildren(QGroupBox)
+        titles = {g.title() for g in groups}
+        assert {"Trajectory Display", "Particle Selection", "Display && Playback", "Trajectory Stats"}.issubset(titles)
+        play_y = win.play_button_tracking_vis.mapTo(win.tracking_visualization_tab, win.play_button_tracking_vis.rect().topLeft()).y()
+        exp_y = win.export_tracking_vis_image_button.mapTo(win.tracking_visualization_tab, win.export_tracking_vis_image_button.rect().topLeft()).y()
+        assert abs(play_y - exp_y) <= 6
+
+
+def test_tracking_tab_intensity_sliders_threshold_controls_and_compact_layout(design_window, qapp):
+    """Tracking provides synced Min/Max sliders + Reset, +/- & exact threshold spinbox, and a compact layout."""
+    win = design_window
+    rng = np.random.default_rng(7)
+    img = rng.poisson(20.0, size=(3, 1, 64, 64, 2)).astype(np.uint16)
+    img[:, 0, 20:44, 20:44, 0] += 180
+    img[:, 0, 30:34, 30:34, 0] += 900
+    win.image_stack = img
+    win.source_image_stack = img
+    win.registered_image = None
+    win.corrected_image = None
+    win.total_frames = 3
+    win.number_color_channels = 2
+    win.current_channel = 0
+    win.current_frame = 0
+    win.create_channel_buttons()
+    win.tabs.setCurrentWidget(win.tracking_tab)
+    win.update_threshold_histogram()
+    qapp.processEvents()
+
+    # 1. Display intensity Min/Max sliders stay bidirectionally synced with spinboxes + Reset
+    win.min_percentile_slider_tracking.setValue(125)  # 12.5%
+    qapp.processEvents()
+    assert win.min_percentile_spinbox_tracking.value() == pytest.approx(12.5)
+    win.max_percentile_slider_tracking.setValue(1950)  # 97.5%
+    qapp.processEvents()
+    assert win.max_percentile_spinbox_tracking.value() == pytest.approx(97.5)
+    win.min_percentile_spinbox_tracking.setValue(5.0)
+    win.max_percentile_spinbox_tracking.setValue(99.0)
+    qapp.processEvents()
+    assert win.min_percentile_slider_tracking.value() == 50
+    assert win.max_percentile_slider_tracking.value() == 1980
+    win.tracking_reset_contrast_btn.click()
+    qapp.processEvents()
+    assert win.min_percentile_spinbox_tracking.value() == pytest.approx(0.1)
+    assert win.max_percentile_spinbox_tracking.value() == pytest.approx(99.95)
+
+    # 2. Exact threshold spinbox and -/+ step buttons update slider, state, and readout
+    with patch.object(win, "detect_spots_in_current_frame"):
+        win.threshold_value_spinbox.setValue(120.0)
+        qapp.processEvents()
+        assert win.user_selected_threshold == pytest.approx(120.0)
+        assert win.threshold_slider.value() > 0
+        assert "120" in win.threshold_value_label.text()
+
+        prev_val = win.threshold_slider.value()
+        win.threshold_step_up_btn.click()
+        qapp.processEvents()
+        assert win.threshold_slider.value() > prev_val
+        stepped_up = win.threshold_slider.value()
+        win.threshold_step_down_btn.click()
+        qapp.processEvents()
+        assert win.threshold_slider.value() < stepped_up
+
+    # Reset clears spinbox to '--' sentinel without emitting slider signals
+    emitted = []
+    win.threshold_slider.valueChanged.connect(emitted.append)
+    try:
+        win.reset_tracking_tab()
+    finally:
+        win.threshold_slider.valueChanged.disconnect(emitted.append)
+    assert emitted == []
+    assert win.threshold_value_spinbox.text() == "--"
+
+    # 3. Compact right panel and unclipped controls across Dark & Light themes at 1200x800
+    for dark in (True, False):
+        win.applyTheme(dark)
+        win.resize(1200, 800)
+        qapp.processEvents()
+        for obj_name in (
+            "trackingSourceGroup",
+            "trackingThresholdGroup",
+            "trackingActionGroup",
+            "trackingParametersGroup",
+        ):
+            grp = win.findChild(QGroupBox, obj_name)
+            assert grp is not None and grp.title() == ""
+        titles = {g.title() for g in win.tracking_tab.findChildren(QGroupBox)}
+        assert "Tracked Channels" in titles
+        assert "Options && Controls" in titles
+        bar = win.tracking_intensity_bar
+        assert bar.height() <= 52
+        hint_h = win.tracking_right_container.sizeHint().height()
+        view_h = win.tracking_right_scroll.viewport().height()
+        assert hint_h <= 760, f"Right panel regressed taller: {hint_h}px (view={view_h}px)"
+        # Left-panel row order: Overlay bar (with Auto-Stretch) -> Min/Max bar -> Playback/Channels -> Export bar
+        ov_y = win.tracking_overlay_bar.mapTo(win.tracking_tab, win.tracking_overlay_bar.rect().topLeft()).y()
+        bar_y = bar.mapTo(win.tracking_tab, bar.rect().topLeft()).y()
+        play_y = win.play_button_tracking.mapTo(win.tracking_tab, win.play_button_tracking.rect().topLeft()).y()
+        exp_y = win.export_data_button.mapTo(win.tracking_tab, win.export_data_button.rect().topLeft()).y()
+        assert ov_y < bar_y < play_y < exp_y, f"Unexpected Tracking row order: y=({ov_y}, {bar_y}, {play_y}, {exp_y})"
+
+        ch0_y = win.channel_buttons_tracking[0].mapTo(win.tracking_tab, win.channel_buttons_tracking[0].rect().topLeft()).y()
+        assert abs(play_y - ch0_y) <= 6
+
+        overlay_buttons = [
+            win.tracking_spots_button,
+            win.tracking_trajectories_button,
+            win.tracking_masks_button,
+            win.tracking_all_channels_button,
+            win.tracking_remove_bg_button,
+            win.auto_stretch_tracking_button,
+            win.tracking_labels_button,
+        ]
+        ov_bar = win.tracking_overlay_bar
+        ov_rects = [
+            (b, b.mapTo(ov_bar, b.rect().topLeft()), b.width())
+            for b in overlay_buttons
+        ]
+        first_y = ov_rects[0][1].y()
+        for btn, tl, w in ov_rects:
+            assert abs(tl.y() - first_y) <= 6, f"Overlay button {btn.text()!r} misaligned vertically"
+            assert tl.x() >= 0 and tl.x() + w <= ov_bar.width() + 2, f"{btn.text()!r} escapes overlay bar"
+        for (b1, tl1, w1), (b2, tl2, _w2) in zip(ov_rects, ov_rects[1:]):
+            gap = tl2.x() - (tl1.x() + w1)
+            assert gap >= 0, f"Overlay buttons {b1.text()!r} and {b2.text()!r} overlap by {-gap}px"
+            assert gap <= 24, f"Unexpected large gap ({gap}px) between {b1.text()!r} and {b2.text()!r}"
+        total_span = (ov_rects[-1][1].x() + ov_rects[-1][2]) - ov_rects[0][1].x()
+        assert total_span >= int(ov_bar.width() * 0.88), (
+            f"Overlay buttons span only {total_span}px of {ov_bar.width()}px"
+        )
+        labels_btn = win.tracking_labels_button
+        assert labels_btn.property("popupButton") is True
+        assert labels_btn.text().startswith("Labels")
+        assert "▾" not in labels_btn.text()
+        assert labels_btn.width() >= labels_btn.fontMetrics().horizontalAdvance("Labels (4)") + 24
+
+
+def test_sequential_dataset_switch_zero_cross_contamination(qapp, tmp_path):
+    """XC-01..XC-07: Switching datasets clears all prior state, toggles, caches, and exports."""
+    import tifffile
+    from microlive.gui.app import GUI
+    from microlive.gui.e2e_verify import (
+        _DialogController,
+        _find_button_by_text,
+        _patched_qt_dialogs,
+        _pump_events,
+        _write_synthetic_2cell_fixture,
+    )
+
+    synth_a, cyto_a, nuc_a, _ = _write_synthetic_2cell_fixture(tmp_path / "ds_a")
+    rng = np.random.default_rng(77)
+    movie_b = np.clip(rng.normal(110.0, 9.0, size=(8, 1, 1, 128, 128)), 0, 65535).astype(np.uint16)
+    synth_b = tmp_path / "ds_b_single_channel.ome.tif"
+    tifffile.imwrite(
+        synth_b,
+        movie_b,
+        ome=True,
+        photometric="minisblack",
+        metadata={
+            "axes": "TCZYX",
+            "PhysicalSizeX": 0.13,
+            "PhysicalSizeY": 0.13,
+            "TimeIncrement": 1.0,
+        },
+    )
+
+    controller = _DialogController()
+    win = GUI()
+    try:
+        with _patched_qt_dialogs(controller):
+            win.resize(1360, 860)
+            win.show()
+            _pump_events(qapp, 3)
+
+            # Open Dataset A and Dataset B together in the tree
+            controller.open_files_queue.append([str(synth_a), str(synth_b)])
+            win.open_button.click()
+            _pump_events(qapp, 5)
+            item_a = win.image_tree.topLevelItem(0)
+            item_b = win.image_tree.topLevelItem(1)
+            win.image_tree.setCurrentItem(item_a)
+            _pump_events(qapp, 4)
+
+            # Tab 0 toggles ON
+            win.display_time_button.click()
+            win.display_remove_bg_button.click()
+            win.display_zoom_roi = (10.0, 80.0, 10.0, 80.0)
+
+            # Tab 1 registration + ROI status
+            win.tabs.setCurrentIndex(1)
+            win.registration_roi = (20, 140, 20, 140)
+            win.perform_registration_btn.click()
+            _pump_events(qapp, 4)
+            assert win.registered_image is not None
+
+            # Tab 2 imported masks (non-contiguous labels {1, 5})
+            win.tabs.setCurrentIndex(2)
+            win.segmentation_method_tabs.setCurrentIndex(3)
+            controller.open_file_queue.append(str(cyto_a))
+            win.btn_import_cyto_mask.click()
+            _pump_events(qapp, 2)
+            controller.open_file_queue.append(str(nuc_a))
+            win.btn_import_nuc_mask.click()
+            _pump_events(qapp, 2)
+
+            # Tab 3 photobleaching
+            win.tabs.setCurrentIndex(3)
+            win.run_photobleaching_button.click()
+            _pump_events(qapp, 4)
+
+            # Tab 4 tracking Ch0 & Ch1 with Random Spots + overlays/labels ON
+            win.tabs.setCurrentIndex(4)
+            win.random_mode_enabled = True
+            win.min_length_input.setValue(4)
+            win.min_length_trajectory = 4
+            for ch in (0, 1):
+                win.channel_buttons_tracking[ch].click()
+                _pump_events(qapp, 2)
+                win.auto_threshold_btn.click()
+                _pump_events(qapp, 2)
+                win.tracking_button.click()
+                _pump_events(qapp, 5)
+            assert not win.df_tracking.empty
+            assert not win.df_random_spots.empty
+            win.show_trajectories_checkbox.setChecked(True)
+            win.tracking_show_all_channels_checkbox.setChecked(True)
+            win.tracking_remove_background_checkbox.setChecked(True)
+            win.show_particle_id_checkbox.setChecked(True)
+            win.tracking_time_text_checkbox.setChecked(True)
+
+            # Tabs 5, 7, 8, 9, 10, 11 populated (verify Time Course keeps tracked-channel combo intact across repeated plots)
+            win.tabs.setCurrentIndex(5)
+            win.calculate_msd_button.click()
+            _pump_events(qapp, 4)
+            win.tabs.setCurrentIndex(7)
+            tc_ch_before = win.time_course_tracking_channel_combo.currentText()
+            win.plot_time_course_button.click()
+            _pump_events(qapp, 3)
+            assert win.time_course_tracking_channel_combo.currentText() == tc_ch_before
+            win.plot_time_course_button.click()
+            _pump_events(qapp, 3)
+            assert win.time_course_tracking_channel_combo.currentText() == tc_ch_before
+            win.tabs.setCurrentIndex(8)
+            win.compute_correlations_button.click()
+            _pump_events(qapp, 4)
+            win.tabs.setCurrentIndex(9)
+            win.coloc_subtabs.setCurrentIndex(0)
+            win.compute_colocalization_button.click()
+            _pump_events(qapp, 5)
+            win.coloc_subtabs.setCurrentIndex(1)
+            win.verify_visual_populate_button.click()
+            _pump_events(qapp, 2)
+            win.coloc_subtabs.setCurrentIndex(2)
+            win.dist_run_button.click()
+            _pump_events(qapp, 4)
+            win.coloc_subtabs.setCurrentIndex(3)
+            win.verify_distance_populate_button.click()
+            _pump_events(qapp, 2)
+            win.tabs.setCurrentIndex(10)
+            win.select_all_particles_btn.click()
+            _pump_events(qapp, 3)
+            win.tabs.setCurrentIndex(11)
+            win.user_comment_textedit.setPlainText("DATASET_A_SECRET_NOTE")
+
+            # Switch to unanalyzed single-channel Dataset B via tree
+            win.tabs.setCurrentIndex(0)
+            win.image_tree.setCurrentItem(item_b)
+            _pump_events(qapp, 5)
+
+            # XC-01 & XC-02: random spots, thresholds, channels, manual image name
+            assert win.df_random_spots.empty
+            assert win.df_tracking.empty
+            assert win.multi_channel_random_data == {}
+            assert win.multi_channel_tracking_data == {}
+            assert win.threshold_spot_detection is None
+            assert win.user_selected_threshold is None
+            assert win.channels_spots == [0]
+            assert win.channels_cytosol == [0]
+            assert win.channels_nucleus == [None]
+            assert win.manual_current_image_name is None
+
+            # XC-03: no silent Watershed auto-run on switch + clean mask status labels
+            assert win.segmentation_mask is None
+            assert win.cellpose_masks_cyto is None
+            assert win.cellpose_masks_nuc is None
+            assert win.masks_imported is False
+            assert win._active_mask_source == "none"
+            assert win.segmentation_mode == "None"
+            assert win.segmentation_maxproj is None or np.array_equal(
+                win.segmentation_maxproj, np.max(win.image_stack, axis=(0, 1))
+            )
+            assert "Loaded" not in win.label_cyto_mask_status.text()
+            assert "Loaded" not in win.label_nuc_mask_status.text()
+            assert win.edit_mask_info_label.text() == "No mask selected"
+
+            # XC-04: manual verification caches & hover inset cleared
+            assert win.colocalization_results is None
+            assert win.distance_coloc_results is None
+            assert win._verify_visual_sorted is False
+            assert win._verify_visual_particle_ids is None
+            assert win.verify_distance_values is None
+            assert win._verify_distance_particle_ids is None
+            assert getattr(win, "ax_inset", None) is None
+            assert getattr(win, "rect_zoom", None) is None
+
+            # XC-05: downstream selectors & trajectory stats cleared
+            assert "No tracked" in win.correlation_tracking_channel_combo.currentText()
+            assert "No tracked" in win.time_course_tracking_channel_combo.currentText()
+            assert "No tracked" in win.distribution_tracking_channel_combo.currentText()
+            assert win.vis_cell_filter_combo.count() == 1
+            assert win.trajectory_stats_label.text() == "Select a trajectory"
+
+            # XC-06: registration status & ROI labels reset
+            assert win.registered_image is None
+            assert win.registration_roi is None
+            assert "Not Selected" in win.roi_status_label.text()
+            assert win.registration_status_label.text() == ""
+
+            # XC-07: Display & Tracking overlay toggles and Labels badge reset
+            assert not win.display_time_text_checkbox.isChecked()
+            assert not win.display_remove_background_checkbox.isChecked()
+            assert not win.display_time_button.isChecked()
+            assert not win.display_remove_bg_button.isChecked()
+            assert win.display_auto_stretch is True
+            assert not win.show_trajectories_checkbox.isChecked()
+            assert not win.tracking_show_all_channels_checkbox.isChecked()
+            assert not win.tracking_remove_background_checkbox.isChecked()
+            assert not win.show_cluster_size_checkbox.isChecked()
+            assert not win.show_intensity_checkbox.isChecked()
+            assert not win.show_particle_id_checkbox.isChecked()
+            assert not win.tracking_time_text_checkbox.isChecked()
+            assert not win.tracking_labels_button.isChecked()
+            assert win.tracking_labels_button.text() == "Labels"
+            assert win.user_comment_textedit.toPlainText() == ""
+
+            # Batch export unanalyzed Dataset B -> zero contaminated files or metadata
+            exp_b = tmp_path / "exp_b"
+            exp_b.mkdir()
+            win.tabs.setCurrentIndex(11)
+            _find_button_by_text(win.tabs.widget(11), "Select all").click()
+            _pump_events(qapp, 2)
+            controller.existing_dir_queue.append(str(exp_b))
+            _find_button_by_text(win.tabs.widget(11), "Export selected items").click()
+            _pump_events(qapp, 5)
+            exported_names = {p.name for p in exp_b.rglob("*") if p.is_file()}
+            assert not any(n.startswith("random_location_spots_") for n in exported_names)
+            assert not any(n.startswith("tracking_") for n in exported_names)
+            assert not any(n.startswith("mask_") for n in exported_names)
+            meta_files = list(exp_b.rglob("Metadata_*.txt"))
+            assert len(meta_files) == 1
+            meta_txt = meta_files[0].read_text(encoding="utf-8", errors="replace")
+            assert "DATASET_A_SECRET_NOTE" not in meta_txt
+            assert "Active Mask Source...................... none" in meta_txt
+            assert "Mask Available.......................... No" in meta_txt
+            comments_files = list(exp_b.rglob("user_comments_*.txt"))
+            assert comments_files and "DATASET_A_SECRET_NOTE" not in comments_files[0].read_text(encoding="utf-8")
+    finally:
+        win.close()
+        _pump_events(qapp, 2)
+
+
+def test_mixed_format_library_dedup_selection_and_close_isolation(qapp, tmp_path, monkeypatch):
+    """Verify mixed LIF/TIF dedup, single-load focus, metadata clearing, T=1 xlim, and close isolation."""
+    import warnings
+    import tifffile
+    import microlive.microscopy as mi_mod
+    from microlive.gui.app import GUI
+    from microlive.gui.e2e_verify import (
+        _DialogController,
+        _patched_qt_dialogs,
+        _pump_events,
+    )
+
+    read_scene_calls = []
+
+    class _FakeLifReader:
+        def __init__(self, path, **_kwargs):
+            self.path = path
+            self._names = [f"Scene_{i}" for i in range(6)]
+            self._aics = type("A", (), {"channel_names": ["DAPI", "AF488"]})()
+
+        def read(self):
+            return (
+                None,
+                self._names,
+                0.13,
+                0.30,
+                ["DAPI", "AF488"],
+                2,
+                [1.0] * 6,
+                16,
+                [[405, 488]] * 6,
+                [[10.0, 20.0]] * 6,
+                [[(410, 460), (500, 550)]] * 6,
+            )
+
+        def read_scene(self, image_index):
+            read_scene_calls.append(int(image_index))
+            arr = np.full((3, 1, 24, 24, 2), 100 + int(image_index) * 10, dtype=np.uint16)
+            return arr
+
+        def get_scene_pixel_sizes_um(self):
+            return 0.13, 0.30
+
+    monkeypatch.setattr(mi_mod, "ReadLif", _FakeLifReader)
+
+    fake_lif = tmp_path / "multi_scene.lif"
+    fake_lif.write_bytes(b"placeholder")
+    tif_2f = tmp_path / "movie_2f.ome.tif"
+    tifffile.imwrite(
+        tif_2f,
+        np.full((2, 1, 1, 24, 24), 42, dtype=np.uint16),
+        ome=True,
+        photometric="minisblack",
+        metadata={"axes": "TCZYX", "PhysicalSizeX": 0.13, "PhysicalSizeY": 0.13, "TimeIncrement": 1.0},
+    )
+    tif_1f = tmp_path / "snapshot_1f.ome.tif"
+    tifffile.imwrite(
+        tif_1f,
+        np.full((1, 1, 1, 24, 24), 77, dtype=np.uint16),
+        ome=True,
+        photometric="minisblack",
+        metadata={"axes": "TCZYX", "PhysicalSizeX": 0.13, "PhysicalSizeY": 0.13},
+    )
+
+    controller = _DialogController()
+    win = GUI()
+    try:
+        with _patched_qt_dialogs(controller):
+            win.resize(1360, 860)
+            win.show()
+            _pump_events(qapp, 3)
+
+            # 1. Open mock LIF -> Scene 0 loaded once, then switch to Scene 5
+            controller.open_files_queue.append([str(fake_lif)])
+            win.open_button.click()
+            _pump_events(qapp, 3)
+            assert read_scene_calls == [0]
+            assert win.selected_image_index == 0
+            assert "405" in win.laser_lines_label.text()
+
+            lif_item = win.image_tree.topLevelItem(0)
+            win.image_tree.setCurrentItem(lif_item.child(5))
+            _pump_events(qapp, 3)
+            assert read_scene_calls == [0, 5]
+            assert win.selected_image_index == 5
+
+            # 2. Open 2-frame TIFF alongside LIF -> zero redundant row-0 LIF reload, metadata cleared
+            controller.open_files_queue.append([str(tif_2f)])
+            win.open_button.click()
+            _pump_events(qapp, 3)
+            assert read_scene_calls == [0, 5], f"Unexpected row-0 LIF reload: {read_scene_calls}"
+            assert win.image_tree.topLevelItemCount() == 2
+            assert win.selected_image_index == 0
+            assert win.lif_reader is None
+            assert win.laser_lines_label.text() == ""
+            assert win.intensities_label.text() == ""
+            assert win.wave_ranges_label.text() == ""
+            meta_out = tmp_path / "Metadata_tif_check.txt"
+            win._export_metadata(str(meta_out))
+            meta_txt = meta_out.read_text(encoding="utf-8", errors="replace")
+            assert "Selected Image Index.................... 0" in meta_txt
+
+            # 3. Re-open SAME TIFF -> deduplicated, no row-0 reload, TIFF remains selected
+            controller.open_files_queue.append([str(tif_2f)])
+            win.open_button.click()
+            _pump_events(qapp, 3)
+            assert win.image_tree.topLevelItemCount() == 2
+            assert read_scene_calls == [0, 5]
+            assert win.image_tree.currentItem().data(0, Qt.UserRole).get("file") == str(tif_2f)
+
+            # 4. Open T=1 TIFF -> Time Course emits zero singular-xlim warnings & keeps tracked-channel combo intact
+            controller.open_files_queue.append([str(tif_1f)])
+            win.open_button.click()
+            _pump_events(qapp, 3)
+            win.df_tracking = pd.DataFrame([
+                {"frame": 0, "particle": 0, "cell_id": 0, "spot_type": 0, "x": 10.0, "y": 10.0, "spot_int_ch_0": 250.0}
+            ])
+            win.tracked_channels = [0]
+            win.time_course_tracking_channel_combo.clear()
+            win.time_course_tracking_channel_combo.addItem("Ch 0", 0)
+            win.time_course_tracking_channel_combo.setCurrentIndex(0)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                win.plot_intensity_time_course()
+                xlim1 = win.ax_time_course.get_xlim()
+                win.plot_intensity_time_course()
+                xlim2 = win.ax_time_course.get_xlim()
+            singular_warnings = [w for w in caught if "identical low and high xlims" in str(w.message)]
+            assert not singular_warnings, f"Got singular xlim warnings: {singular_warnings}"
+            assert xlim1[0] < xlim1[1] and xlim2[0] < xlim2[1]
+            assert win.time_course_tracking_channel_combo.currentText() == "Ch 0"
+
+            # 5. Close active item when another LIF parent is in the tree -> clean empty deselected state, no reload
+            win.close_selected_file()
+            _pump_events(qapp, 3)
+            assert win.image_stack is None
+            assert win.image_tree.currentItem() is None
+            assert read_scene_calls == [0, 5]
+
+            # Also verify closing LIF when a TIFF remains -> same clean empty deselected state
+            lif_item = win.image_tree.topLevelItem(0)
+            win.image_tree.setCurrentItem(lif_item.child(0))
+            _pump_events(qapp, 3)
+            assert win.image_stack is not None
+            win.close_selected_file()
+            _pump_events(qapp, 3)
+            assert win.image_stack is None
+            assert win.image_tree.currentItem() is None
+            assert win.image_tree.topLevelItemCount() == 1
+    finally:
+        win.close()
+        _pump_events(qapp, 2)
+
+
+def test_gui_hygiene_qtimers_maxproj_key_msd_no_fragmentation_and_screen_none(design_window, monkeypatch):
+    """Verify QTimer parenting, maxproj cache identity key, MSD single-pass build, and screen=None guard."""
+    # 1. All 6 previously unparented QTimers are parented to the window
+    for attr in (
+        "timer_display",
+        "timer_segmentation",
+        "timer_tracking",
+        "timer_tracking_vis",
+        "reg_timer",
+    ):
+        timer = getattr(design_window, attr, None)
+        assert timer is not None, f"Missing {attr}"
+        assert timer.parent() is design_window, f"{attr} should be parented to main window"
+
+    # Trigger lazy creation of _correlation_recompute_timer
+    prev_tracked = getattr(design_window, "has_tracked", False)
+    prev_corr = getattr(design_window, "correlation_results", [])
+    try:
+        design_window.has_tracked = True
+        design_window.correlation_results = [{"dummy": True}]
+        design_window._trigger_correlation_recompute()
+        assert design_window._correlation_recompute_timer.parent() is design_window
+        design_window._correlation_recompute_timer.stop()
+    finally:
+        design_window.has_tracked = prev_tracked
+        design_window.correlation_results = prev_corr
+
+    # 2. _ensure_segmentation_maxproj recomputes when image_stack is replaced with a new same-shape array
+    orig_stack = design_window.image_stack
+    orig_reg = design_window.registered_image
+    try:
+        design_window.registered_image = None
+        arr_a = np.full((2, 2, 16, 16, 1), 10, dtype=np.uint16)
+        arr_b = np.full((2, 2, 16, 16, 1), 250, dtype=np.uint16)
+        design_window.image_stack = arr_a
+        proj_a = design_window._ensure_segmentation_maxproj()
+        assert int(proj_a.max()) == 10
+        design_window.image_stack = arr_b
+        proj_b = design_window._ensure_segmentation_maxproj()
+        assert int(proj_b.max()) == 250
+    finally:
+        design_window.image_stack = orig_stack
+        design_window.registered_image = orig_reg
+
+    # 3. calculate_msd builds >120 trajectories without DataFrame PerformanceWarning
+    import warnings
+    rows = []
+    for pid in range(130):
+        for f in range(5):
+            rows.append({
+                "frame": f,
+                "time": float(f),
+                "particle": pid,
+                "cell_id": 0,
+                "spot_type": 0,
+                "x": 10.0 + f * 0.2 + (pid % 5),
+                "y": 10.0 + f * 0.1 + (pid // 5) * 0.1,
+                "z": 0.0,
+            })
+    prev_df = design_window.df_tracking
+    prev_chs = list(getattr(design_window, "tracked_channels", []))
+    prev_msd = getattr(design_window, "msd_per_trajectory", None)
+    prev_msd_data = getattr(design_window, "msd_data", None)
+    try:
+        design_window.df_tracking = pd.DataFrame(rows)
+        design_window.tracked_channels = [0]
+        design_window.tracking_msd_channel = 0
+        design_window.time_interval_value = 1.0
+        design_window.xy_pixel_size = 0.13
+        design_window.z_pixel_size = 0.3
+        design_window.msd_data = {"is_3d": False}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", pd.errors.PerformanceWarning)
+            design_window._calculate_per_trajectory_msd(pd.DataFrame(rows), 0.13, 1.0)
+        perf_warnings = [w for w in caught if issubclass(w.category, pd.errors.PerformanceWarning)]
+        assert not perf_warnings, f"Got PerformanceWarning: {perf_warnings}"
+        assert design_window.msd_per_trajectory is not None
+        assert design_window.msd_per_trajectory.shape[1] == 1 + 130
+    finally:
+        design_window.df_tracking = prev_df
+        design_window.tracked_channels = prev_chs
+        design_window.msd_per_trajectory = prev_msd
+        design_window.msd_data = prev_msd_data
+
+    # 4. detect_spots_all_frames handles QGuiApplication.primaryScreen() returning None cleanly
+    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtWidgets import QMessageBox
+    from unittest.mock import patch as _patch
+    with _patch.object(QGuiApplication, "primaryScreen", return_value=None), \
+            _patch.object(QMessageBox, "information", return_value=QMessageBox.Ok), \
+            _patch.object(QMessageBox, "warning", return_value=QMessageBox.Ok), \
+            _patch.object(QMessageBox, "critical", return_value=QMessageBox.Ok):
+        orig_stack2 = design_window.image_stack
+        orig_thr = getattr(design_window, "user_selected_threshold", None)
+        try:
+            design_window.image_stack = np.zeros((2, 1, 16, 16, 1), dtype=np.uint16)
+            design_window.user_selected_threshold = 50.0
+            with _patch("microlive.gui.app.mi.ParticleTracking") as mock_pt:
+                mock_pt.return_value.run.return_value = ([], None)
+                design_window.detect_spots_all_frames()
+            assert design_window._analysis_busy is False
+        finally:
+            design_window.image_stack = orig_stack2
+            design_window.user_selected_threshold = orig_thr
+
+
+
 
 
 

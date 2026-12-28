@@ -164,7 +164,7 @@ def build_aurora_stylesheet(dark: bool) -> str:
         QCheckBox#themeToggle::indicator {{ width: 28px; height: 16px; border: 1px solid {c['border_hi']}; border-radius: 8px; background: {c['raised']}; image: none; }}
         QCheckBox#themeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
         QLabel#trackingModeLabel {{ color: {c['muted']}; font-size: {small_font}; font-weight: 600; }}
-        QCheckBox#trackingModeToggle {{ color: {c['text']}; spacing: 6px; min-width: 84px; font-size: {small_font}; font-weight: 700; }}
+        QCheckBox#trackingModeToggle {{ color: {c['text']}; spacing: 6px; min-width: 68px; font-size: {small_font}; font-weight: 700; }}
         QCheckBox#trackingModeToggle::indicator {{ width: 44px; height: 22px; border: 1px solid {c['border_hi']}; border-radius: 11px; background: {c['raised']}; image: none; }}
         QCheckBox#trackingModeToggle::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: none; }}
         QGroupBox#trackingSourceGroup,
@@ -248,6 +248,7 @@ def build_export_workspace_stylesheet(dark: bool) -> str:
     regular_font = _aurora_font_size(12)
     small_font = _aurora_font_size(10)
     tiny_font = _aurora_font_size(9)
+    icons = _ensure_aurora_qss_icons(dark)
     if dark:
         surface, raised, border, text, muted, accent, accent_soft = (
             "#1c1d24", "#24262f", "#343741", "#f3f4f7", "#a9adb8", "#9b8cff", "#302c50"
@@ -315,8 +316,8 @@ def build_export_workspace_stylesheet(dark: bool) -> str:
             background-color: {surface}; border: 1px solid {border}; border-radius: 6px;
         }}
         QToolButton#compactCanvasTool {{
-            background: transparent; color: {muted}; border: 1px solid transparent;
-            border-radius: 4px; padding: 3px 6px; font-size: {small_font}; font-weight: 650;
+            background-color: {raised}; color: {muted}; border: 1px solid {border};
+            border-radius: 5px; padding: 4px 8px; font-size: {small_font}; font-weight: 650;
         }}
         QToolButton#compactCanvasTool:hover {{
             color: {text}; background-color: {accent_soft}; border-color: {accent};
@@ -324,16 +325,20 @@ def build_export_workspace_stylesheet(dark: bool) -> str:
         QToolButton#compactCanvasTool:checked {{
             color: {accent}; background-color: {accent_soft}; border-color: {accent};
         }}
-        QToolButton#compactCanvasMore {{
-            color: {muted}; background: transparent; border: 1px solid transparent;
-            border-radius: 4px; padding: 1px 7px 4px; font-size: 17px;
+        QToolButton#compactCanvasTool[popupButton="true"] {{
+            padding: 4px 22px 4px 10px;
         }}
-        QToolButton#compactCanvasMore:hover {{
-            color: {text}; background-color: {accent_soft}; border-color: {accent};
+        QToolButton#compactCanvasTool[popupButton="true"]::menu-indicator {{
+            image: url("{icons['chevron_down']}");
+            subcontrol-origin: border;
+            subcontrol-position: center right;
+            right: 7px;
+            width: 10px;
+            height: 10px;
         }}
-        QLabel#compactCanvasCoordinates {{
-            color: {muted}; background: transparent; padding: 2px 5px;
-            font-size: {tiny_font}; font-family: monospace;
+        QMenu#trackingLabelsMenu {{
+            background-color: {surface}; color: {text}; border: 1px solid {border};
+            border-radius: 7px; padding: 6px;
         }}
         QMenu {{ background-color: {surface}; color: {text}; border: 1px solid {border}; padding: 4px; }}
         QMenu::item {{ padding: 6px 22px 6px 10px; border-radius: 4px; }}

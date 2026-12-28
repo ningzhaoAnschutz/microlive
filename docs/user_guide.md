@@ -280,11 +280,12 @@ The watershed algorithm automatically identifies cell boundaries based on intens
 - Calculate as: π × (minimum_cell_radius)²
 - Common values: 500-2000 px² for typical mammalian cells
 
-### Maximum Projection Options
+### Display Toggles (Max Projection & Show Mask)
 
-- **Enable Max Projection**: Use maximum projection to create a temporal projection of the image in all frames.
-- **Status Indicator**: Visual feedback shows current projection state
-- **Frame Selection**: Choose specific time points for segmentation
+Located directly below **Size Adjust** across all five Segmentation sub-tabs:
+
+- **Max Projection**: Toggle temporal + Z maximum projection (`ON` by default). Disable to browse individual frames/Z-planes when available.
+- **Show Mask**: Non-destructively hide or show the segmentation mask overlay without deleting or altering the underlying mask.
 
 ### Cellpose Segmentation
 

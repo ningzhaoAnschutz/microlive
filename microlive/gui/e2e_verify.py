@@ -454,6 +454,7 @@ def run_e2e_verification(
     _validate_real_paths(real_tif, real_mask, real_csv, real_csv_mask, real_lif)
 
     import matplotlib.pyplot as plt
+    from matplotlib.backend_bases import LocationEvent, MouseEvent
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QPushButton
 
@@ -463,6 +464,7 @@ def run_e2e_verification(
 
     errors: list[str] = []
     button_results: list[dict[str, Any]] = []
+    mouse_results: list[dict[str, Any]] = []
     tested_button_ids: set[int] = set()
     synthetic_metrics: dict[str, Any] = {}
     real_metrics: dict[str, Any] = {}
@@ -670,6 +672,54 @@ def run_e2e_verification(
                         }
                     )
 
+                def _fire_mouse(canvas, ev_name: str, ax, xdata, ydata, button=1, dblclick=False):
+                    if ax is not None and xdata is not None and ydata is not None:
+                        xd, yd = ax.transData.transform((float(xdata), float(ydata)))
+                    else:
+                        xd, yd = 5.0, 5.0
+                    ev = MouseEvent(
+                        ev_name,
+                        canvas,
+                        int(round(xd)),
+                        int(round(yd)),
+                        button=button,
+                        dblclick=dblclick,
+                    )
+                    ev.inaxes = ax
+                    ev.xdata = xdata
+                    ev.ydata = ydata
+                    canvas.callbacks.process(ev_name, ev)
+                    return ev
+
+                def _drag_selector(canvas, ax, x1: float, y1: float, x2: float, y2: float):
+                    _fire_mouse(canvas, "button_press_event", ax, x1, y1, button=1)
+                    _fire_mouse(canvas, "motion_notify_event", ax, x2, y2, button=1)
+                    _fire_mouse(canvas, "button_release_event", ax, x2, y2, button=1)
+
+                def _record_mouse(name: str, tab_idx: int, fn: Callable[[], str | None]) -> None:
+                    t0 = time.perf_counter()
+                    ok = True
+                    detail = ""
+                    try:
+                        err_txt = fn()
+                        if err_txt:
+                            ok = False
+                            detail = err_txt
+                    except Exception as exc:
+                        ok = False
+                        detail = f"{type(exc).__name__}: {exc}"
+                    if not ok:
+                        errors.append(f"[MOUSE/{name}] {detail}")
+                    mouse_results.append(
+                        {
+                            "name": name,
+                            "tab": tab_idx,
+                            "ok": ok,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                            "detail": detail,
+                        }
+                    )
+
                 # ==========================================================
                 # PHASE A: Synthetic 2-Cell Pipeline & Complete Button Audit
                 # ==========================================================
@@ -688,6 +738,37 @@ def run_e2e_verification(
                 if getattr(window, "is_playing_display", False):
                     window.play_button_display.click()
                     _pump_events(app, iterations=3)
+                if hasattr(window, "auto_stretch_display_button"):
+                    _click_btn(window.auto_stretch_display_button, "tab0.auto_stretch_display_button", 0, wait_iters=3)
+                    if not window.auto_stretch_display_button.isChecked():
+                        window.auto_stretch_display_button.click()
+                        _pump_events(app, iterations=2)
+                if hasattr(window, "display_time_button"):
+                    _click_btn(
+                        window.display_time_button,
+                        "tab0.display_time_button",
+                        0,
+                        wait_iters=2,
+                        verify_fn=lambda: None if window.display_time_text_checkbox.isChecked() else "display_time_text_checkbox did not turn ON",
+                    )
+                    if window.display_time_button.isChecked():
+                        window.display_time_button.click()
+                        _pump_events(app, iterations=2)
+                    if window.display_time_text_checkbox.isChecked():
+                        errors.append("tab0.display_time_text_checkbox stayed ON after toggling off")
+                if hasattr(window, "display_remove_bg_button"):
+                    _click_btn(
+                        window.display_remove_bg_button,
+                        "tab0.display_remove_bg_button",
+                        0,
+                        wait_iters=2,
+                        verify_fn=lambda: None if window.display_remove_background_checkbox.isChecked() else "display_remove_background_checkbox did not turn ON",
+                    )
+                    if window.display_remove_bg_button.isChecked():
+                        window.display_remove_bg_button.click()
+                        _pump_events(app, iterations=2)
+                    if window.display_remove_background_checkbox.isChecked():
+                        errors.append("tab0.display_remove_background_checkbox stayed ON after toggling off")
 
                 # Frame range crop 0..9 + Apply + Full movie
                 if hasattr(window, "frame_crop_start_spin") and hasattr(window, "frame_crop_end_spin"):
@@ -751,8 +832,26 @@ def run_e2e_verification(
                     _click_btn(window.btn_run_nuc, "tab2.btn_run_nuc", 2, subtab_widget=seg_sub, subtab_idx=1, skip_reason="skip_cellpose flag")
                 _click_btn(window.btn_clear_cellpose, "tab2.btn_clear_cellpose", 2, subtab_widget=seg_sub, subtab_idx=1)
 
-                # Subtab 2: Manual polygon
+                # Subtab 2: Manual polygon (buttons + live mouse click & dblclick close)
                 _switch_subtab(seg_sub, 2, app)
+
+                def _mouse_manual_polygon():
+                    window.canvas_segmentation.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    window.manual_polygon_points = []
+                    _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 25, 25, button=1)
+                    _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 85, 25, button=1)
+                    _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 85, 85, button=1)
+                    if len(window.manual_polygon_points) != 3:
+                        return f"Expected 3 polygon points after 3 clicks, got {len(window.manual_polygon_points)}"
+                    _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 25, 85, button=1, dblclick=True)
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    if window.segmentation_mask is None or int(np.sum(window.segmentation_mask > 0)) == 0:
+                        return "Double-click failed to close polygon into a non-empty segmentation_mask"
+                    return None
+
+                _record_mouse("tab2.manual_polygon_click_and_dblclick_close", 2, _mouse_manual_polygon)
+                _click_btn(window.btn_clear_manual_mask, "tab2.btn_clear_manual_mask_after_mouse", 2, subtab_widget=seg_sub, subtab_idx=2)
                 window.manual_polygon_points = [(20, 20), (80, 20), (80, 80), (20, 80)]
                 window.btn_finish_polygon.setEnabled(True)
                 _click_btn(window.btn_finish_polygon, "tab2.btn_finish_polygon", 2, subtab_widget=seg_sub, subtab_idx=2)
@@ -812,6 +911,37 @@ def run_e2e_verification(
                     window._update_edit_buttons_state()
                     _pump_events(app, iterations=2)
                     _click_btn(window.btn_apply_edits, "tab2.btn_apply_edits", 2, subtab_widget=seg_sub, subtab_idx=4)
+
+                    def _mouse_edit_knife_and_eraser():
+                        window.canvas_segmentation.draw()
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        # Knife mouse clicks + double-click cut across cell 1
+                        window.btn_tool_knife.click()
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        px_before = int(np.sum(window.edit_working_mask > 0))
+                        _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 54, 15, button=1)
+                        _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 54, 95, button=1)
+                        _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 54, 95, button=1, dblclick=True)
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        # Eraser press -> drag -> release inside cell 1
+                        window.btn_tool_eraser.click()
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        px_pre_erase = int(np.sum(window.edit_working_mask > 0))
+                        _fire_mouse(window.canvas_segmentation, "button_press_event", window.ax_segmentation, 68, 54, button=1)
+                        _fire_mouse(window.canvas_segmentation, "motion_notify_event", window.ax_segmentation, 74, 54, button=1)
+                        _fire_mouse(window.canvas_segmentation, "button_release_event", window.ax_segmentation, 74, 54, button=1)
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        px_post_erase = int(np.sum(window.edit_working_mask > 0))
+                        if px_post_erase >= px_pre_erase:
+                            return f"Eraser mouse drag did not remove pixels: pre={px_pre_erase}, post={px_post_erase} (knife_pre={px_before})"
+                        window.btn_undo_edit.click()
+                        _pump_events(app, iterations=2, sleep_s=0.01)
+                        px_after_undo = int(np.sum(window.edit_working_mask > 0))
+                        if px_after_undo != px_pre_erase:
+                            return f"Undo after eraser mouse drag mismatch: expected {px_pre_erase}, got {px_after_undo}"
+                        return None
+
+                    _record_mouse("tab2.edit_knife_and_eraser_mouse", 2, _mouse_edit_knife_and_eraser)
                 else:
                     errors.append("[tab2.edit_mode] edit_working_mask was None when entering Edit subtab")
 
@@ -823,6 +953,12 @@ def run_e2e_verification(
                 controller.open_file_queue.append(str(synth_nuc))
                 window.btn_import_nuc_mask.click()
                 _pump_events(app, iterations=3)
+
+                # Toggle Max Projection and Show Mask buttons OFF -> back ON
+                _click_btn(window.seg_show_mask_button, "tab2.seg_show_mask_button_off", 2, subtab_widget=seg_sub, subtab_idx=3)
+                _click_btn(window.seg_show_mask_button, "tab2.seg_show_mask_button_on", 2, subtab_widget=seg_sub, subtab_idx=3)
+                _click_btn(window.seg_max_proj_button, "tab2.seg_max_proj_button_off", 2, subtab_widget=seg_sub, subtab_idx=3)
+                _click_btn(window.seg_max_proj_button, "tab2.seg_max_proj_button_on", 2, subtab_widget=seg_sub, subtab_idx=3)
 
                 out_seg_png = exports_dir / "synth_segmentation.png"
                 out_seg_tif = exports_dir / "synth_mask.tif"
@@ -857,6 +993,48 @@ def run_e2e_verification(
                     window.min_length_trajectory = 4
                 _click_btn(window.fixed_threshold_btn, "tab4.fixed_threshold_btn", 4)
                 _click_btn(window.auto_threshold_btn, "tab4.auto_threshold_btn", 4)
+                _click_btn(
+                    window.threshold_step_up_btn,
+                    "tab4.threshold_step_up_btn",
+                    4,
+                    verify_fn=(
+                        lambda _before=int(window.threshold_slider.value()): (
+                            None
+                            if int(window.threshold_slider.value()) >= _before
+                            else f"threshold_step_up decreased slider from {_before} to {window.threshold_slider.value()}"
+                        )
+                    ),
+                )
+                _click_btn(
+                    window.threshold_step_down_btn,
+                    "tab4.threshold_step_down_btn",
+                    4,
+                    verify_fn=(
+                        lambda _before=int(window.threshold_slider.value()): (
+                            None
+                            if int(window.threshold_slider.value()) <= _before
+                            else f"threshold_step_down increased slider from {_before} to {window.threshold_slider.value()}"
+                        )
+                    ),
+                )
+                # Nudge intensity sliders off defaults, then verify Reset button restores 0.1% / 99.95%
+                window.min_percentile_slider_tracking.setValue(120)
+                window.max_percentile_slider_tracking.setValue(1950)
+                _pump_events(app, iterations=2)
+
+                def _verify_contrast_reset():
+                    mn = float(window.min_percentile_spinbox_tracking.value())
+                    mx = float(window.max_percentile_spinbox_tracking.value())
+                    if abs(mn - 0.1) > 0.05 or abs(mx - 99.95) > 0.05:
+                        return f"Expected contrast reset to (0.1%, 99.95%), got ({mn}%, {mx}%)"
+                    return None
+
+                _click_btn(
+                    window.tracking_reset_contrast_btn,
+                    "tab4.tracking_reset_contrast_btn",
+                    4,
+                    verify_fn=_verify_contrast_reset,
+                )
                 _click_btn(window.detect_spots_button, "tab4.detect_spots_button", 4)
                 _click_btn(window.detect_all_spots_button, "tab4.detect_all_spots_button", 4)
 
@@ -894,17 +1072,110 @@ def run_e2e_verification(
                 if err_trk:
                     errors.append(f"[tab4.tracking] {err_trk}")
 
+                # Explicit multi-process parallel tracking parity check (frozen ProcessPoolExecutor(spawn))
+                try:
+                    import microlive.microscopy as _mi_mod
+                    _par_rng = np.random.default_rng(123)
+                    _pT, _pZ, _pY, _pX, _pC = 12, 1, 96, 96, 1
+                    _p_img = _par_rng.normal(100.0, 8.0, size=(_pT, _pZ, _pY, _pX, _pC)).clip(0, 65535).astype(np.float32)
+                    _pyy, _pxx = np.mgrid[0:_pY, 0:_pX]
+                    for _pt in range(_pT):
+                        for _pcy, _pcx in ((30.0 + 0.1 * _pt, 30.0), (65.0, 65.0 - 0.1 * _pt)):
+                            _p_img[_pt, 0, :, :, 0] += 900.0 * np.exp(-((_pyy - _pcy) ** 2 + (_pxx - _pcx) ** 2) / (2 * 1.4 ** 2))
+                    _p_mask = np.zeros((_pY, _pX), dtype=np.int32)
+                    _p_mask[10:86, 10:86] = 1
+                    _p_workers = min(4, max(2, os.cpu_count() or 1))
+                    _p_common = dict(
+                        image=_p_img,
+                        channels_spots=[0],
+                        list_voxels=[500, 160],
+                        channels_cytosol=[0],
+                        channels_nucleus=None,
+                        masks=_p_mask,
+                        min_length_trajectory=4,
+                        threshold_for_spot_detection=None,
+                        yx_spot_size_in_px=5,
+                        z_spot_size_in_px=2,
+                        use_fixed_threshold=True,
+                        fast_gaussian_fit=False,
+                    )
+                    _df_seq = _mi_mod.ParticleTracking(number_cores=1, **_p_common).run()[0][0]
+                    _df_par = _mi_mod.ParticleTracking(number_cores=_p_workers, **_p_common).run()[0][0]
+                    _seq_s = _df_seq.sort_values(["frame", "y", "x"]).reset_index(drop=True)
+                    _par_s = _df_par.sort_values(["frame", "y", "x"]).reset_index(drop=True)
+                    synthetic_metrics["parallel_tracking_workers"] = _p_workers
+                    synthetic_metrics["parallel_tracking_rows"] = int(len(_par_s))
+                    if len(_seq_s) == 0 or len(_seq_s) != len(_par_s):
+                        errors.append(f"[parallel_tracking] row mismatch: seq={len(_seq_s)} par={len(_par_s)}")
+                    else:
+                        for _col in ("frame", "x", "y", "spot_int_ch_0", "psf_amplitude_ch_0", "particle"):
+                            if _col in _seq_s.columns and _col in _par_s.columns:
+                                if not np.allclose(
+                                    _seq_s[_col].to_numpy(dtype=float),
+                                    _par_s[_col].to_numpy(dtype=float),
+                                    rtol=1e-6,
+                                    atol=1e-6,
+                                    equal_nan=True,
+                                ):
+                                    errors.append(f"[parallel_tracking] column {_col!r} mismatch between 1-core and {_p_workers}-core")
+                                    break
+                    # Confirm multi-process dispatch uses >=2 distinct worker PIDs when CPU >= 2
+                    if _p_workers >= 2:
+                        _pids = _mi_mod._run_tracking_parallel(
+                            _mi_mod._tracking_probe_pid, [0.05] * 12, _p_workers
+                        )
+                        _n_uniq = len(set(_pids))
+                        synthetic_metrics["parallel_tracking_unique_pids"] = _n_uniq
+                        if os.getpid() in set(_pids):
+                            errors.append(f"[parallel_tracking] probe ran in parent PID {os.getpid()}: {_pids}")
+                        if _n_uniq < 2:
+                            errors.append(f"[parallel_tracking] expected >=2 worker PIDs, got {_n_uniq}: {_pids}")
+                except Exception as _par_exc:
+                    errors.append(f"[parallel_tracking] {type(_par_exc).__name__}: {_par_exc}")
+
                 for tb_attr in (
                     "tracking_spots_button",
                     "tracking_trajectories_button",
                     "tracking_masks_button",
                     "tracking_all_channels_button",
                     "tracking_remove_bg_button",
+                    "auto_stretch_tracking_button",
                     "tracking_labels_button",
                 ):
                     tb = getattr(window, tb_attr, None)
                     if tb is not None:
                         _click_toolbutton(tb, f"tab4.{tb_attr}", 4)
+
+                # Verify balanced tracking_overlay_bar distribution & popupButton property
+                if hasattr(window, "tracking_overlay_bar") and hasattr(window, "tracking_labels_button"):
+                    ov_bar = window.tracking_overlay_bar
+                    ov_btns = [
+                        getattr(window, a, None)
+                        for a in (
+                            "tracking_spots_button",
+                            "tracking_trajectories_button",
+                            "tracking_masks_button",
+                            "tracking_all_channels_button",
+                            "tracking_remove_bg_button",
+                            "auto_stretch_tracking_button",
+                            "tracking_labels_button",
+                        )
+                    ]
+                    if all(b is not None for b in ov_btns):
+                        ov_rects = [(b, b.mapTo(ov_bar, b.rect().topLeft()), b.width()) for b in ov_btns]
+                        first_y = ov_rects[0][1].y()
+                        for b, tl, _w in ov_rects:
+                            if abs(tl.y() - first_y) > 6:
+                                errors.append(f"[tracking_overlay_bar] {b.text()!r} misaligned vertically")
+                        for (b1, tl1, w1), (b2, tl2, _w2) in zip(ov_rects, ov_rects[1:]):
+                            gap = tl2.x() - (tl1.x() + w1)
+                            if gap < 0 or gap > 24:
+                                errors.append(f"[tracking_overlay_bar] bad gap {gap}px between {b1.text()!r} and {b2.text()!r}")
+                        span = (ov_rects[-1][1].x() + ov_rects[-1][2]) - ov_rects[0][1].x()
+                        if span < int(ov_bar.width() * 0.88):
+                            errors.append(f"[tracking_overlay_bar] span {span}px < 88% of {ov_bar.width()}px")
+                        if window.tracking_labels_button.property("popupButton") is not True:
+                            errors.append("[tracking_overlay_bar] tracking_labels_button popupButton property is not True")
 
                 _click_btn(window.play_button_tracking, "tab4.play_button_tracking", 4, wait_iters=3)
                 if getattr(window, "is_playing_tracking", False):
@@ -944,8 +1215,7 @@ def run_e2e_verification(
                 # --- Tab 8: Correlation ---
                 _click_btn(window.compute_correlations_button, "tab8.compute_correlations_button", 8, wait_iters=6)
                 out_corr_png = exports_dir / "synth_correlation.png"
-                btn_export_corr = _find_button_by_text(window.tabs.widget(8), "Export Correlation Image")
-                _click_btn(btn_export_corr, "tab8.export_correlation_image", 8, save_file=str(out_corr_png), expect_file=out_corr_png)
+                _click_btn(window.export_correlation_image_button, "tab8.export_correlation_image_button", 8, save_file=str(out_corr_png), expect_file=out_corr_png)
 
                 # --- Tab 9: Colocalization (all 4 subtabs) ---
                 coloc_sub = window.coloc_subtabs
@@ -1034,6 +1304,119 @@ def run_e2e_verification(
                 else:
                     synthetic_metrics["metadata_has_num_images_1"] = False
                     errors.append("Batch export produced no Metadata_*.txt")
+
+                # ==========================================================
+                # PHASE A2: Interactive Mouse-Event Audit Across Tabs
+                # ==========================================================
+                def _mouse_tab0_zoom():
+                    window.tabs.setCurrentIndex(0)
+                    window.plot_image()
+                    window.canvas_display.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    _drag_selector(window.canvas_display, window.ax_display, 20, 20, 100, 100)
+                    if window.display_zoom_roi != (20.0, 100.0, 20.0, 100.0):
+                        return f"Expected display_zoom_roi (20,100,20,100), got {window.display_zoom_roi}"
+                    _fire_mouse(window.canvas_display, "button_press_event", window.ax_display, 60, 60, button=3, dblclick=True)
+                    if window.display_zoom_roi != (20.0, 100.0, 20.0, 100.0):
+                        return "Right double-click unexpectedly reset display zoom"
+                    _fire_mouse(window.canvas_display, "button_press_event", window.ax_display, 60, 60, button=1, dblclick=True)
+                    if window.display_zoom_roi is not None:
+                        return f"Left double-click did not reset display_zoom_roi: {window.display_zoom_roi}"
+                    return None
+
+                def _mouse_tab1_reg_roi():
+                    window.tabs.setCurrentIndex(1)
+                    window.canvas_reg_original.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    _fire_mouse(window.canvas_reg_original, "button_press_event", window.ax_reg_original, 20, 20, button=1)
+                    _fire_mouse(window.canvas_reg_original, "motion_notify_event", window.ax_reg_original, 100, 100, button=1)
+                    if window.reg_roi_rect is None:
+                        return "reg_roi_rect preview missing during drag"
+                    _fire_mouse(window.canvas_reg_original, "button_release_event", window.ax_reg_original, 100, 100, button=1)
+                    if window.registration_roi != (20, 100, 20, 100):
+                        return f"Expected registration_roi (20,100,20,100), got {window.registration_roi}"
+                    _fire_mouse(window.canvas_reg_original, "button_press_event", window.ax_reg_original, 25, 25, button=1)
+                    _fire_mouse(window.canvas_reg_original, "motion_notify_event", window.ax_reg_original, 80, 80, button=1)
+                    _fire_mouse(window.canvas_reg_original, "button_release_event", None, None, None, button=1)
+                    if window.reg_roi_rect is not None or window.reg_roi_start is not None:
+                        return "Out-of-axes release left stale registration ROI preview"
+                    return None
+
+                def _mouse_tab4_tracking_zoom():
+                    window.tabs.setCurrentIndex(4)
+                    window.canvas_tracking.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    _drag_selector(window.canvas_tracking, window.ax_tracking, 20, 20, 100, 100)
+                    if window.tracking_zoom_roi != (20.0, 100.0, 20.0, 100.0):
+                        return f"Expected tracking_zoom_roi (20,100,20,100), got {window.tracking_zoom_roi}"
+                    _fire_mouse(window.canvas_tracking, "button_press_event", window.ax_tracking, 60, 60, button=3, dblclick=True)
+                    if window.tracking_zoom_roi != (20.0, 100.0, 20.0, 100.0):
+                        return "Right double-click unexpectedly reset tracking zoom"
+                    _fire_mouse(window.canvas_tracking, "button_press_event", window.ax_tracking, 60, 60, button=1, dblclick=True)
+                    if window.tracking_zoom_roi is not None:
+                        return f"Left double-click did not reset tracking_zoom_roi: {window.tracking_zoom_roi}"
+                    return None
+
+                def _mouse_tab9_coloc_hover():
+                    window.tabs.setCurrentIndex(9)
+                    _switch_subtab(window.coloc_subtabs, 0, app)
+                    window.canvas_colocalization.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    if not window.figure_colocalization.axes or not window.figure_colocalization.axes[0].images:
+                        return "Colocalization visual canvas has no plotted image"
+                    ax_c = window.figure_colocalization.axes[0]
+                    arr = np.asarray(ax_c.images[0].get_array())
+                    nz_mask = (np.nanmax(arr, axis=-1) > 0) if arr.ndim == 3 else (arr > 0)
+                    ys_nz, xs_nz = np.where(nz_mask)
+                    if len(xs_nz) == 0:
+                        return "Colocalization visual image has no non-zero pixels"
+                    _fire_mouse(window.canvas_colocalization, "motion_notify_event", ax_c, float(xs_nz[0]), float(ys_nz[0]), button=None)
+                    if getattr(window, "ax_inset", None) is None:
+                        return "Hover motion_notify_event did not create ax_inset zoom box"
+                    window.canvas_colocalization.callbacks.process(
+                        "figure_leave_event", LocationEvent("figure_leave_event", window.canvas_colocalization, 0, 0)
+                    )
+                    if getattr(window, "ax_inset", None) is not None or getattr(window, "rect_zoom", None) is not None:
+                        return "figure_leave_event did not clear ax_inset/rect_zoom"
+                    return None
+
+                def _mouse_tab9_dist_zoom():
+                    window.tabs.setCurrentIndex(9)
+                    _switch_subtab(window.coloc_subtabs, 2, app)
+                    window.canvas_dist_coloc.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    _drag_selector(window.canvas_dist_coloc, window.ax_dist_coloc, 20, 20, 100, 100)
+                    if window.dist_coloc_zoom_roi != (20.0, 100.0, 20.0, 100.0):
+                        return f"Expected dist_coloc_zoom_roi (20,100,20,100), got {window.dist_coloc_zoom_roi}"
+                    _fire_mouse(window.canvas_dist_coloc, "button_press_event", window.ax_dist_coloc, 60, 60, button=1, dblclick=True)
+                    if window.dist_coloc_zoom_roi is not None:
+                        return f"Left double-click did not reset dist_coloc_zoom_roi: {window.dist_coloc_zoom_roi}"
+                    return None
+
+                def _mouse_tab10_vis_zoom():
+                    window.tabs.setCurrentIndex(10)
+                    window.canvas_tracking_vis.draw()
+                    _pump_events(app, iterations=2, sleep_s=0.01)
+                    _drag_selector(window.canvas_tracking_vis, window.ax_tracking_vis_main, 20, 20, 100, 100)
+                    if window.tracking_vis_zoom_roi is None:
+                        return "Visualization drag did not set tracking_vis_zoom_roi"
+                    roi_vis = window.tracking_vis_zoom_roi
+                    axes_3d = [a for a in window.figure_tracking_vis.axes if getattr(a, "name", "") == "3d"]
+                    if axes_3d:
+                        _fire_mouse(window.canvas_tracking_vis, "button_press_event", axes_3d[0], 0.5, 0.5, button=1, dblclick=True)
+                        if window.tracking_vis_zoom_roi != roi_vis:
+                            return "3D subplot double-click unexpectedly reset main visualization zoom"
+                    _fire_mouse(window.canvas_tracking_vis, "button_press_event", window.ax_tracking_vis_main, 60, 60, button=1, dblclick=True)
+                    if window.tracking_vis_zoom_roi is not None:
+                        return f"Left double-click did not reset tracking_vis_zoom_roi: {window.tracking_vis_zoom_roi}"
+                    return None
+
+                _record_mouse("tab0.display_drag_zoom_and_dblclick_reset", 0, _mouse_tab0_zoom)
+                _record_mouse("tab1.registration_roi_drag", 1, _mouse_tab1_reg_roi)
+                _record_mouse("tab4.tracking_drag_zoom_and_dblclick_reset", 4, _mouse_tab4_tracking_zoom)
+                _record_mouse("tab9.coloc_visual_hover_zoom", 9, _mouse_tab9_coloc_hover)
+                _record_mouse("tab9.coloc_distance_drag_zoom_and_dblclick_reset", 9, _mouse_tab9_dist_zoom)
+                _record_mouse("tab10.visualization_drag_zoom_and_dblclick_reset", 10, _mouse_tab10_vis_zoom)
 
                 # ==========================================================
                 # PHASE B: GUI Quality & Full 12-Tab Screenshots (Dark/Light)
@@ -1342,6 +1725,8 @@ def run_e2e_verification(
 
     buttons_failed = sum(1 for r in button_results if not r["ok"])
     buttons_skipped = sum(1 for r in button_results if r.get("skipped"))
+    mouse_passed = sum(1 for r in mouse_results if r["ok"])
+    mouse_failed = sum(1 for r in mouse_results if not r["ok"])
     payload = {
         "ok": len(errors) == 0,
         "synthetic_fixture": True,
@@ -1357,6 +1742,11 @@ def run_e2e_verification(
             "buttons_skipped": buttons_skipped,
             "buttons_failed": buttons_failed,
             "results": button_results,
+        },
+        "mouse_audit": {
+            "passed": mouse_passed,
+            "failed": mouse_failed,
+            "results": mouse_results,
         },
         "synthetic_2cell": synthetic_metrics,
         "gui_quality": gui_quality,
@@ -1378,6 +1768,8 @@ def run_e2e_verification(
                 "buttons_passed": payload["button_audit"]["buttons_passed"],
                 "buttons_skipped": buttons_skipped,
                 "buttons_failed": buttons_failed,
+                "mouse_passed": mouse_passed,
+                "mouse_failed": mouse_failed,
                 "zero_size_widgets_total": gui_quality.get("zero_size_widgets_total"),
                 "figs_after_close": teardown_info.get("figs_after_close"),
                 "report_path": str(report_path),

@@ -15,8 +15,13 @@ Authors: Luis U. Aguilera
 import getpass
 import html
 import json
+import atexit
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
+import multiprocessing
+import threading
 
 from joblib import Parallel, delayed, cpu_count
 import os
@@ -27,6 +32,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 import weakref
 
 import sys
@@ -36,7 +42,6 @@ import pandas as pd
 import numpy as np
 
 import tifffile
-import seaborn as sns
 import cv2
 try:
     from IPython import get_ipython
@@ -69,18 +74,100 @@ from scipy.signal import find_peaks
 
 ### Big FISH imports
 import bigfish.stack as stack
-import bigfish.plot as plot
 import bigfish.detection as detection
-###  Cellpose imports
+### Lazy optional/heavy loaders (keeps tracking worker subprocesses fast and lightweight)
 import contextlib, io
-_f = io.StringIO()
-with contextlib.redirect_stdout(_f), contextlib.redirect_stderr(_f):
-    from cellpose import models, denoise
 
-# Suppress Cellpose verbose logging (only show warnings and errors)
-logging.getLogger('cellpose').setLevel(logging.WARNING)
-logging.getLogger('cellpose.core').setLevel(logging.WARNING)
-logging.getLogger('cellpose.models').setLevel(logging.WARNING)
+
+def _get_torch():
+    g = globals()
+    if "torch" not in g:
+        import torch as _torch
+        g["torch"] = _torch
+    return g["torch"]
+
+
+def _get_cellpose_modules():
+    g = globals()
+    if "models" not in g or "denoise" not in g:
+        _f = io.StringIO()
+        with contextlib.redirect_stdout(_f), contextlib.redirect_stderr(_f):
+            from cellpose import models as _cp_models, denoise as _cp_denoise
+        logging.getLogger('cellpose').setLevel(logging.WARNING)
+        logging.getLogger('cellpose.core').setLevel(logging.WARNING)
+        logging.getLogger('cellpose.models').setLevel(logging.WARNING)
+        g.setdefault("models", _cp_models)
+        g.setdefault("denoise", _cp_denoise)
+    return g["models"], g["denoise"]
+
+
+def _get_seaborn():
+    g = globals()
+    if "sns" not in g:
+        import seaborn as _sns
+        g["sns"] = _sns
+    return g["sns"]
+
+
+def _get_bigfish_plot():
+    g = globals()
+    if "plot" not in g:
+        import bigfish.plot as _bf_plot
+        g["plot"] = _bf_plot
+    return g["plot"]
+
+
+def _get_bioimage():
+    g = globals()
+    if "BioImage" not in g:
+        from bioio import BioImage as _BioImage
+        g["BioImage"] = _BioImage
+    return g["BioImage"]
+
+
+def _get_lif_file():
+    g = globals()
+    if "LifFile" not in g:
+        from readlif.reader import LifFile as _LifFile
+        g["LifFile"] = _LifFile
+    return g["LifFile"]
+
+
+def _get_aicspylibczi():
+    g = globals()
+    if "aicspylibczi" not in g:
+        import aicspylibczi as _aicspylibczi
+        g["aicspylibczi"] = _aicspylibczi
+    return g["aicspylibczi"]
+
+
+def _get_stackreg():
+    g = globals()
+    if "StackReg" not in g:
+        from pystackreg import StackReg as _StackReg
+        g["StackReg"] = _StackReg
+    return g["StackReg"]
+
+
+def __getattr__(name):
+    if name in ("models", "denoise"):
+        _get_cellpose_modules()
+        return globals()[name]
+    if name == "torch":
+        return _get_torch()
+    if name == "sns":
+        return _get_seaborn()
+    if name == "plot":
+        return _get_bigfish_plot()
+    if name == "BioImage":
+        return _get_bioimage()
+    if name == "LifFile":
+        return _get_lif_file()
+    if name == "aicspylibczi":
+        return _get_aicspylibczi()
+    if name == "StackReg":
+        return _get_stackreg()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 ### Matplotlib imports
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -88,14 +175,7 @@ from matplotlib_scalebar.scalebar import ScaleBar
 
 from matplotlib.figure import Figure
 from matplotlib.colors import LinearSegmentedColormap
-### Lif file imports
-from readlif.reader import LifFile
-from bioio import BioImage
-import aicspylibczi
-### Registration imports
-from pystackreg import StackReg
 import xml.etree.ElementTree as ET
-import torch
 from microlive.utils.device import is_gpu_available, is_mps_available
 from microlive.utils.runtime import is_frozen_bundle
         
@@ -107,13 +187,18 @@ class PatchMPSFloat64:
     to force float32 instead of float64 (which is not supported).
     """
     def __init__(self):
-        self.original_zeros = torch.zeros
         self.is_mps = is_mps_available()
+        self._torch = None
+        self.original_zeros = None
+        if self.is_mps:
+            self._torch = _get_torch()
+            self.original_zeros = self._torch.zeros
 
     def __enter__(self):
         if not self.is_mps:
             return
-        
+        torch_mod = self._torch
+
         def patched_zeros(*args, **kwargs):
             # Check if device is MPS (either string or torch.device)
             device = kwargs.get('device', None)
@@ -121,23 +206,23 @@ class PatchMPSFloat64:
             if device is not None:
                 if isinstance(device, str) and 'mps' in device:
                     is_target_device = True
-                elif isinstance(device, torch.device) and device.type == 'mps':
+                elif isinstance(device, torch_mod.device) and device.type == 'mps':
                     is_target_device = True
             
             # Check if dtype is float64/double
             dtype = kwargs.get('dtype', None)
-            is_target_dtype = (dtype == torch.float64 or dtype == torch.double)
+            is_target_dtype = (dtype == torch_mod.float64 or dtype == torch_mod.double)
 
             if is_target_device and is_target_dtype:
-                kwargs['dtype'] = torch.float32
+                kwargs['dtype'] = torch_mod.float32
             
             return self.original_zeros(*args, **kwargs)
         
-        torch.zeros = patched_zeros
+        torch_mod.zeros = patched_zeros
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.is_mps:
-            torch.zeros = self.original_zeros
+        if self.is_mps and self._torch is not None:
+            self._torch.zeros = self.original_zeros
 
 
 warnings.filterwarnings('ignore', category=FutureWarning)
@@ -335,7 +420,7 @@ class _BioImageSceneReader:
         self.save_png = save_png
         self.format = format
         self.lazy = lazy
-        self._aics = BioImage(str(self.path))
+        self._aics = _get_bioimage()(str(self.path))
 
     def get_scene_pixel_sizes_um(self, image_index=None):
         """Return the active scene's ``(XY, Z)`` pixel sizes in microns.
@@ -473,7 +558,7 @@ class ReadLif(_BioImageSceneReader):
         # attempt to open LIF metadata
         xml_root = None
         try:
-            lif_image = LifFile(self.path)
+            lif_image = _get_lif_file()(self.path)
             read_meta = True
         except Exception as e:
             read_meta = False
@@ -598,7 +683,7 @@ class ReadLif(_BioImageSceneReader):
             root = _xml_root
         else:
             try:
-                lif  = LifFile(self.path)
+                lif  = _get_lif_file()(self.path)
                 root = ET.fromstring(lif.xml_header)
             except Exception:
                 return [], [], []
@@ -942,7 +1027,7 @@ class ReadCzi(_BioImageSceneReader):
 
             # --- Layer 2: check for H dimension via aicspylibczi ---
             try:
-                czi = aicspylibczi.CziFile(str(self.path))
+                czi = _get_aicspylibczi().CziFile(str(self.path))
                 dims = czi.get_dims_shape()
                 if dims and 'H' in dims[0]:
                     h_range = dims[0]['H']
@@ -997,7 +1082,7 @@ class ReadCzi(_BioImageSceneReader):
             return image_array
 
         try:
-            czi = aicspylibczi.CziFile(str(self.path))
+            czi = _get_aicspylibczi().CziFile(str(self.path))
             dims = czi.get_dims_shape()[0]
 
             num_phases = apotome['num_phases']
@@ -1792,10 +1877,10 @@ class Registration:
     """
     
     MODES = {
-        'TRANSLATION': StackReg.TRANSLATION,
-        'RIGID_BODY': StackReg.RIGID_BODY,
-        'SCALED_ROTATION': StackReg.SCALED_ROTATION,
-        'AFFINE': StackReg.AFFINE
+        'TRANSLATION': 'TRANSLATION',
+        'RIGID_BODY': 'RIGID_BODY',
+        'SCALED_ROTATION': 'SCALED_ROTATION',
+        'AFFINE': 'AFFINE',
     }
     
     def __init__(self, image, roi_bounds, reference_channel=0,
@@ -1814,7 +1899,7 @@ class Registration:
         if mode not in self.MODES:
             raise ValueError(f"Invalid mode '{mode}'. Choose from: {list(self.MODES.keys())}")
         self.mode = mode
-        self.stackreg_mode = self.MODES[mode]
+        self.stackreg_mode = getattr(_get_stackreg(), self.MODES[mode])
         
         self.registered_image = None
         
@@ -1869,7 +1954,7 @@ class Registration:
         # This is computed ONCE and applied to all slices
         stack_TYX = np.max(cropped_image[:, :, :, :, self.reference_channel], axis=1)
         
-        sr = StackReg(self.stackreg_mode)
+        sr = _get_stackreg()(self.stackreg_mode)
         # Compute transformation matrices
         tmats = sr.register_stack(stack_TYX.astype(np.float64), reference='first')
         
@@ -2157,6 +2242,7 @@ class Photobleaching:
                 ax.legend()
             plt.tight_layout()
             plt.show()
+            plt.close(fig)
         return params
 
     def apply_photobleaching_correction(self):
@@ -2573,21 +2659,22 @@ class Cellpose():
         os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
         use_gpu = is_gpu_available()
         # Initialize Cellpose model
+        cp_models, cp_denoise = _get_cellpose_modules()
         def _build_cellpose_model(gpu_flag):
             if self.pretrained_model is None:
                 if self.model_type == 'cyto3':
-                    loaded_model = denoise.CellposeDenoiseModel(
+                    loaded_model = cp_denoise.CellposeDenoiseModel(
                         gpu=gpu_flag, model_type="cyto3", restore_type="denoise_cyto3"
                     )
                     logging.debug('Cellpose: Model cyto3 (with denoise_cyto3) loaded')
                     return loaded_model
                 if self.model_type == 'cyto3_no_denoise':
-                    loaded_model = models.CellposeModel(
+                    loaded_model = cp_models.CellposeModel(
                         gpu=gpu_flag, model_type="cyto3"
                     )
                     logging.debug('Cellpose: Model cyto3 (no denoise) loaded')
                     return loaded_model
-                return models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto', 'cyto2', or 'nuclei'
+                return cp_models.Cellpose(gpu=gpu_flag, model_type=self.model_type)  # model_type = 'cyto', 'cyto2', or 'nuclei'
             pretrained = (
                 os.fspath(Path(self.pretrained_model).expanduser())
                 if isinstance(self.pretrained_model, os.PathLike)
@@ -2597,7 +2684,7 @@ class Cellpose():
                     else self.pretrained_model
                 )
             )
-            return models.CellposeModel(gpu=gpu_flag, pretrained_model=pretrained)
+            return cp_models.CellposeModel(gpu=gpu_flag, pretrained_model=pretrained)
 
         model = _build_cellpose_model(use_gpu)
         try:
@@ -2621,7 +2708,7 @@ class Cellpose():
 
             def _eval_model(m, flow_threshold, diameter, min_size, resample=True):
                 eff_diam = None if (diameter is None or diameter <= 0) else diameter
-                if denoise is not None and isinstance(m, denoise.CellposeDenoiseModel):
+                if cp_denoise is not None and isinstance(m, cp_denoise.CellposeDenoiseModel):
                     # Cellpose 3.1.1.3 CellposeDenoiseModel.eval() omits max_size_fraction;
                     # run its denoiser and segmenter directly so max_size_fraction is honored.
                     img_restore = m.dn.eval(
@@ -2782,11 +2869,11 @@ class Cellpose():
             model = None
             if use_gpu:
                 try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    elif is_mps_available() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-                        torch.mps.empty_cache()
+                    torch_mod = _get_torch()
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                    elif is_mps_available() and hasattr(torch_mod, "mps") and hasattr(torch_mod.mps, "empty_cache"):
+                        torch_mod.mps.empty_cache()
                 except Exception:
                     pass
 
@@ -4819,10 +4906,11 @@ class BigFISH():
         ## PLOTTING
         # OPTIMIZATION: Only plot if explicitly requested
         if self.save_files == True:
+            bf_plot = _get_bigfish_plot()
             try:
                 if not(self.image_name is None):
                     path_output_elbow= str(self.image_name) +'__elbow_'+ '_ch_' + str(self.channels_spots) + '.png'
-                    plot.plot_elbow(rna, 
+                    bf_plot.plot_elbow(rna, 
                                     voxel_size=(self.voxel_size_z, self.voxel_size_yx,self.voxel_size_yx), 
                                     spot_radius= spot_radius_nm,
                                     path_output = path_output_elbow, show=bool(self.show_plot) )
@@ -4864,7 +4952,7 @@ class BigFISH():
                         # spots_to_plot are clusters where clusters_to_plot[3]< 2
                         spots_to_plot = clusters_and_spots_z[clusters_and_spots_z[:,3]<=1]
                         clusters_to_plot = clusters_and_spots_z[clusters_and_spots_z[:,3]>1]
-                        plot.plot_detection(image_2D, 
+                        bf_plot.plot_detection(image_2D, 
                                         spots=[spots_to_plot[:, :3], clusters_to_plot[:, :3]], 
                                         shape=["circle", "polygon"], 
                                         radius=[3, 6], 
@@ -6388,6 +6476,191 @@ class DataProcessing():
         return result_df
 
 
+# =============================================================================
+# Frozen-safe multi-process helpers for ParticleTracking
+# =============================================================================
+_TRACKING_SPAWN_POOL = None
+_TRACKING_SPAWN_POOL_WORKERS = 0
+_TRACKING_SPAWN_POOL_LOCK = threading.Lock()
+
+
+def _tracking_worker_init():
+    """Keep spawned tracking workers headless and avoid BLAS thread oversubscription."""
+    os.environ["MPLBACKEND"] = "Agg"
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+
+
+def _tracking_probe_pid(task):
+    """Top-level picklable probe returning the executing worker process ID."""
+    if isinstance(task, (int, float)) and task > 0:
+        time.sleep(float(task))
+    return os.getpid()
+
+
+def _shutdown_tracking_pool():
+    """Shut down the cached tracking spawn pool cleanly on process exit."""
+    global _TRACKING_SPAWN_POOL, _TRACKING_SPAWN_POOL_WORKERS
+    with _TRACKING_SPAWN_POOL_LOCK:
+        pool = _TRACKING_SPAWN_POOL
+        _TRACKING_SPAWN_POOL = None
+        _TRACKING_SPAWN_POOL_WORKERS = 0
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_tracking_pool)
+
+
+def _resolve_worker_count(n_jobs, n_tasks):
+    """Resolve joblib-style n_jobs against total CPU count and task count."""
+    total_cpus = max(1, cpu_count() or 1)
+    if n_jobs is None:
+        resolved = total_cpus
+    else:
+        n_jobs_int = int(n_jobs)
+        if n_jobs_int == -1:
+            resolved = total_cpus
+        elif n_jobs_int < -1:
+            resolved = max(1, total_cpus + 1 + n_jobs_int)
+        else:
+            resolved = max(1, n_jobs_int)
+    return max(1, min(resolved, max(1, int(n_tasks))))
+
+
+def _get_tracking_spawn_pool(n_workers):
+    """Return a reusable spawn ProcessPoolExecutor for frozen-bundle tracking."""
+    global _TRACKING_SPAWN_POOL, _TRACKING_SPAWN_POOL_WORKERS
+    with _TRACKING_SPAWN_POOL_LOCK:
+        if _TRACKING_SPAWN_POOL is None or n_workers > _TRACKING_SPAWN_POOL_WORKERS:
+            old_pool = _TRACKING_SPAWN_POOL
+            _TRACKING_SPAWN_POOL = ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_tracking_worker_init,
+            )
+            _TRACKING_SPAWN_POOL_WORKERS = n_workers
+            if old_pool is not None:
+                try:
+                    old_pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+        return _TRACKING_SPAWN_POOL
+
+
+def _reset_tracking_spawn_pool():
+    """Discard a broken spawn pool so the next call creates a fresh one."""
+    global _TRACKING_SPAWN_POOL, _TRACKING_SPAWN_POOL_WORKERS
+    with _TRACKING_SPAWN_POOL_LOCK:
+        old_pool = _TRACKING_SPAWN_POOL
+        _TRACKING_SPAWN_POOL = None
+        _TRACKING_SPAWN_POOL_WORKERS = 0
+    if old_pool is not None:
+        try:
+            old_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+def _run_tracking_parallel(worker_fn, tasks, n_jobs, force_spawn_pool=False):
+    """Run per-frame tracking tasks across CPU cores (frozen-safe on macOS/Windows).
+
+    In PyInstaller frozen bundles (or when ``force_spawn_pool=True``), uses a
+    cached stdlib ``ProcessPoolExecutor`` with ``spawn`` context so PyInstaller's
+    ``multiprocessing.freeze_support()`` dispatches ``--multiprocessing-fork key=value``
+    cleanly without spawning duplicate GUI windows. In standard Python/Jupyter
+    sessions, uses joblib's default ``loky`` multiprocessing backend.
+    """
+    n_tasks = len(tasks)
+    if n_tasks == 0:
+        return []
+    n_workers = _resolve_worker_count(n_jobs, n_tasks)
+    if n_workers <= 1 or n_tasks <= 1 or multiprocessing.current_process().daemon:
+        return [worker_fn(task) for task in tasks]
+    if force_spawn_pool or is_frozen_bundle():
+        if not force_spawn_pool and n_tasks < 4 and _TRACKING_SPAWN_POOL is None:
+            return [worker_fn(task) for task in tasks]
+        pool_workers = _resolve_worker_count(n_jobs, max(n_tasks, cpu_count() or 1))
+        chunksize = max(1, n_tasks // (n_workers * 4))
+        for attempt in range(2):
+            pool = _get_tracking_spawn_pool(pool_workers)
+            try:
+                return list(pool.map(worker_fn, tasks, chunksize=chunksize))
+            except BrokenProcessPool:
+                _reset_tracking_spawn_pool()
+                if attempt == 1:
+                    raise
+    return Parallel(n_jobs=n_workers, batch_size=1)(
+        delayed(worker_fn)(task) for task in tasks
+    )
+
+
+def _track_random_frame_worker(task):
+    """Top-level picklable worker for ParticleTracking random-control frames."""
+    t, clusters_array, image_frame, mask_t, mask_nuc_t, mask_cyto_t, cfg = task
+    dp = DataProcessing(
+        clusters_and_spots=clusters_array,
+        image=image_frame,
+        masks_complete_cells=mask_t,
+        masks_nuclei=mask_nuc_t,
+        masks_cytosol_no_nuclei=mask_cyto_t,
+        channels_cytosol=cfg['channels_cytosol'],
+        channels_nucleus=cfg['channels_nucleus'],
+        yx_spot_size_in_px=cfg['yx_spot_size_in_px'],
+        spot_type=cfg['spot_type'],
+        dataframe=None,
+        reset_cell_counter=True,
+        image_counter=0,
+        number_color_channels=cfg['number_color_channels'],
+        use_maximum_projection=cfg['use_maximum_projection'],
+        use_fixed_size_for_intensity_calculation=cfg['use_fixed_size_for_intensity_calculation'],
+        fast_gaussian_fit=cfg['fast_gaussian_fit'],
+        snr_method=cfg['snr_method'],
+    )
+    df_processed = dp.get_dataframe()
+    df_processed['frame'] = t
+    return df_processed
+
+
+def _track_spot_frame_worker(task):
+    """Top-level picklable worker for ParticleTracking per-frame spot detection."""
+    i, image_frame, mask_frame, mask_nuc_frame, mask_cyto_no_nuc_frame, cfg = task
+    if cfg.get('verbose') and mask_frame is not None:
+        unique_ids = np.unique(mask_frame)
+        n_cells = len(unique_ids[unique_ids > 0])
+        print(f"[Frame {i:03d}] Complete Cell Mask: {n_cells} cells, IDs={unique_ids[unique_ids > 0]}, Shape={mask_frame.shape}")
+
+    dataframe, _, _ = SpotDetection(
+        image_frame,
+        channels_spots=cfg['channels_spots'],
+        channels_cytosol=cfg['channels_cytosol'],
+        channels_nucleus=cfg['channels_nucleus'],
+        masks_complete_cells=mask_frame,
+        masks_nuclei=mask_nuc_frame,
+        masks_cytosol_no_nuclei=mask_cyto_no_nuc_frame,
+        list_voxels=cfg['list_voxels'],
+        show_plot=False,
+        save_files=False,
+        cluster_radius_nm=cfg['cluster_radius_nm'],
+        threshold_for_spot_detection=cfg['threshold_for_spot_detection'],
+        yx_spot_size_in_px=cfg['yx_spot_size_in_px'],
+        z_spot_size_in_px=cfg['z_spot_size_in_px'],
+        use_trackpy=cfg['use_trackpy'],
+        use_maximum_projection=cfg['use_maximum_projection'],
+        use_fixed_size_for_intensity_calculation=cfg['use_fixed_size_for_intensity_calculation'],
+        fast_gaussian_fit=cfg['fast_gaussian_fit'],
+        snr_method=cfg['snr_method'],
+        reference_threshold=cfg['reference_threshold'],
+    ).get_dataframe()
+    dataframe['frame'] = i
+    return dataframe
+
+
 class ParticleTracking:
     """Multi-frame spot detection and particle linking for time-lapse imaging.
     
@@ -6779,46 +7052,38 @@ class ParticleTracking:
             else:
                 image_proj = self.image
 
-            # Process each frame in parallel.
-            def process_frame(t):
-                df_frame = df_random[df_random['frame'] == t].copy()
-                # Pass 5th column (spot_id) so DataProcessing preserves exact control identity
-                clusters_array = df_frame[['z', 'y', 'x', 'cluster_size', 'spot_id']].to_numpy(dtype=float)
-                
-                # Correctly slice masks for frame t from TYX arrays
-                mask_t = self.masks_tyx[t] if self.masks_tyx is not None else None
-                mask_nuc_t = self.masks_nuclei_tyx[t] if self.masks_nuclei_tyx is not None else None
-                mask_cyto_t = self.masks_cytosol_no_nuclei_tyx[t] if self.masks_cytosol_no_nuclei_tyx is not None else None
-
-                dp = DataProcessing(
-                    clusters_and_spots=clusters_array,
-                    image=image_proj[t],      # t-th frame; shape [Y, X, C]
-                    masks_complete_cells=mask_t,
-                    masks_nuclei=mask_nuc_t,
-                    masks_cytosol_no_nuclei=mask_cyto_t,
-                    channels_cytosol=self.channels_cytosol,
-                    channels_nucleus=self.channels_nucleus,
-                    yx_spot_size_in_px=self.yx_spot_size_in_px,
-                    spot_type=self.channels_spots[0],  # Use actual channel number
-                    dataframe=None,
-                    reset_cell_counter=True,
-                    image_counter=0,
-                    number_color_channels=self.number_color_channels,
-                    use_maximum_projection=self.use_maximum_projection,
-                    use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
-                    fast_gaussian_fit=self.fast_gaussian_fit,
-                    snr_method=self.snr_method
+            # Process each frame in parallel (frozen-safe multiprocessing).
+            random_cfg = {
+                'channels_cytosol': self.channels_cytosol,
+                'channels_nucleus': self.channels_nucleus,
+                'yx_spot_size_in_px': self.yx_spot_size_in_px,
+                'spot_type': self.channels_spots[0],
+                'number_color_channels': self.number_color_channels,
+                'use_maximum_projection': self.use_maximum_projection,
+                'use_fixed_size_for_intensity_calculation': self.use_fixed_size_for_intensity_calculation,
+                'fast_gaussian_fit': self.fast_gaussian_fit,
+                'snr_method': self.snr_method,
+            }
+            empty_clusters = np.empty((0, 5), dtype=float)
+            grouped_random = {
+                int(f_idx): grp[['z', 'y', 'x', 'cluster_size', 'spot_id']].to_numpy(dtype=float)
+                for f_idx, grp in df_random.groupby('frame', sort=False)
+            } if not df_random.empty else {}
+            random_tasks = [
+                (
+                    t,
+                    grouped_random.get(t, empty_clusters),
+                    image_proj[t],
+                    self.masks_tyx[t] if self.masks_tyx is not None else None,
+                    self.masks_nuclei_tyx[t] if self.masks_nuclei_tyx is not None else None,
+                    self.masks_cytosol_no_nuclei_tyx[t] if self.masks_cytosol_no_nuclei_tyx is not None else None,
+                    random_cfg,
                 )
-                df_processed = dp.get_dataframe()
-                df_processed['frame'] = t
-                return df_processed
-
-            if self.NUMBER_OF_CORES <= 1 or T <= 1:
-                processed_frames = [process_frame(t) for t in range(T)]
-            else:
-                processed_frames = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
-                    delayed(process_frame)(t) for t in range(T)
-                )
+                for t in range(T)
+            ]
+            processed_frames = _run_tracking_parallel(
+                _track_random_frame_worker, random_tasks, self.NUMBER_OF_CORES
+            )
             # Filter out None results and check for empty list
             processed_frames = [df for df in processed_frames if df is not None and len(df) > 0]
             if not processed_frames:
@@ -6881,49 +7146,42 @@ class ParticleTracking:
                 if self.verbose:
                     print(f"[ParticleTracking] Fixed threshold mode: reference_threshold={reference_threshold}")
 
-            def process_time_point(i):
-                # Get per-frame masks from TYX arrays
-                mask_frame = self.masks_tyx[i] if self.masks_tyx is not None else None
-                mask_nuc_frame = self.masks_nuclei_tyx[i] if self.masks_nuclei_tyx is not None else None
-                mask_cyto_no_nuc_frame = self.masks_cytosol_no_nuclei_tyx[i] if self.masks_cytosol_no_nuclei_tyx is not None else None
-
-                # Diagnostic logging for frame-specific masks
-                if self.verbose and mask_frame is not None:
-                    unique_ids = np.unique(mask_frame)
-                    n_cells = len(unique_ids[unique_ids > 0])  # Exclude background (0)
-                    print(f"[Frame {i:03d}] Complete Cell Mask: {n_cells} cells, IDs={unique_ids[unique_ids > 0]}, Shape={mask_frame.shape}")
-
-                dataframe, _, _ = SpotDetection(
-                    self.image[i],
-                    channels_spots=self.channels_spots,
-                    channels_cytosol=self.channels_cytosol,
-                    channels_nucleus=self.channels_nucleus,
-                    masks_complete_cells=mask_frame,
-                    masks_nuclei=mask_nuc_frame,
-                    masks_cytosol_no_nuclei=mask_cyto_no_nuc_frame,
-                    list_voxels=self.list_voxels,
-                    show_plot=False,
-                    save_files=False,
-                    cluster_radius_nm=self.cluster_radius_nm,
-                    threshold_for_spot_detection=self.threshold_for_spot_detection,
-                    yx_spot_size_in_px=self.yx_spot_size_in_px,
-                    z_spot_size_in_px=self.z_spot_size_in_px,
-                    use_trackpy=self.use_trackpy,
-                    use_maximum_projection=self.use_maximum_projection,
-                    use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
-                    fast_gaussian_fit=self.fast_gaussian_fit,
-                    snr_method=self.snr_method,
-                    reference_threshold=reference_threshold,
-                ).get_dataframe()
-                dataframe['frame'] = i
-                return dataframe
-
-            if self.NUMBER_OF_CORES <= 1 or self.number_time_points <= 1:
-                dataframes = [process_time_point(i) for i in range(self.number_time_points)]
-            else:
-                dataframes = Parallel(n_jobs=self.NUMBER_OF_CORES, prefer="threads")(
-                    delayed(process_time_point)(i) for i in range(self.number_time_points)
+            spot_cfg = {
+                'channels_spots': self.channels_spots,
+                'channels_cytosol': self.channels_cytosol,
+                'channels_nucleus': self.channels_nucleus,
+                'list_voxels': self.list_voxels,
+                'cluster_radius_nm': self.cluster_radius_nm,
+                'threshold_for_spot_detection': self.threshold_for_spot_detection,
+                'yx_spot_size_in_px': self.yx_spot_size_in_px,
+                'z_spot_size_in_px': self.z_spot_size_in_px,
+                'use_trackpy': self.use_trackpy,
+                'use_maximum_projection': self.use_maximum_projection,
+                'use_fixed_size_for_intensity_calculation': self.use_fixed_size_for_intensity_calculation,
+                'fast_gaussian_fit': self.fast_gaussian_fit,
+                'snr_method': self.snr_method,
+                'reference_threshold': reference_threshold,
+                'verbose': self.verbose,
+            }
+            image_for_spot_tasks = (
+                np.max(self.image, axis=1, keepdims=True)
+                if self.use_maximum_projection and self.image.shape[1] > 1
+                else self.image
+            )
+            spot_tasks = [
+                (
+                    i,
+                    image_for_spot_tasks[i],
+                    self.masks_tyx[i] if self.masks_tyx is not None else None,
+                    self.masks_nuclei_tyx[i] if self.masks_nuclei_tyx is not None else None,
+                    self.masks_cytosol_no_nuclei_tyx[i] if self.masks_cytosol_no_nuclei_tyx is not None else None,
+                    spot_cfg,
                 )
+                for i in range(self.number_time_points)
+            ]
+            dataframes = _run_tracking_parallel(
+                _track_spot_frame_worker, spot_tasks, self.NUMBER_OF_CORES
+            )
             df_all = pd.concat(dataframes, ignore_index=True)
             df_all['time'] = df_all['frame'] * self.step_size_in_sec
             
@@ -9773,6 +10031,7 @@ class Utilities():
                 ax.text(x, y, f"{snr:.2f}", color='yellow', fontsize=8)
             plt.title("Detected Blobs")
             plt.show()
+            plt.close(fig)
         
         return detected_spot, max_snr
 
@@ -11525,10 +11784,11 @@ class Plots:
             if remove_outliers ==True:
                 pixels_intensity = np.clip(pixels_intensity, 0, np.percentile(pixels_intensity, maximum_percentile))
             list_median_intensity.append(np.median(pixels_intensity))
+            sns_mod = _get_seaborn()
             if single_color is not None:
-                sns.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=single_color)
+                sns_mod.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=single_color)
             else:
-                sns.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=list_colors[c % len(list_colors)])
+                sns_mod.histplot(pixels_intensity.ravel(), bins=bins, ax=ax[c], color=list_colors[c % len(list_colors)])
             ax[c].set_facecolor('#f0f0f0')  # Light grey background
             ax[c].set_title(f"Channel {c}", fontsize=8)
             if remove_zeros ==True:

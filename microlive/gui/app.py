@@ -50,9 +50,7 @@ from PyQt5.QtGui import (
     QIcon,
     QImage,
     QKeySequence,
-    QPainter,
     QPixmap,
-    QColor,
     QGuiApplication,
 )
 from PyQt5.QtWidgets import (
@@ -66,6 +64,7 @@ from PyQt5.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -84,6 +83,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy, 
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -102,7 +102,7 @@ import matplotlib.patheffects as path_effects
 from matplotlib.widgets import RectangleSelector
 from matplotlib.backends.backend_qt5agg import (
     FigureCanvasQTAgg as FigureCanvas,
-    NavigationToolbar2QT as NavigationToolbar,)
+)
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
 
@@ -147,10 +147,7 @@ def _configure_windows_high_dpi_scaling():
 from microlive.gui.metadata import Metadata
 from microlive.gui.plots import Plots, _percentile_ylim_bounds
 from microlive.gui.styles import (
-    _AURORA_QSS_ICON_CACHE,
-    _aurora_font_size,
     _aurora_metric,
-    _ensure_aurora_qss_icons,
     build_aurora_palette,
     build_aurora_stylesheet,
     build_export_workspace_stylesheet,
@@ -453,6 +450,8 @@ class MicroLiveGUI(QMainWindow):
         self._is_exporting_video = False
         self._video_export_locked_contrast = None
         self._video_export_display_source = None
+        self.display_auto_stretch = True
+        self._fixed_display_contrast_cache = {}
         self.display_max_percentile = 99.95
         self.display_min_percentile = 0.1
         self.tracking_min_percentile = 0.05   # self.display_min_percentile
@@ -461,20 +460,20 @@ class MicroLiveGUI(QMainWindow):
         self.low_display_sigma = 0.15
         self.correlation_fit_type = 'linear'
         # Independent timers and state for each tab's playback
-        self.timer_display = QTimer()
+        self.timer_display = QTimer(self)
         self.timer_display.timeout.connect(self.next_frame_display)
         self.playing_display = False
         
         # Segmentation tab timer (handles Manual, Watershed, and Cellpose sub-tabs)
-        self.timer_segmentation = QTimer()
+        self.timer_segmentation = QTimer(self)
         self.timer_segmentation.timeout.connect(self.next_frame_segmentation)
         self.playing_segmentation = False
         
-        self.timer_tracking = QTimer()
+        self.timer_tracking = QTimer(self)
         self.timer_tracking.timeout.connect(self.next_frame_tracking)
         self.playing_tracking = False
         
-        self.timer_tracking_vis = QTimer()
+        self.timer_tracking_vis = QTimer(self)
         self.timer_tracking_vis.timeout.connect(self.next_frame_tracking_vis)
         self.playing_tracking_vis = False
         
@@ -663,10 +662,6 @@ class MicroLiveGUI(QMainWindow):
 
         if hasattr(self, "watershed_threshold_label"):
             self.watershed_threshold_label.setStyleSheet(f"color: {self._semantic_color('green')}; font-weight: bold; font-size: 14px;")
-        if hasattr(self, "max_proj_status_label"):
-            txt = self.max_proj_status_label.text()
-            role = "success" if "ON" in txt else "muted"
-            self.max_proj_status_label.setStyleSheet(f"color: {self._semantic_color(role)}; font-weight: 600;")
         if hasattr(self, "manual_status_label"):
             txt = self.manual_status_label.text()
             if "saved" in txt.lower() or "✓" in txt or "complete" in txt.lower():
@@ -750,15 +745,18 @@ class MicroLiveGUI(QMainWindow):
                 lbl.setStyleSheet(f"font-style: italic; color: {self._semantic_color('muted')};")
 
     def _format_time_interval(self, value, reference_interval=None):
-        """Format time interval for display, handling small values appropriately.
-        
+        """Format time interval or timestamp cleanly based on temporal resolution.
+
+        Integer-second intervals omit trailing decimals (e.g., ``10 s``, ``240 s``),
+        while sub-second or fractional intervals preserve appropriate precision
+        (e.g., ``0.5 s``, ``0.25 s``, ``5 ms``, ``500 µs``).
+
         Args:
             value: Time value in seconds.
             reference_interval: Optional. When provided, the unit (µs, ms, s)
-                is chosen based on this reference value instead of ``value``
-                itself. Use for timestamp overlays so that all frames share
-                the same unit (determined by the experiment's time interval).
-            
+                and decimal precision are chosen based on this reference value
+                instead of ``value`` itself so all frames share a consistent format.
+
         Returns:
             Formatted string with appropriate unit (µs, ms, or s).
         """
@@ -766,21 +764,34 @@ class MicroLiveGUI(QMainWindow):
             return "N/A"
         try:
             val = float(value)
-            # Use reference_interval to pick the unit when available;
-            # fall back to the value itself (original behaviour for metadata).
-            scale_ref = float(reference_interval) if reference_interval is not None else val
-            if scale_ref < 0.001:
-                # Sub-millisecond: show in microseconds
-                return f"{val * 1e6:.2f} µs"
-            elif scale_ref < 1:
-                # Millisecond range: show in ms
-                return f"{val * 1000:.2f} ms"
-            elif scale_ref < 10:
-                # 1-10 seconds: show with 2 decimals
-                return f"{val:.2f} s"
+            if not np.isfinite(val):
+                return "N/A"
+            if reference_interval is not None:
+                ref = float(reference_interval)
+                scale_ref = abs(ref) if np.isfinite(ref) else abs(val)
             else:
-                # 10+ seconds: show with 1 decimal
+                scale_ref = abs(val)
+            if scale_ref == 0.0:
+                return "0 s"
+            if scale_ref < 0.001:
+                us_val = val * 1e6
+                us_ref = scale_ref * 1e6
+                if abs(us_ref - round(us_ref)) < 1e-4 and abs(us_val - round(us_val)) < 1e-4:
+                    return f"{int(round(us_val))} µs"
+                return f"{us_val:.2f} µs"
+            if scale_ref < 0.01:
+                ms_val = val * 1e3
+                ms_ref = scale_ref * 1e3
+                if abs(ms_ref - round(ms_ref)) < 1e-4 and abs(ms_val - round(ms_val)) < 1e-4:
+                    return f"{int(round(ms_val))} ms"
+                if abs(ms_ref * 10 - round(ms_ref * 10)) < 1e-4 and abs(ms_val * 10 - round(ms_val * 10)) < 1e-4:
+                    return f"{ms_val:.1f} ms"
+                return f"{ms_val:.2f} ms"
+            if scale_ref >= 1.0 and abs(scale_ref - round(scale_ref)) < 1e-4 and abs(val - round(val)) < 1e-4:
+                return f"{int(round(val))} s"
+            if abs(scale_ref * 10 - round(scale_ref * 10)) < 1e-4 and abs(val * 10 - round(val * 10)) < 1e-4:
                 return f"{val:.1f} s"
+            return f"{val:.2f} s"
         except (TypeError, ValueError):
             return "N/A"
 
@@ -1298,6 +1309,7 @@ class MicroLiveGUI(QMainWindow):
             # Atomically install the new active movie.
             self.active_frame_range = new_range
             self.image_stack = self.source_image_stack[new_range.slice_for_source_stack()]
+            self._invalidate_fixed_display_contrast_cache()
             self._sync_active_frame_dimensions(new_range.count)
             self._sync_frame_range_widget_to_state()
             # Refresh visible panels once.
@@ -1689,6 +1701,82 @@ class MicroLiveGUI(QMainWindow):
             bounds[ch] = (vmin, vmax)
         return bounds
 
+    def _invalidate_fixed_display_contrast_cache(self):
+        """Clear cached movie-wide fixed display contrast bounds."""
+        cache = getattr(self, '_fixed_display_contrast_cache', None)
+        if cache is not None:
+            cache.clear()
+        else:
+            self._fixed_display_contrast_cache = {}
+
+    def _set_auto_stretch_state(self, enabled: bool):
+        """Update display_auto_stretch and sync both Import and Tracking toggle buttons."""
+        enabled = bool(enabled)
+        self.display_auto_stretch = enabled
+        for attr in ('auto_stretch_display_button', 'auto_stretch_tracking_button'):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                was_blocked = btn.blockSignals(True)
+                btn.setChecked(enabled)
+                btn.blockSignals(was_blocked)
+
+    def _on_auto_stretch_toggled(self, checked: bool):
+        """Handle Auto-Stretch toggle on Import or Tracking tab (visual-only)."""
+        self._set_auto_stretch_state(bool(checked))
+        if self.image_stack is not None:
+            self.plot_image()
+            self.plot_tracking()
+
+    def _get_fixed_display_contrast_bounds(
+        self,
+        image_stack,
+        channels,
+        z_val,
+        get_percentiles_fn,
+    ):
+        """Return cached movie-wide (vmin, vmax) bounds per channel for Auto-Stretch OFF."""
+        if image_stack is None or image_stack.ndim not in (4, 5):
+            return None
+        cache = getattr(self, '_fixed_display_contrast_cache', None)
+        if cache is None:
+            cache = {}
+            self._fixed_display_contrast_cache = cache
+        reg_gen = int(getattr(self, '_registration_generation', 0))
+        is_corr = bool(image_stack is getattr(self, 'corrected_image', None))
+        is_reg = bool(image_stack is getattr(self, 'registered_image', None))
+        bounds = {}
+        for ch in channels:
+            ch_i = int(ch)
+            min_p, max_p = get_percentiles_fn(ch_i)
+            key = (
+                id(image_stack),
+                image_stack.shape,
+                str(image_stack.dtype),
+                int(z_val),
+                ch_i,
+                round(float(min_p), 4),
+                round(float(max_p), 4),
+                reg_gen,
+                is_corr,
+                is_reg,
+            )
+            if key not in cache:
+                computed = self._compute_locked_video_contrast_bounds(
+                    image_stack,
+                    [ch_i],
+                    z_val,
+                    lambda _c, lo=min_p, hi=max_p: (lo, hi),
+                    zoom_roi=None,
+                    apply_active_mask=False,
+                )
+                if ch_i in computed:
+                    if len(cache) >= 64:
+                        cache.pop(next(iter(cache)))
+                    cache[key] = computed[ch_i]
+            if key in cache:
+                bounds[ch_i] = cache[key]
+        return bounds
+
     def _normalize_2d_slice_for_display(
         self,
         image_2d,
@@ -1697,12 +1785,23 @@ class MicroLiveGUI(QMainWindow):
         max_percentile=None,
         roi_bounds=None,
         dtype=np.float32,
+        fixed_bounds=None,
     ):
         """Normalize and Gaussian-smooth a 2D channel slice to [0, 1] in float32 for canvas display."""
         params = self._get_channel_display_params(channel_index)
         locked = getattr(self, '_video_export_locked_contrast', None)
         if locked is not None and channel_index in locked:
             vmin, vmax = locked[channel_index]
+            return self._normalize_2d_with_bounds(
+                image_2d,
+                vmin,
+                vmax,
+                low_sigma=params['low_sigma'],
+                sigma=params['sigma'],
+                dtype=dtype,
+            )
+        if fixed_bounds is not None and channel_index in fixed_bounds:
+            vmin, vmax = fixed_bounds[channel_index]
             return self._normalize_2d_with_bounds(
                 image_2d,
                 vmin,
@@ -1752,9 +1851,12 @@ class MicroLiveGUI(QMainWindow):
         Unified reset method called when loading a new image.
         Resets all tabs, clears state variables, and prepares the GUI for new data.
         """
-        # Reset all tab displays
+        # Reset all tab displays (reset Cellpose before Segmentation so
+        # reset_cellpose_tab()'s plot_segmentation() does not repopulate
+        # segmentation_maxproj after reset_segmentation_tab() clears it)
         self.reset_display_tab()
         self.reset_registration_tab()
+        self.reset_cellpose_tab()
         self.reset_segmentation_tab()
         self.reset_photobleaching_tab()
         self.reset_tracking_tab(restore_fixed_threshold_default=True)
@@ -1766,7 +1868,6 @@ class MicroLiveGUI(QMainWindow):
         # Note: Crops tab has been removed - reset_crops_tab() is deprecated
         self.reset_tracking_visualization_tab()
         self.reset_export_comment()
-        self.reset_cellpose_tab()
         
         # Reset shared state variables
         for t_attr in (
@@ -1788,6 +1889,11 @@ class MicroLiveGUI(QMainWindow):
         self.detected_spots_frame = None
         self.corrected_image = None
         self.df_tracking = pd.DataFrame()
+        self.df_random_spots = pd.DataFrame()
+        self.threshold_spot_detection = None
+        self.manual_current_image_name = None
+        self.masks_imported = False
+        self.segmentation_mode = "None"
         self._active_mask_source = 'none'
         
         # Reset multi-channel tracking data
@@ -1799,12 +1905,17 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
         self.tracking_channel = None
+        self.channels_spots = [0]
+        self.channels_cytosol = [0]
+        self.channels_nucleus = [None]
         self._last_tracking_run_source_info = None
         self._last_tracking_run_channel = None
         
         # Reset display parameters
         self.display_min_percentile = 1.0
         self.display_max_percentile = 99.95
+        self._invalidate_fixed_display_contrast_cache()
+        self._set_auto_stretch_state(True)
         if hasattr(self, 'channelDisplayParams'):
             self.channelDisplayParams.clear()
         
@@ -2228,7 +2339,7 @@ class MicroLiveGUI(QMainWindow):
 
     def create_channel_buttons(self):
         """Create per-channel selection buttons for all tab button layouts."""
-        def _populate_row(attr_name, layout, callback_fn, clear_existing=True):
+        def _populate_row(attr_name, layout, callback_fn, clear_existing=True, expanding=False):
             if clear_existing:
                 for btn in getattr(self, attr_name, []):
                     btn.setParent(None)
@@ -2236,14 +2347,18 @@ class MicroLiveGUI(QMainWindow):
             buttons = []
             for idx in range(self.number_color_channels):
                 button = QPushButton(f"Ch {idx}", self)
+                if expanding:
+                    button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                    layout.addWidget(button, 1)
+                else:
+                    layout.addWidget(button)
                 button.clicked.connect(partial(callback_fn, idx))
-                layout.addWidget(button)
                 buttons.append(button)
             setattr(self, attr_name, buttons)
 
-        _populate_row('channel_buttons_display', self.channel_buttons_layout_display, self.update_channel)
+        _populate_row('channel_buttons_display', self.channel_buttons_layout_display, self.update_channel, expanding=True)
         _populate_row('channel_buttons_tracking', self.channel_buttons_layout_tracking, self.update_channel)
-        _populate_row('channel_buttons_tracking_vis', self.channel_buttons_layout_tracking_vis, self.select_tracking_vis_channel)
+        _populate_row('channel_buttons_tracking_vis', self.channel_buttons_layout_tracking_vis, self.select_tracking_vis_channel, expanding=True)
         # Note: Crops tab channel buttons removed - Crops tab has been deprecated
         # Create registration tab channel buttons
         _populate_row(
@@ -2320,8 +2435,18 @@ class MicroLiveGUI(QMainWindow):
             return None
         return final_array
 
+    def _find_tree_item_by_path(self, file_path):
+        """Return the top-level Image Library item matching file_path, or None."""
+        for index in range(self.image_tree.topLevelItemCount()):
+            item = self.image_tree.topLevelItem(index)
+            info = item.data(0, Qt.UserRole) or {}
+            existing_file = info.get('file')
+            if existing_file and _same_local_path(existing_file, file_path):
+                return item
+        return None
+
     def open_image(self):
-        """Open one or more image files (LIF, CZI, TIFF) via file dialog."""
+        """Open one or more image files (LIF, CZI, TIFF) with deduplication and single-load selection."""
         options = QFileDialog.Options()
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
@@ -2332,64 +2457,96 @@ class MicroLiveGUI(QMainWindow):
         )
         if not file_paths:
             return
-        for raw_path in file_paths:
-            path = os.fspath(Path(raw_path))
-            if path in self.loaded_lif_files:
-                continue
-            lower_path = path.lower()
-            if lower_path.endswith('.lif'):
-                try:
-                    reader = mi.ReadLif(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
-                    _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
-                except Exception as exc:
-                    QMessageBox.critical(self, "Load Error", f"Failed to open LIF file:\n{path}\n\n{exc}")
+        added_items = []
+        existing_matches = []
+        prev_block = self.image_tree.blockSignals(True)
+        try:
+            for raw_path in file_paths:
+                path = os.fspath(Path(raw_path))
+                existing_item = self._find_tree_item_by_path(path)
+                if existing_item is not None:
+                    existing_matches.append(existing_item)
                     continue
-                self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
-                parent = QTreeWidgetItem(self.image_tree)
-                parent.setText(0, Path(path).name)
-                parent.setData(0, Qt.UserRole, {'file': path})
-                for idx, nm in enumerate(names):
-                    child = QTreeWidgetItem(parent)
-                    child.setText(0, nm)
-                    child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
-            elif lower_path.endswith('.czi'):
-                try:
-                    reader = mi.ReadCzi(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
-                    _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
-                except Exception as exc:
-                    QMessageBox.critical(self, "Load Error", f"Failed to open CZI file:\n{path}\n\n{exc}")
-                    continue
-                self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
-                parent = QTreeWidgetItem(self.image_tree)
-                parent.setText(0, Path(path).name)
-                parent.setData(0, Qt.UserRole, {'file': path})
-                for idx, nm in enumerate(names):
-                    child = QTreeWidgetItem(parent)
-                    child.setText(0, nm)
-                    child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
-            elif lower_path.endswith(('.tif', '.tiff', '.ome.tif')):
-                # Single-image TIFF: flag it to not show children
-                parent = QTreeWidgetItem(self.image_tree)
-                parent.setText(0, Path(path).name)
-                parent.setData(0, Qt.UserRole, {'file': path, 'tif': True})
-            else:
-                QMessageBox.warning(
-                    self,
-                    "Unsupported Format",
-                    f"Unsupported file format:\n{Path(path).name}\n\n"
-                    "Supported formats: .lif, .czi, .tif, .tiff, .ome.tif"
+                lower_path = path.lower()
+                if lower_path.endswith('.lif'):
+                    try:
+                        reader = mi.ReadLif(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
+                        _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+                    except Exception as exc:
+                        QMessageBox.critical(self, "Load Error", f"Failed to open LIF file:\n{path}\n\n{exc}")
+                        continue
+                    self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
+                    parent = QTreeWidgetItem(self.image_tree)
+                    parent.setText(0, Path(path).name)
+                    parent.setData(0, Qt.UserRole, {'file': path})
+                    for idx, nm in enumerate(names):
+                        child = QTreeWidgetItem(parent)
+                        child.setText(0, nm)
+                        child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
+                    added_items.append(parent)
+                elif lower_path.endswith('.czi'):
+                    try:
+                        reader = mi.ReadCzi(path=path, show_metadata=False, save_tif=False, save_png=False, format='TZYXC', lazy=True)
+                        _, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges = reader.read()
+                    except Exception as exc:
+                        QMessageBox.critical(self, "Load Error", f"Failed to open CZI file:\n{path}\n\n{exc}")
+                        continue
+                    self.loaded_lif_files[path] = (reader, names, yx_um, z_um, channels, nch, intervals, bd, list_laser_lines, list_intensities, list_wave_ranges)
+                    parent = QTreeWidgetItem(self.image_tree)
+                    parent.setText(0, Path(path).name)
+                    parent.setData(0, Qt.UserRole, {'file': path})
+                    for idx, nm in enumerate(names):
+                        child = QTreeWidgetItem(parent)
+                        child.setText(0, nm)
+                        child.setData(0, Qt.UserRole, {'file': path, 'index': idx})
+                    added_items.append(parent)
+                elif lower_path.endswith(('.tif', '.tiff', '.ome.tif')):
+                    # Single-image TIFF: flag it to not show children
+                    parent = QTreeWidgetItem(self.image_tree)
+                    parent.setText(0, Path(path).name)
+                    parent.setData(0, Qt.UserRole, {'file': path, 'tif': True})
+                    added_items.append(parent)
+                else:
+                    QMessageBox.warning(
+                        self,
+                        "Unsupported Format",
+                        f"Unsupported file format:\n{Path(path).name}\n\n"
+                        "Supported formats: .lif, .czi, .tif, .tiff, .ome.tif"
+                    )
+            self.image_tree.expandAll()
+            target_parent = added_items[0] if added_items else (existing_matches[0] if existing_matches else None)
+            if target_parent is None:
+                return
+            target = target_parent.child(0) if target_parent.childCount() > 0 else target_parent
+            prev_current = self.image_tree.currentItem()
+            t_info = target.data(0, Qt.UserRole) or {}
+            t_path = str(t_info.get('file', ''))
+            t_idx = t_info.get('index')
+            already_loaded = bool(
+                t_path
+                and self.image_stack is not None
+                and _same_local_path(getattr(self, 'data_folder_path', None), t_path)
+                and (t_idx is None or getattr(self, 'selected_image_index', None) == t_idx)
+            )
+            self.image_tree.setCurrentItem(target)
+        finally:
+            self.image_tree.blockSignals(prev_block)
+
+        if t_path and not already_loaded:
+            ok = self.on_tree_item_clicked(target, 0)
+            if ok in ('cancelled', False):
+                prev_valid = (
+                    prev_current is not None
+                    and (
+                        self.image_tree.indexOfTopLevelItem(prev_current) >= 0
+                        or (prev_current.parent() is not None and self.image_tree.indexOfTopLevelItem(prev_current.parent()) >= 0)
+                    )
                 )
-        self.image_tree.expandAll()
-        if self.image_tree.topLevelItemCount() > 0:
-            first_item = self.image_tree.topLevelItem(0)
-            first_info = first_item.data(0, Qt.UserRole) or {}
-            first_file = str(first_info.get('file', ''))
-            if file_paths and first_file.lower().endswith(('.lif', '.czi')):
-                self.image_tree.setCurrentItem(first_item)
-                self.load_lif_image(first_file, 0)
-            elif file_paths and first_item.text(0) == Path(file_paths[0]).name:
-                self.image_tree.setCurrentItem(first_item)
-        self.image_tree.expandAll()
+                restore_block = self.image_tree.blockSignals(True)
+                try:
+                    self.image_tree.setCurrentItem(prev_current if prev_valid else None)
+                finally:
+                    self.image_tree.blockSignals(restore_block)
 
     def on_tree_item_clicked(self, item, column):
         """Handle image tree selection and load the corresponding image."""
@@ -2431,9 +2588,16 @@ class MicroLiveGUI(QMainWindow):
         self.cellpose_masks_nuc = None
         if hasattr(self, 'manual_segmentation_mask'):
             del self.manual_segmentation_mask
-        # Reset segmentation tab to Watershed (index 0) since Edit tab is only relevant after segmentation
+        # Reset segmentation tab to Watershed (index 0) without triggering
+        # _on_segmentation_subtab_changed(0) -> run_watershed_segmentation() on the new scene.
         if hasattr(self, 'segmentation_method_tabs'):
-            self.segmentation_method_tabs.setCurrentIndex(0)
+            prev_seg_block = self.segmentation_method_tabs.blockSignals(True)
+            try:
+                self.segmentation_method_tabs.setCurrentIndex(0)
+            finally:
+                self.segmentation_method_tabs.blockSignals(prev_seg_block)
+            if hasattr(self, '_attach_seg_display_toggles'):
+                self._attach_seg_display_toggles(0)
 
         self.plot_image()
         self.plot_tracking()
@@ -2539,7 +2703,10 @@ class MicroLiveGUI(QMainWindow):
             self.intensity_channel_combo.addItem(str(ch), ch)
         self.intensity_channel_combo.setCurrentIndex(0)
         if hasattr(self, 'distribution_tracking_channel_combo'):
+            prev_dist = self.distribution_tracking_channel_combo.blockSignals(True)
             self.distribution_tracking_channel_combo.clear()
+            self.distribution_tracking_channel_combo.addItem("No tracked channels", -1)
+            self.distribution_tracking_channel_combo.blockSignals(prev_dist)
         
         self.time_course_channel_combo.clear()
         for ch in range(self.number_color_channels):
@@ -2646,7 +2813,9 @@ class MicroLiveGUI(QMainWindow):
             self.channel_names = [f"Ch {i}" for i in range(C)]
         # Populate various UI elements with image info
         p = Path(file_path)
+        self.lif_reader = None
         self.data_folder_path = p
+        self.selected_image_index = 0
         self.selected_image_name = re.sub(r'\.ome$', '', p.stem, flags=re.IGNORECASE)
         self.list_names = [self.selected_image_name]
         self.list_time_intervals = [self.time_interval_value]
@@ -2663,6 +2832,9 @@ class MicroLiveGUI(QMainWindow):
         self.voxel_z_nm_label.setText(f"{self.voxel_z_nm:.0f} nm" if self.voxel_z_nm is not None else "N/A")
         self.bit_depth_label.setText(str(self.bit_depth))
         self.time_interval_label.setText(self._format_time_interval(self.time_interval_value))
+        for lbl_name in ('laser_lines_label', 'intensities_label', 'wave_ranges_label'):
+            if hasattr(self, lbl_name):
+                getattr(self, lbl_name).setText("")
         # Setup UI for the new image
         self._setup_image_ui(T, C)
         return True
@@ -2854,6 +3026,7 @@ class MicroLiveGUI(QMainWindow):
                     else f"{restored_val:.4g}"
                 )
                 self.threshold_value_label.setText(f"Value: {formatted}")
+            self._sync_threshold_spinbox(restored_val)
         else:
             # Reset threshold for new channel (calls update_threshold_histogram)
             self._reset_threshold_for_new_channel()
@@ -2953,7 +3126,7 @@ class MicroLiveGUI(QMainWindow):
             img_to_show = None
             cmap_imagej = None
             if self.merged_mode:
-                if z_val == Z:
+                if z_val >= Z:
                     merged_img = self.compute_merged_image()
                     if merged_img is not None:
                         img_to_show = merged_img
@@ -2961,28 +3134,55 @@ class MicroLiveGUI(QMainWindow):
                             mask = (self.active_mask > 0).astype(np.float32)
                             img_to_show = img_to_show * mask[..., None]
                 else:
-                    plane_idx = int(z_val)
+                    plane_idx = max(0, min(int(z_val), Z - 1))
                     frame_image = display_stack[self.current_frame]
                     plane_img = frame_image[plane_idx]
                     Y, X, channels = plane_img.shape if plane_img.ndim == 3 else (*plane_img.shape, 1)
                     if channels < 2:
                         img_to_show = plane_img.astype(np.float32)
                     else:
-                        img_to_show = self._merge_rgb_channels_2d(plane_img, use_brightness_slider=False)
+                        fixed_bounds = None
+                        if not getattr(self, 'display_auto_stretch', True):
+                            fixed_bounds = self._get_fixed_display_contrast_bounds(
+                                display_stack,
+                                list(range(min(channels, 3))),
+                                z_val,
+                                lambda c: (
+                                    self._get_channel_display_params(c)['min_percentile'],
+                                    self._get_channel_display_params(c)['max_percentile'],
+                                ),
+                            )
+                        img_to_show = self._merge_rgb_channels_2d(
+                            plane_img,
+                            use_brightness_slider=False,
+                            fixed_bounds=fixed_bounds,
+                        )
                     if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
                         mask = (self.active_mask > 0).astype(np.float32)
                         img_to_show = img_to_show * (mask[..., None] if img_to_show.ndim == 3 else mask)
             else:
                 image_channel = display_stack[self.current_frame, :, :, :, self.current_channel]  # shape: (Z, Y, X)
-                if z_val == Z:
+                if z_val >= Z:
                     data_img = np.max(image_channel, axis=0)
                 else:
-                    plane_idx = int(z_val)
+                    plane_idx = max(0, min(int(z_val), Z - 1))
                     data_img = image_channel[plane_idx]
+                fixed_bounds = None
+                if not getattr(self, 'display_auto_stretch', True):
+                    fixed_bounds = self._get_fixed_display_contrast_bounds(
+                        display_stack,
+                        [self.current_channel],
+                        z_val,
+                        lambda c: (
+                            self._get_channel_display_params(c)['min_percentile'],
+                            self._get_channel_display_params(c)['max_percentile'],
+                        ),
+                    )
                 img_to_show = self._normalize_2d_slice_for_display(
                     data_img,
                     self.current_channel,
                     dtype=np.float32,
+                    fixed_bounds=fixed_bounds,
                 )
                 if self.display_remove_background_checkbox.isChecked() and self.active_mask is not None:
                     mask = (self.active_mask > 0).astype(np.float32)
@@ -3016,8 +3216,9 @@ class MicroLiveGUI(QMainWindow):
             ):
                 cached_im.set_data(img_to_show)
                 if show_time and getattr(self, '_display_time_artist', None) is not None:
-                    current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
-                    time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
+                    ref_dt = float(self.time_interval_value) if self.time_interval_value else 1.0
+                    current_time = self.current_frame * ref_dt
+                    time_str = self._format_time_interval(current_time, reference_interval=ref_dt)
                     self._display_time_artist.set_text(time_str)
                 self.canvas_display.draw_idle()
                 return
@@ -3049,12 +3250,13 @@ class MicroLiveGUI(QMainWindow):
                                     horizontalalignment='center', verticalalignment='center',
                                     fontsize=12, color='white', transform=self.ax_display.transAxes)
             if show_time:
-                current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
-                time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
+                ref_dt = float(self.time_interval_value) if self.time_interval_value else 1.0
+                current_time = self.current_frame * ref_dt
+                time_str = self._format_time_interval(current_time, reference_interval=ref_dt)
                 self._display_time_artist = self.ax_display.text(
                     0.05, 0.95, time_str, transform=self.ax_display.transAxes,
                     verticalalignment='top', color='white', fontsize=12,
-                    bbox=dict(facecolor='black', alpha=0.5, pad=2)
+                    bbox=dict(facecolor='black', edgecolor='none', alpha=0.5, pad=2)
                 )
             if has_scalebar:
                 microns_per_pixel = self.voxel_yx_nm / 1000.0
@@ -3119,6 +3321,8 @@ class MicroLiveGUI(QMainWindow):
         self._display_fast_key = None
         self._display_im_artist = None
         self._display_time_artist = None
+        self._invalidate_fixed_display_contrast_cache()
+        self._set_auto_stretch_state(True)
         self.colocalization_results = None
         self.current_total_plots = None
         self.threshold_spot_detection = None
@@ -3199,7 +3403,8 @@ class MicroLiveGUI(QMainWindow):
 
     def close_selected_file(self):
         """
-        Remove the currently selected file (LIF or TIFF) from the tree and free its memory. If it was showing, clear the display.
+        Remove the currently selected file (LIF, CZI, or TIFF) from the tree and free its memory.
+        If it was active, clear the UI cleanly without auto-loading another entry.
         """
         item = self.image_tree.currentItem()
         if not item:
@@ -3210,25 +3415,36 @@ class MicroLiveGUI(QMainWindow):
         file_path = info.get('file')
         if not file_path:
             return
+        was_active = _same_local_path(getattr(self, 'data_folder_path', None), file_path)
         self.loaded_lif_files.pop(file_path, None)
         for existing_key in list(self.loaded_lif_files.keys()):
             if _same_local_path(existing_key, file_path):
                 self.loaded_lif_files.pop(existing_key, None)
         idx = self.image_tree.indexOfTopLevelItem(item)
         if idx >= 0:
-            self.image_tree.takeTopLevelItem(idx)
-        if _same_local_path(getattr(self, 'data_folder_path', None), file_path):
+            prev_block = self.image_tree.blockSignals(True)
+            try:
+                self.image_tree.takeTopLevelItem(idx)
+                if was_active:
+                    self.image_tree.setCurrentItem(None)
+            finally:
+                self.image_tree.blockSignals(prev_block)
+        if was_active:
             self._clear_loaded_image_ui_state()
 
     def close_all_files(self):
         """
-        Remove all loaded files (LIF and TIFF) from the tree and free their memory.
+        Remove all loaded files (LIF, CZI, and TIFF) from the tree and free their memory.
         Clears all data and resets the GUI to its initial empty state.
         """
         if self.image_tree.topLevelItemCount() == 0:
             return
         self.loaded_lif_files.clear()
-        self.image_tree.clear()
+        prev_block = self.image_tree.blockSignals(True)
+        try:
+            self.image_tree.clear()
+        finally:
+            self.image_tree.blockSignals(prev_block)
         self._clear_loaded_image_ui_state()
 
     def on_tree_current_item_changed(self, current, previous):
@@ -3285,7 +3501,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'min_percentile_spinbox_tracking'):
             self.update_tracking_sliders()
 
-    def _merge_rgb_channels_2d(self, plane_yxc, use_brightness_slider=False):
+    def _merge_rgb_channels_2d(self, plane_yxc, use_brightness_slider=False, fixed_bounds=None):
         """Merge a [Y, X, C] plane into a [Y, X, 3] RGB composite using green/magenta/yellow LUTs."""
         image_size_y, image_size_x, channels = plane_yxc.shape
         num_channels_to_merge = min(channels, 3)
@@ -3296,6 +3512,8 @@ class MicroLiveGUI(QMainWindow):
             params = self._get_channel_display_params(i)
             if locked is not None and i in locked:
                 min_val, max_val = locked[i]
+            elif fixed_bounds is not None and i in fixed_bounds:
+                min_val, max_val = fixed_bounds[i]
             else:
                 sample = channel_img[::4, ::4] if channel_img.size > 1_048_576 else channel_img
                 finite_sample = sample[np.isfinite(sample)]
@@ -3330,7 +3548,7 @@ class MicroLiveGUI(QMainWindow):
             combined_image *= brightness
         return np.clip(combined_image, 0, 1)
 
-    def compute_merged_image(self, use_brightness_slider=False):
+    def compute_merged_image(self, use_brightness_slider=False, fixed_bounds=None):
         """Compute a multi-channel color-merged image using per-channel LUT colormaps."""
         display_stack = self._get_display_tab_image_source()
         if display_stack is None:
@@ -3349,7 +3567,22 @@ class MicroLiveGUI(QMainWindow):
             return None
         if max_proj.shape[2] < 2:
             return None  # Nothing to merge if only one channel
-        return self._merge_rgb_channels_2d(max_proj, use_brightness_slider=use_brightness_slider)
+        if fixed_bounds is None and not getattr(self, 'display_auto_stretch', True) and display_stack.ndim in (4, 5):
+            z_proj = display_stack.shape[1] if display_stack.ndim == 5 else 1
+            fixed_bounds = self._get_fixed_display_contrast_bounds(
+                display_stack,
+                list(range(min(max_proj.shape[2], 3))),
+                z_proj,
+                lambda c: (
+                    self._get_channel_display_params(c)['min_percentile'],
+                    self._get_channel_display_params(c)['max_percentile'],
+                ),
+            )
+        return self._merge_rgb_channels_2d(
+            max_proj,
+            use_brightness_slider=use_brightness_slider,
+            fixed_bounds=fixed_bounds,
+        )
 
     def merge_color_channels(self):
         """Create and display the merged multi-channel color composite."""
@@ -3438,8 +3671,8 @@ class MicroLiveGUI(QMainWindow):
             - An “Open File” button to load image data.
             - A Matplotlib canvas showing the current image, backed by `self.figure_display` and `self.ax_display`.
             - A vertical Z‐slice slider (`self.z_slider_display`) for selecting image planes.
-            - Channel‐management controls, including per‐channel buttons and a “Merge Channels” action.
-            - Time navigation controls: a horizontal frame slider (`self.time_slider_display`) and a Play/Pause button.
+            - Channel‐management controls (compact “Merge Channels” action + expanding per‐channel buttons) paired on the right with compact “Time”, “Background”, and synced “Auto-Stretch” toggle buttons (`self.display_time_button`, `self.display_remove_bg_button`, `self.auto_stretch_display_button`).
+            - Time navigation controls: a horizontal frame slider (`self.time_slider_display`) and a prominent standalone Play/Pause button (`self.play_button_display`).
 
         The right column (narrower) contains:
             - A QTreeWidget (`self.image_tree`) for selecting among loaded files.
@@ -3448,7 +3681,6 @@ class MicroLiveGUI(QMainWindow):
             - An image information panel (scrollable) displaying metadata such as filename, frames,
                 dimensions, bit depth, voxel sizes, channels, and acquisition parameters.
             - Export buttons for saving the displayed image or video.
-            - Optional checkboxes to toggle time stamp and background removal overlays.
         """
 
         display_main_layout = QHBoxLayout(self.display_tab)
@@ -3530,29 +3762,95 @@ class MicroLiveGUI(QMainWindow):
         
         canvas_slider_layout.addWidget(z_slider_container)
         display_left_layout.addLayout(canvas_slider_layout)
-        # Channel buttons layout
+        # Split channel bar: compact Merge Channels + expanding Ch i (left), compact Time/Background/Auto-Stretch (right)
+        self.display_channel_bar_layout = QHBoxLayout()
+        self.display_channel_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self.display_channel_bar_layout.setSpacing(8)
+
+        self.display_channels_container = QWidget(self.display_tab)
+        self.display_channels_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.channel_buttons_display = []
-        self.channel_buttons_layout_display = QHBoxLayout()
-        display_left_layout.addLayout(self.channel_buttons_layout_display)
+        self.channel_buttons_layout_display = QHBoxLayout(self.display_channels_container)
+        self.channel_buttons_layout_display.setContentsMargins(0, 0, 0, 0)
+        self.channel_buttons_layout_display.setSpacing(4)
         self.merge_color_channels_button = QPushButton("Merge Channels", self)
+        self.merge_color_channels_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.merge_color_channels_button.clicked.connect(self.merge_color_channels)
         self.channel_buttons_layout_display.addWidget(self.merge_color_channels_button)
+
+        self.display_overlay_toggles_container = QWidget(self.display_tab)
+        self.display_overlay_toggles_container.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        overlay_toggles_layout = QHBoxLayout(self.display_overlay_toggles_container)
+        overlay_toggles_layout.setContentsMargins(0, 0, 0, 0)
+        overlay_toggles_layout.setSpacing(4)
+
+        self.display_time_text_checkbox = QCheckBox("Time", self.display_tab)
+        self.display_time_text_checkbox.setChecked(False)
+        self.display_time_text_checkbox.hide()
+        self.display_remove_background_checkbox = QCheckBox("Background", self.display_tab)
+        self.display_remove_background_checkbox.setChecked(False)
+        self.display_remove_background_checkbox.hide()
+
+        self.display_time_button = QPushButton("Time", self.display_overlay_toggles_container)
+        self.display_time_button.setCheckable(True)
+        self.display_time_button.setChecked(False)
+        self.display_time_button.setCursor(Qt.PointingHandCursor)
+        self.display_time_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.display_time_button.setToolTip(
+            "Show or hide the timestamp overlay on the displayed image and exported PNG/video."
+        )
+        overlay_toggles_layout.addWidget(self.display_time_button, 0)
+
+        self.display_remove_bg_button = QPushButton("Background", self.display_overlay_toggles_container)
+        self.display_remove_bg_button.setCheckable(True)
+        self.display_remove_bg_button.setChecked(False)
+        self.display_remove_bg_button.setCursor(Qt.PointingHandCursor)
+        self.display_remove_bg_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.display_remove_bg_button.setToolTip(
+            "Mask pixels outside the active cell segmentation mask to black (requires a segmentation mask)."
+        )
+        overlay_toggles_layout.addWidget(self.display_remove_bg_button, 0)
+
+        self.auto_stretch_display_button = QPushButton("Auto-Stretch", self.display_overlay_toggles_container)
+        self.auto_stretch_display_button.setCheckable(True)
+        self.auto_stretch_display_button.setChecked(True)
+        self.auto_stretch_display_button.setCursor(Qt.PointingHandCursor)
+        self.auto_stretch_display_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.auto_stretch_display_button.setToolTip(
+            "Display contrast mode (visual only; does not modify image data or analysis):\n"
+            "• ON: Auto-stretch each frame independently using Min/Max Percentile.\n"
+            "• OFF: Lock movie-wide fixed contrast per channel across all frames (no flicker)."
+        )
+        self.auto_stretch_display_button.toggled.connect(self._on_auto_stretch_toggled)
+        overlay_toggles_layout.addWidget(self.auto_stretch_display_button, 0)
+
+        self._bind_display_overlay_toggle(self.display_time_button, self.display_time_text_checkbox)
+        self._bind_display_overlay_toggle(self.display_remove_bg_button, self.display_remove_background_checkbox)
+
+        self.display_channel_bar_layout.addWidget(self.display_channels_container, 1)
+        self.display_channel_bar_layout.addWidget(self.display_overlay_toggles_container, 0)
+        display_left_layout.addLayout(self.display_channel_bar_layout)
         
-        # Controls: slider + play
+        # Controls: slider + standalone prominent Play button
         controls_layout = QHBoxLayout()
+        controls_layout.setSpacing(8)
         self.time_slider_display = QSlider(Qt.Horizontal, self)
         self.time_slider_display.setMinimum(0)
         self.time_slider_display.setMaximum(100)
         self.time_slider_display.setTickPosition(QSlider.TicksBelow)
         self.time_slider_display.setTickInterval(10)
         self.time_slider_display.valueChanged.connect(self.update_frame)
-        controls_layout.addWidget(self.time_slider_display)
+        controls_layout.addWidget(self.time_slider_display, 1)
         
         self.frame_label_display = QLabel("0/0")
         self.frame_label_display.setMinimumWidth(50)
+        self.frame_label_display.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         controls_layout.addWidget(self.frame_label_display)
         
         self.play_button_display = QPushButton("Play", self)
+        self.play_button_display.setMinimumWidth(96)
+        self.play_button_display.setMinimumHeight(_aurora_metric(28, 30))
+        self.play_button_display.setCursor(Qt.PointingHandCursor)
         self.play_button_display.clicked.connect(self.play_pause_display)
         controls_layout.addWidget(self.play_button_display)
         display_left_layout.addLayout(controls_layout)
@@ -3684,15 +3982,6 @@ class MicroLiveGUI(QMainWindow):
         export_buttons_layout.addWidget(self.export_tif_button)
         export_buttons_layout.addWidget(self.export_video_button)
         display_right_layout.addLayout(export_buttons_layout)
-        # Time & background checkboxes
-        options_layout = QHBoxLayout()
-        self.display_time_text_checkbox = QCheckBox("Time")
-        self.display_time_text_checkbox.setChecked(False)
-        self.display_remove_background_checkbox = QCheckBox("Background")
-        self.display_remove_background_checkbox.setChecked(False)
-        options_layout.addWidget(self.display_time_text_checkbox)
-        options_layout.addWidget(self.display_remove_background_checkbox)
-        display_right_layout.addLayout(options_layout)
         display_right_layout.addStretch()
 
     def next_frame_display(self):
@@ -3712,6 +4001,8 @@ class MicroLiveGUI(QMainWindow):
         self._display_fast_key = None
         self._display_im_artist = None
         self._display_time_artist = None
+        self._invalidate_fixed_display_contrast_cache()
+        self._set_auto_stretch_state(True)
         self.figure_display.clear()
         self.ax_display = self.figure_display.add_subplot(111)
         self.ax_display.set_facecolor('black')
@@ -3724,6 +4015,22 @@ class MicroLiveGUI(QMainWindow):
             transform=self.ax_display.transAxes
         )
         
+        # Reset display overlay toggles (Time / Background) for a fresh dataset
+        for cb_attr, btn_attr in (
+            ('display_time_text_checkbox', 'display_time_button'),
+            ('display_remove_background_checkbox', 'display_remove_bg_button'),
+        ):
+            cb = getattr(self, cb_attr, None)
+            if cb is not None:
+                prev_cb = cb.blockSignals(True)
+                cb.setChecked(False)
+                cb.blockSignals(prev_cb)
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                prev_btn = btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(prev_btn)
+
         # Reset zoom state
         self.display_zoom_roi = None
         if hasattr(self, 'display_zoom_label'):
@@ -3782,8 +4089,6 @@ class MicroLiveGUI(QMainWindow):
             self.export_displayed_image_button,
             self.export_tif_button,
             self.export_video_button,
-            self.display_time_text_checkbox,
-            self.display_remove_background_checkbox,
         )
         self._clear_import_sidebar_layout(sidebar_layout, preserved_widgets)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
@@ -3914,10 +4219,6 @@ class MicroLiveGUI(QMainWindow):
         export_title.setObjectName("importCardTitle")
         export_header.addWidget(export_title)
         export_header.addStretch(1)
-        self.display_time_text_checkbox.setParent(export_card)
-        self.display_remove_background_checkbox.setParent(export_card)
-        export_header.addWidget(self.display_time_text_checkbox)
-        export_header.addWidget(self.display_remove_background_checkbox)
         export_layout.addLayout(export_header)
         export_actions = QHBoxLayout()
         export_actions.setSpacing(6)
@@ -4201,7 +4502,7 @@ class MicroLiveGUI(QMainWindow):
         # --- ROI drawing state ---
         self.reg_roi_start = None
         self.reg_roi_rect = None
-        self.reg_timer = QTimer()
+        self.reg_timer = QTimer(self)
         self.reg_timer.timeout.connect(self.registration_next_frame)
         self.reg_playing = False
         
@@ -4472,6 +4773,7 @@ class MicroLiveGUI(QMainWindow):
             )
             self.registered_image = reg.get_registered_image()
             self._registration_generation = getattr(self, '_registration_generation', 0) + 1
+            self._invalidate_fixed_display_contrast_cache()
             progress.setValue(100)
 
             self.plot_registration_panels()
@@ -4628,6 +4930,13 @@ class MicroLiveGUI(QMainWindow):
         # Reset state variables (includes _registration_generation = 0)
         self.reset_registration_state()
         self.reg_roi_start = None
+        if hasattr(self, 'roi_status_label'):
+            self.roi_status_label.setText("⬜ ROI: Not Selected")
+            self.roi_status_label.setStyleSheet(
+                f"color: {self._semantic_color('warn')}; font-size: 11px; font-weight: bold;"
+            )
+        if hasattr(self, 'registration_status_label'):
+            self.registration_status_label.setText("")
         
         # Reset time slider
         if hasattr(self, 'time_slider_reg'):
@@ -4743,9 +5052,6 @@ class MicroLiveGUI(QMainWindow):
         - Double-click anywhere (with at least 3 points)
         - Click near the first point (within 15 pixels, with at least 3 points)
         """
-        tb = getattr(self, 'toolbar_segmentation', None)
-        if tb is not None and getattr(tb, 'mode', ''):
-            return
         if event.inaxes != self.ax_segmentation:
             return
         if event.xdata is None or event.ydata is None:
@@ -5964,17 +6270,21 @@ class MicroLiveGUI(QMainWindow):
         fr = self.segmentation_current_frame    # Use segmentation frame, not separate cellpose frame
         
         if image_to_use.ndim == 5:
-            # [T, Z, Y, X, C] -> Use selected Z-slice or max projection
-            current_z = getattr(self, 'segmentation_current_z', -1)
-            
-            if current_z >= 0 and current_z < image_to_use.shape[1]:
-                # Use specific Z-slice
-                img_slice = image_to_use[fr, current_z, :, :, ch]
+            maxproj = self._ensure_segmentation_maxproj() if getattr(self, 'use_max_proj_for_segmentation', False) else None
+            if maxproj is not None:
+                img_slice = maxproj[..., ch]
             else:
-                # Max projection over Z for display (-1 or invalid)
-                img_slice = image_to_use[fr, :, :, :, ch]
-                if img_slice.ndim == 3:  # ZYX
-                    img_slice = np.max(img_slice, axis=0)
+                # [T, Z, Y, X, C] -> Use selected Z-slice or max projection
+                current_z = getattr(self, 'segmentation_current_z', -1)
+
+                if current_z >= 0 and current_z < image_to_use.shape[1]:
+                    # Use specific Z-slice
+                    img_slice = image_to_use[fr, current_z, :, :, ch]
+                else:
+                    # Max projection over Z for display (-1 or invalid)
+                    img_slice = image_to_use[fr, :, :, :, ch]
+                    if img_slice.ndim == 3:  # ZYX
+                        img_slice = np.max(img_slice, axis=0)
         else:
             # Fallback
             img_slice = np.zeros((512, 512))
@@ -5991,10 +6301,11 @@ class MicroLiveGUI(QMainWindow):
         self.ax_segmentation.imshow(normalized, cmap=cmap_used, vmin=0, vmax=1)
         
         # Shared movie-wide label -> cell_id map (FLOW-02)
-        label_to_cell_id = self._get_active_mask_label_to_cell_id_map()
+        show_mask = getattr(self, 'segmentation_show_mask', True)
+        label_to_cell_id = self._get_active_mask_label_to_cell_id_map() if show_mask else {}
 
         # Overlay Cytosol Masks
-        if self.cellpose_masks_cyto is not None:
+        if show_mask and self.cellpose_masks_cyto is not None:
             cyto_labels = np.unique(self.cellpose_masks_cyto)
             cyto_labels = cyto_labels[cyto_labels != 0]
             if len(cyto_labels) > 25:
@@ -6016,7 +6327,7 @@ class MicroLiveGUI(QMainWindow):
                     self.ax_segmentation.text(x, y, str(disp_id), color='yellow', fontsize=8, ha='center', va='center')
 
         # Overlay Nucleus Masks
-        if self.cellpose_masks_nuc is not None:
+        if show_mask and self.cellpose_masks_nuc is not None:
             nuc_labels = np.unique(self.cellpose_masks_nuc)
             nuc_labels = nuc_labels[nuc_labels != 0]
             if len(nuc_labels) > 25:
@@ -6336,9 +6647,33 @@ class MicroLiveGUI(QMainWindow):
         n_cells = int(self.segmentation_mask.max()) if self.segmentation_mask is not None else 0
         self.statusBar().showMessage(f"{msg}. Cells: {n_cells}")
 
+    def _refresh_segmentation_canvas(self):
+        """Redraw the active segmentation sub-tab canvas using current display toggles."""
+        current_subtab = getattr(self, 'segmentation_method_tabs', None)
+        idx = current_subtab.currentIndex() if current_subtab is not None else 0
+        if idx == 4 and getattr(self, 'edit_mode_active', False):
+            self.plot_edit_mode()
+        elif idx == 2:
+            self._update_polygon_display()
+        elif idx in (1, 3):
+            self.plot_cellpose_results()
+        else:
+            self.plot_segmentation()
+
+    def _on_seg_show_mask_toggled(self, checked):
+        """Toggle visibility of segmentation mask overlays without modifying mask data."""
+        self.segmentation_show_mask = bool(checked)
+        if self.image_stack is not None:
+            self._refresh_segmentation_canvas()
+
     def update_segmentation_source(self, state):
         """Toggle between T+Z maximum projection and single-frame segmentation."""
-        if state == Qt.Checked:
+        is_checked = (state == Qt.Checked)
+        if hasattr(self, 'seg_max_proj_button') and self.seg_max_proj_button.isChecked() != is_checked:
+            prev = self.seg_max_proj_button.blockSignals(True)
+            self.seg_max_proj_button.setChecked(is_checked)
+            self.seg_max_proj_button.blockSignals(prev)
+        if is_checked:
             self.use_max_proj_for_segmentation = True
             self._ensure_segmentation_maxproj()
             # Disable time controls since all frames are projected
@@ -6353,7 +6688,6 @@ class MicroLiveGUI(QMainWindow):
             # Disable Z-slider (temporal max projection includes all Z)
             if hasattr(self, 'segmentation_z_slider'):
                 self.segmentation_z_slider.setEnabled(False)
-            self.max_proj_status_label.setText("Max projection is ON (T+Z)")
         else:
             self.use_max_proj_for_segmentation = False
             # Re-enable time controls
@@ -6364,7 +6698,6 @@ class MicroLiveGUI(QMainWindow):
             if hasattr(self, 'segmentation_z_slider'):
                 z_dim = self.image_stack.shape[1] if self.image_stack is not None else 1
                 self.segmentation_z_slider.setEnabled(z_dim > 1)
-            self.max_proj_status_label.setText("Max projection is OFF")
 
         current_subtab = getattr(self, 'segmentation_method_tabs', None)
         is_watershed_tab = (current_subtab is None or current_subtab.currentIndex() == 0)
@@ -6394,7 +6727,7 @@ class MicroLiveGUI(QMainWindow):
                 self.watershed_size_label.setText("0")
             self.run_watershed_segmentation()
         else:
-            self.plot_segmentation()
+            self._refresh_segmentation_canvas()
 
     def _ensure_segmentation_maxproj(self):
         """Lazily compute and cache T+Z max projection tied to the active image source."""
@@ -6404,7 +6737,7 @@ class MicroLiveGUI(QMainWindow):
         if image_to_use is None:
             return None
         src_kind = 'registered' if image_to_use is self.registered_image else 'original'
-        src_key = (src_kind, getattr(self, '_registration_generation', 0), image_to_use.shape)
+        src_key = (src_kind, getattr(self, '_registration_generation', 0), id(image_to_use), image_to_use.shape)
         if (
             self.segmentation_maxproj is None
             or getattr(self, '_segmentation_maxproj_src_key', None) != src_key
@@ -6506,7 +6839,7 @@ class MicroLiveGUI(QMainWindow):
             self.ax_segmentation.imshow(normalized_image, cmap=cmap_used, vmin=0, vmax=1)
             
             # Draw mask overlay (semi-transparent, like Edit tab)
-            if self.segmentation_mask is not None:
+            if getattr(self, 'segmentation_show_mask', True) and self.segmentation_mask is not None:
                 # Create RGBA overlay with 30% opacity
                 mask_rgba = np.zeros((*self.segmentation_mask.shape, 4), dtype=np.float32)
                 mask_region = self.segmentation_mask > 0
@@ -6562,7 +6895,6 @@ class MicroLiveGUI(QMainWindow):
             • Matplotlib figure & canvas for segmentation preview
             • Frame navigation slider
             • Channel selection buttons container
-            • Navigation toolbar
             • Export buttons for segmentation image and mask
         
         Right Panel:
@@ -6571,7 +6903,7 @@ class MicroLiveGUI(QMainWindow):
                 - "Cellpose" tab: Deep learning segmentation with cytosol/nucleus options
                 - "Import" tab: Import pre-computed masks from TIFF files (YX or TYX)
                 - "Manual" tab: Manual polygon segmentation buttons
-            • Maximum projection toggle checkbox and status label (below sub-tabs)
+            • Shared "Max Projection" and "Show Mask" large toggle buttons (below sub-tabs)
         
         Import Masks Sub-Tab Features:
             • Import cytosol mask button (supports YX or TYX TIFFs)
@@ -6590,6 +6922,7 @@ class MicroLiveGUI(QMainWindow):
             segmentation_current_frame (int)
             segmentation_current_channel (int)
             use_max_proj_for_segmentation (bool)
+            segmentation_show_mask (bool)
             segmentation_maxproj (Optional[np.ndarray])
             chk_cellpose_mean_t_proj (QCheckBox)
             figure_segmentation (matplotlib.figure.Figure)
@@ -6599,12 +6932,12 @@ class MicroLiveGUI(QMainWindow):
             frame_label_segmentation (QLabel): Shows current frame / total frames
             play_button_segmentation (QPushButton): Play/Pause time playback
             segmentation_channel_buttons_layout (QHBoxLayout)
-            toolbar_segmentation (NavigationToolbar)
             export_segmentation_image_button (QPushButton)
             export_mask_button (QPushButton)
             segmentation_method_tabs (QTabWidget)
-            use_max_proj_checkbox (QCheckBox)
-            max_proj_status_label (QLabel)
+            use_max_proj_checkbox (QCheckBox): Hidden backing checkbox synced with seg_max_proj_button
+            seg_max_proj_button (QPushButton): Checkable T+Z max projection toggle button
+            seg_show_mask_button (QPushButton): Checkable mask overlay visibility toggle button
             # Manual segmentation tab widgets:
             btn_clear_manual_mask (QPushButton): Clear the manual mask
             manual_status_label (QLabel): Shows current manual mode status
@@ -6648,6 +6981,7 @@ class MicroLiveGUI(QMainWindow):
         self.segmentation_current_frame = 0
         self.segmentation_current_channel = 0
         self.use_max_proj_for_segmentation = True
+        self.segmentation_show_mask = True
         self.segmentation_maxproj = None
         self._segmentation_maxproj_src_key = None
         self._watershed_mask_edited = False
@@ -6658,9 +6992,9 @@ class MicroLiveGUI(QMainWindow):
         
         # Create main horizontal layout for segmentation tab
         main_layout = QHBoxLayout(self.segmentation_tab)
-        # LEFT PANEL: Segmentation Figure & Controls
+        # LEFT PANEL: Segmentation Figure & Controls (extra space for larger cell/mask view)
         left_layout = QVBoxLayout()
-        main_layout.addLayout(left_layout, stretch=5)
+        main_layout.addLayout(left_layout, stretch=7)
         
         # Create canvas + Z-slider layout (horizontal: canvas on left, Z-slider on right)
         canvas_z_layout = QHBoxLayout()
@@ -6676,7 +7010,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Z-slider (vertical, on the right of canvas)
         z_slider_layout = QVBoxLayout()
-        z_slider_layout.setContentsMargins(5, 0, 5, 0)
+        z_slider_layout.setContentsMargins(2, 0, 2, 0)
         
         z_label_top = QLabel("Z")
         z_label_top.setAlignment(Qt.AlignCenter)
@@ -6696,18 +7030,28 @@ class MicroLiveGUI(QMainWindow):
         self.segmentation_z_label = QLabel("Max")
         self.segmentation_z_label.setAlignment(Qt.AlignCenter)
         self.segmentation_z_label.setStyleSheet("color: cyan; font-weight: bold;")
-        self.segmentation_z_label.setMinimumWidth(40)
+        self.segmentation_z_label.setMinimumWidth(34)
         z_slider_layout.addWidget(self.segmentation_z_label)
         
         canvas_z_layout.addLayout(z_slider_layout)
         left_layout.addLayout(canvas_z_layout, stretch=1)
         # Create lower controls on left panel: channel buttons, time slider, toolbar, etc.
         left_controls_layout = QVBoxLayout()
-        # Top row: channel buttons + time slider + frame label + play button
-        top_controls_layout = QHBoxLayout()
+        # Single bottom-left row: 75% channels/slider/Play, 25% Export Image/Export Mask
+        bottom_controls_layout = QHBoxLayout()
+        bottom_controls_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_controls_layout.setSpacing(8)
+
+        self.seg_playback_container = QWidget(self.segmentation_tab)
+        self.seg_playback_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        playback_layout = QHBoxLayout(self.seg_playback_container)
+        playback_layout.setContentsMargins(0, 0, 0, 0)
+        playback_layout.setSpacing(6)
         self.segmentation_channel_buttons = []
         self.segmentation_channel_buttons_layout = QHBoxLayout()
-        top_controls_layout.addLayout(self.segmentation_channel_buttons_layout)
+        self.segmentation_channel_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self.segmentation_channel_buttons_layout.setSpacing(4)
+        playback_layout.addLayout(self.segmentation_channel_buttons_layout)
         
         # Time slider
         self.segmentation_time_slider = QSlider(Qt.Horizontal)
@@ -6717,35 +7061,40 @@ class MicroLiveGUI(QMainWindow):
         self.segmentation_time_slider.valueChanged.connect(self.update_segmentation_frame)
         self.segmentation_time_slider.sliderReleased.connect(self._on_segmentation_time_slider_released)
         self.segmentation_time_slider.setEnabled(False)
-        top_controls_layout.addWidget(self.segmentation_time_slider)
+        playback_layout.addWidget(self.segmentation_time_slider, stretch=1)
         
         # Frame label (shows current frame / total frames)
         self.frame_label_segmentation = QLabel("0/0")
-        self.frame_label_segmentation.setMinimumWidth(60)
+        self.frame_label_segmentation.setMinimumWidth(48)
         self.frame_label_segmentation.setAlignment(Qt.AlignCenter)
-        top_controls_layout.addWidget(self.frame_label_segmentation)
+        playback_layout.addWidget(self.frame_label_segmentation)
         
         # Play/Pause button
         self.play_button_segmentation = QPushButton("Play", self)
-        self.play_button_segmentation.setMinimumWidth(60)
+        self.play_button_segmentation.setMinimumWidth(56)
         self.play_button_segmentation.setEnabled(False)
         self.play_button_segmentation.clicked.connect(self.play_pause_segmentation)
-        top_controls_layout.addWidget(self.play_button_segmentation)
-        
-        left_controls_layout.addLayout(top_controls_layout)
-        # Bottom row: Navigation toolbar + export buttons (Segmentation Image and Mask)
-        toolbar_export_layout = QHBoxLayout()
-        self.toolbar_segmentation = NavigationToolbar(self.canvas_segmentation, self)
-        toolbar_export_layout.addWidget(self.toolbar_segmentation)
+        playback_layout.addWidget(self.play_button_segmentation)
+
+        self.seg_export_container = QWidget(self.segmentation_tab)
+        self.seg_export_container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        export_layout = QHBoxLayout(self.seg_export_container)
+        export_layout.setContentsMargins(0, 0, 0, 0)
+        export_layout.setSpacing(4)
         # Export Segmentation Image button
         self.export_segmentation_image_button = QPushButton("Export Image", self)
+        self.export_segmentation_image_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.export_segmentation_image_button.clicked.connect(self.export_segmentation_image)
-        toolbar_export_layout.addWidget(self.export_segmentation_image_button)
+        export_layout.addWidget(self.export_segmentation_image_button, 1)
         # Export Mask as TIFF button (added next to segmentation export)
         self.export_mask_button = QPushButton("Export Mask", self)
+        self.export_mask_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.export_mask_button.clicked.connect(self.export_mask_as_tiff)
-        toolbar_export_layout.addWidget(self.export_mask_button)
-        left_controls_layout.addLayout(toolbar_export_layout)
+        export_layout.addWidget(self.export_mask_button, 1)
+
+        bottom_controls_layout.addWidget(self.seg_playback_container, stretch=3)
+        bottom_controls_layout.addWidget(self.seg_export_container, stretch=1)
+        left_controls_layout.addLayout(bottom_controls_layout)
         left_layout.addLayout(left_controls_layout)
         
         # RIGHT PANEL: Segmentation Methods & Source Toggle
@@ -7489,26 +7838,80 @@ class MicroLiveGUI(QMainWindow):
         
         # Add the tabs with stretch factor so they expand to fill available space
         right_layout.addWidget(self.segmentation_method_tabs, stretch=1)
-        
-        # =====================================================================
-        # MAXIMUM PROJECTION GROUP (below sub-tabs)
-        # =====================================================================
-        max_proj_group = QGroupBox("Maximum Projection")
-        max_proj_layout = QVBoxLayout()
-        self.use_max_proj_checkbox = QCheckBox("Use Max Projection for Segmentation")
+
+        # Shared large display toggles: sit directly under Watershed Size Adjust
+        # (and follow the active segmentation sub-tab across all 5 methods)
+        self.use_max_proj_checkbox = QCheckBox("Use Max Projection for Segmentation", self.segmentation_tab)
         self.use_max_proj_checkbox.blockSignals(True)
         self.use_max_proj_checkbox.setChecked(True)
         self.use_max_proj_checkbox.blockSignals(False)
+        self.use_max_proj_checkbox.hide()
         self.use_max_proj_checkbox.stateChanged.connect(self.update_segmentation_source)
-        max_proj_layout.addWidget(self.use_max_proj_checkbox)
-        self.max_proj_status_label = QLabel("Max projection is ON (T+Z)")
-        self.max_proj_status_label.setStyleSheet("color: limegreen")
-        max_proj_layout.addWidget(self.max_proj_status_label)
-        max_proj_group.setLayout(max_proj_layout)
-        right_layout.addWidget(max_proj_group)
-        
-        # No stretch at the end - let the tabs expand to fill available space
+
+        self.seg_display_toggles_bar = QWidget(self.segmentation_tab)
+        seg_display_toggles_layout = QHBoxLayout(self.seg_display_toggles_bar)
+        seg_display_toggles_layout.setContentsMargins(0, 8, 0, 0)
+        seg_display_toggles_layout.setSpacing(8)
+
+        self.seg_max_proj_button = QPushButton("Max Projection", self.seg_display_toggles_bar)
+        self.seg_max_proj_button.setProperty("segLargeToggle", True)
+        self.seg_max_proj_button.setCheckable(True)
+        self.seg_max_proj_button.setChecked(True)
+        self.seg_max_proj_button.setCursor(Qt.PointingHandCursor)
+        self.seg_max_proj_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.seg_max_proj_button.setMinimumHeight(36)
+        self.seg_max_proj_button.setToolTip(
+            "Toggle T+Z maximum projection for segmentation:\n"
+            "• ON: Project across all frames and Z-slices (locks time/Z sliders).\n"
+            "• OFF: Segment and view the currently selected frame/Z-slice."
+        )
+        self.seg_max_proj_button.toggled.connect(
+            lambda checked: self.use_max_proj_checkbox.setChecked(checked)
+            if self.use_max_proj_checkbox.isChecked() != checked else None
+        )
+        seg_display_toggles_layout.addWidget(self.seg_max_proj_button, 1)
+
+        self.seg_show_mask_button = QPushButton("Show Mask", self.seg_display_toggles_bar)
+        self.seg_show_mask_button.setProperty("segLargeToggle", True)
+        self.seg_show_mask_button.setCheckable(True)
+        self.seg_show_mask_button.setChecked(True)
+        self.seg_show_mask_button.setCursor(Qt.PointingHandCursor)
+        self.seg_show_mask_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.seg_show_mask_button.setMinimumHeight(36)
+        self.seg_show_mask_button.setToolTip(
+            "Show or hide the segmentation mask overlay (visual only; does not modify or clear masks)."
+        )
+        self.seg_show_mask_button.toggled.connect(self._on_seg_show_mask_toggled)
+        seg_display_toggles_layout.addWidget(self.seg_show_mask_button, 1)
+
+        self._seg_display_toggles_slots = {
+            0: (watershed_tab_layout, True),   # directly under Watershed Size Adjust
+            1: (cellpose_tab_layout, False),   # below Cellpose scroll area
+            2: (manual_tab_layout, True),      # directly under Manual controls
+            3: (import_tab_layout, True),      # directly under Import controls
+            4: (edit_tab_layout, False),       # below Edit scroll area
+        }
+        self._attach_seg_display_toggles(0)
         self.plot_segmentation()
+
+    def _attach_seg_display_toggles(self, subtab_index):
+        """Attach the shared Max Projection / Show Mask bar into the active sub-tab."""
+        bar = getattr(self, 'seg_display_toggles_bar', None)
+        slots = getattr(self, '_seg_display_toggles_slots', None)
+        if bar is None or not slots:
+            return
+        target_layout, before_stretch = slots.get(subtab_index, slots[0])
+        if target_layout.indexOf(bar) != -1:
+            bar.show()
+            return
+        for lay, _ in slots.values():
+            if lay.indexOf(bar) != -1:
+                lay.removeWidget(bar)
+        if before_stretch:
+            target_layout.insertWidget(max(0, target_layout.count() - 1), bar)
+        else:
+            target_layout.addWidget(bar)
+        bar.show()
 
     def _on_segmentation_subtab_changed(self, index):
         """Handle switching between segmentation method sub-tabs.
@@ -7520,6 +7923,7 @@ class MicroLiveGUI(QMainWindow):
             3 = Import (uses Cellpose-style display)
             4 = Edit (edit existing masks)
         """
+        self._attach_seg_display_toggles(index)
         if index == 4:  # Edit sub-tab
             self._exit_manual_mode()
             self.enter_edit_mode()
@@ -8037,7 +8441,7 @@ class MicroLiveGUI(QMainWindow):
         self.ax_segmentation.imshow(normalized_image, cmap=cmap_used, vmin=0, vmax=1)
         
         # Overlay the working mask with contours
-        if self.edit_working_mask is not None:
+        if getattr(self, 'segmentation_show_mask', True) and self.edit_working_mask is not None:
             mask = self.edit_working_mask
             unique_labels = np.unique(mask)
             unique_labels = unique_labels[unique_labels > 0]
@@ -8148,9 +8552,6 @@ class MicroLiveGUI(QMainWindow):
         """
         if getattr(event, 'button', None) not in (None, 1):
             return None
-        tb = getattr(self, 'toolbar_segmentation', None)
-        if tb is not None and getattr(tb, 'mode', ''):
-            return None
         if not self.edit_mode_active or self.edit_working_mask is None:
             return None
         h, w = self.edit_working_mask.shape
@@ -8232,8 +8633,7 @@ class MicroLiveGUI(QMainWindow):
                 if (gui_ev is not None and hasattr(gui_ev, 'buttons'))
                 else True
             )
-            tb = getattr(self, 'toolbar_segmentation', None)
-            if not qt_left_down or getattr(event, 'button', None) != 1 or (tb is not None and getattr(tb, 'mode', '')):
+            if not qt_left_down or getattr(event, 'button', None) != 1:
                 self.edit_is_drawing = False
                 self.edit_last_mouse_pos = None
                 self._update_edit_buttons_state()
@@ -8586,6 +8986,7 @@ class MicroLiveGUI(QMainWindow):
     def reset_segmentation_tab(self):
         self.figure_segmentation.clear()
         self.use_max_proj_for_segmentation = True
+        self.segmentation_show_mask = True
         self.segmentation_maxproj = None
         self._segmentation_maxproj_src_key = None
         self._watershed_mask_edited = False
@@ -8593,8 +8994,14 @@ class MicroLiveGUI(QMainWindow):
             self.use_max_proj_checkbox.blockSignals(True)
             self.use_max_proj_checkbox.setChecked(True)
             self.use_max_proj_checkbox.blockSignals(False)
-        if hasattr(self, 'max_proj_status_label'):
-            self.max_proj_status_label.setText("Max projection is ON (T+Z)")
+        if hasattr(self, 'seg_max_proj_button'):
+            self.seg_max_proj_button.blockSignals(True)
+            self.seg_max_proj_button.setChecked(True)
+            self.seg_max_proj_button.blockSignals(False)
+        if hasattr(self, 'seg_show_mask_button'):
+            self.seg_show_mask_button.blockSignals(True)
+            self.seg_show_mask_button.setChecked(True)
+            self.seg_show_mask_button.blockSignals(False)
         if hasattr(self, 'segmentation_time_slider'):
             self.segmentation_time_slider.setEnabled(False)
         if hasattr(self, 'play_button_segmentation'):
@@ -8611,8 +9018,18 @@ class MicroLiveGUI(QMainWindow):
         )
         self.canvas_segmentation.draw()
         self.segmentation_mask = None
+        self.segmentation_mode = "None"
+        self._active_mask_source = 'none'
+        self.masks_imported = False
+        self.segmentation_z_used_for_mask = -1
         self.segmentation_current_channel = 0
         self.segmentation_current_frame = 0
+        if hasattr(self, 'label_cyto_mask_status'):
+            self.label_cyto_mask_status.setText("No cytosol mask loaded")
+            self.label_cyto_mask_status.setStyleSheet(f"color: {self._semantic_color('muted')};")
+        if hasattr(self, 'label_nuc_mask_status'):
+            self.label_nuc_mask_status.setText("No nucleus mask loaded")
+            self.label_nuc_mask_status.setStyleSheet(f"color: {self._semantic_color('muted')};")
         if hasattr(self, 'segmentation_time_slider'):
             self.segmentation_time_slider.setValue(0)
         # Reset Z-slider to max projection (default)
@@ -8653,6 +9070,12 @@ class MicroLiveGUI(QMainWindow):
             self.edit_mask_selector.blockSignals(False)
         if hasattr(self, 'edit_instructions_group'):
             self.edit_instructions_group.setVisible(False)
+        if hasattr(self, 'edit_mask_info_label'):
+            self.edit_mask_info_label.setText("No mask selected")
+            self.edit_mask_info_label.setStyleSheet(f"color: {self._semantic_color('muted')}; font-size: 10px;")
+        if hasattr(self, 'edit_status_label'):
+            self.edit_status_label.setText("⚠ Select a mask to begin editing")
+            self.edit_status_label.setStyleSheet(f"color: {self._semantic_color('warn')};")
         
         # Reset Manual segmentation mode state
         self._exit_manual_mode()
@@ -8832,6 +9255,7 @@ class MicroLiveGUI(QMainWindow):
         # Step 2: Determine which image to apply correction to
         image_for_correction = self.registered_image if self.registered_image is not None else self.image_stack
         self.corrected_image = None
+        self._invalidate_fixed_display_contrast_cache()
         gc.collect()
 
         # Step 3: Apply correction using pre-calculated parameters from raw image
@@ -9028,11 +9452,17 @@ class MicroLiveGUI(QMainWindow):
         None
         """
         photobleaching_layout = QVBoxLayout(self.photobleaching_tab)
-        # Controls at the top
-        controls_layout = QHBoxLayout()
+        # Unified top control bar (Mode, Radius, Run, Export)
+        pb_bar = QFrame(self.photobleaching_tab)
+        pb_bar.setProperty("auroraControlCard", True)
+        pb_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        controls_layout = QHBoxLayout(pb_bar)
+        controls_layout.setContentsMargins(12, 8, 12, 8)
+        controls_layout.setSpacing(10)
         
         # Mode selection
         mode_label = QLabel("Mode:")
+        mode_label.setProperty("fieldLabel", True)
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["inside_cell", "outside_cell", "use_circular_region", "entire_image"])
         self.mode_combo.setCurrentText("entire_image")  # Default to entire_image mode
@@ -9040,10 +9470,11 @@ class MicroLiveGUI(QMainWindow):
         controls_layout.addWidget(mode_label)
         controls_layout.addWidget(self.mode_combo)
         
-        controls_layout.addSpacing(20)
+        controls_layout.addSpacing(12)
         
         # Radius slider (replaces spinbox)
         radius_label = QLabel("Radius:")
+        radius_label.setProperty("fieldLabel", True)
         self.photobleaching_radius_label = radius_label
         controls_layout.addWidget(radius_label)
         
@@ -9071,6 +9502,11 @@ class MicroLiveGUI(QMainWindow):
         
         controls_layout.addStretch()
         
+        # Export button alongside Run in the top card (reclaims full bottom row height)
+        self.export_photobleaching_button = QPushButton("Export Photobleaching Image", self)
+        self.export_photobleaching_button.clicked.connect(self.export_photobleaching_image)
+        controls_layout.addWidget(self.export_photobleaching_button)
+
         # Photobleaching run button - PROMINENT (styled like Registration button)
         self.run_photobleaching_button = QPushButton("Run Photobleaching")
         self.run_photobleaching_button.setMinimumHeight(40)
@@ -9094,8 +9530,8 @@ class MicroLiveGUI(QMainWindow):
         self.run_photobleaching_button.clicked.connect(self.compute_photobleaching)
         controls_layout.addWidget(self.run_photobleaching_button)
         
-        # Add controls layout on top
-        photobleaching_layout.addLayout(controls_layout)
+        # Add controls bar on top
+        photobleaching_layout.addWidget(pb_bar)
         
         # Main figure for photobleaching
         self.figure_photobleaching = Figure()
@@ -9113,20 +9549,7 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_photobleaching = FigureCanvas(self.figure_photobleaching)
         self.canvas_photobleaching.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_photobleaching.setMinimumSize(0, 0)
-        photobleaching_layout.addWidget(self.canvas_photobleaching)
-        
-        # Horizontal layout for toolbar + export
-        toolbar_and_export_layout = QHBoxLayout()
-        # Navigation toolbar
-        self.toolbar_photobleaching = NavigationToolbar(self.canvas_photobleaching, self)
-        toolbar_and_export_layout.addWidget(self.toolbar_photobleaching)
-        # Spacer
-        toolbar_and_export_layout.addStretch()
-        # Export button
-        self.export_photobleaching_button = QPushButton("Export Photobleaching Image", self)
-        self.export_photobleaching_button.clicked.connect(self.export_photobleaching_image)
-        toolbar_and_export_layout.addWidget(self.export_photobleaching_button)
-        photobleaching_layout.addLayout(toolbar_and_export_layout)
+        photobleaching_layout.addWidget(self.canvas_photobleaching, 1)
 
     def _update_photobleaching_mode_controls(self, mode_text=None):
         """Enable Radius slider controls only when using circular-region mode."""
@@ -9617,12 +10040,86 @@ class MicroLiveGUI(QMainWindow):
         self.threshold_slider.setMaximum(slider_max)
         if not hasattr(self, 'user_selected_threshold') or self.user_selected_threshold is None:
             self.threshold_slider.setValue(slider_min)
+            self._sync_threshold_spinbox(None)
         else:
             scale = self._threshold_slider_scale
             offset = self._threshold_slider_offset
             raw_pos = (float(self.user_selected_threshold) - offset) / scale if scale > 0 else 0.0
             self.threshold_slider.setValue(int(np.clip(round(raw_pos), slider_min, slider_max)))
+            self._sync_threshold_spinbox(float(self.user_selected_threshold))
         self.threshold_slider.blockSignals(prev_block)
+
+    def _sync_threshold_spinbox(self, actual_val=None):
+        """Sync the exact threshold spinbox to the slider range and active value."""
+        spin = getattr(self, 'threshold_value_spinbox', None)
+        slider = getattr(self, 'threshold_slider', None)
+        if spin is None or slider is None:
+            return
+        scale = float(getattr(self, '_threshold_slider_scale', 1.0) or 1.0)
+        offset = float(getattr(self, '_threshold_slider_offset', 0.0) or 0.0)
+        smin = slider.minimum()
+        smax = slider.maximum()
+        is_int = (scale == 1.0 and offset == 0.0)
+        min_v = float(smin) if is_int else float(offset + smin * scale)
+        max_v = float(smax) if is_int else float(offset + smax * scale)
+        if max_v <= min_v:
+            max_v = min_v + 1.0
+        span = max_v - min_v
+        if is_int:
+            step = float(max(1, int(round(span * 0.01))))
+            decimals = 0
+        else:
+            step = float(max(1e-3, round(span * 0.01, 4)))
+            decimals = 3
+        sentinel_min = min_v - step
+        prev = spin.blockSignals(True)
+        spin.setDecimals(decimals)
+        spin.setSingleStep(step)
+        spin.setRange(sentinel_min, max_v)
+        spin.setSpecialValueText("--")
+        if actual_val is None or not np.isfinite(actual_val):
+            spin.setValue(sentinel_min)
+        else:
+            clamped = float(np.clip(actual_val, min_v, max_v))
+            spin.setValue(clamped)
+        spin.blockSignals(prev)
+
+    def _step_threshold(self, direction):
+        """Nudge the spot detection threshold slider by 1% of its span (at least 1 tick)."""
+        slider = getattr(self, 'threshold_slider', None)
+        if slider is None:
+            return
+        smin, smax = slider.minimum(), slider.maximum()
+        if smax <= smin:
+            return
+        step = max(1, int(round((smax - smin) * 0.01)))
+        new_pos = int(np.clip(slider.value() + int(direction) * step, smin, smax))
+        if new_pos != slider.value():
+            slider.setValue(new_pos)
+        else:
+            self.update_threshold_value(new_pos)
+
+    def _on_threshold_spinbox_changed(self, val):
+        """Apply an exact typed/stepped threshold value to the slider and detector."""
+        spin = getattr(self, 'threshold_value_spinbox', None)
+        slider = getattr(self, 'threshold_slider', None)
+        if spin is None or slider is None or self.image_stack is None:
+            return
+        if val <= spin.minimum() + 1e-12:
+            return
+        scale = float(getattr(self, '_threshold_slider_scale', 1.0) or 1.0)
+        offset = float(getattr(self, '_threshold_slider_offset', 0.0) or 0.0)
+        pos_f = (float(val) - offset) / scale if scale > 0 else float(val)
+        pos = int(round(pos_f))
+        if pos > slider.maximum():
+            prev = slider.blockSignals(True)
+            slider.setMaximum(pos)
+            slider.blockSignals(prev)
+        pos = int(np.clip(pos, slider.minimum(), slider.maximum()))
+        prev = slider.blockSignals(True)
+        slider.setValue(pos)
+        slider.blockSignals(prev)
+        self.update_threshold_value(pos)
 
     def _on_threshold_slider_moved(self, value):
         """Update label immediately; debounce detection preview while dragging."""
@@ -9634,6 +10131,7 @@ class MicroLiveGUI(QMainWindow):
                 self.threshold_value_label.setText(f"Value: {value}")
             else:
                 self.threshold_value_label.setText(f"Value: {actual_val:.4g}")
+        self._sync_threshold_spinbox(actual_val)
         if self.threshold_slider.isSliderDown():
             self._threshold_debounce_timer.start()
         else:
@@ -9643,12 +10141,13 @@ class MicroLiveGUI(QMainWindow):
         scale = float(getattr(self, '_threshold_slider_scale', 1.0))
         offset = float(getattr(self, '_threshold_slider_offset', 0.0))
         actual_val = float(value) if (scale == 1.0 and offset == 0.0) else float(offset + value * scale)
-        # Update the threshold value label
+        # Update the threshold value label and exact spinbox
         if hasattr(self, 'threshold_value_label'):
             if scale == 1.0 and offset == 0.0:
                 self.threshold_value_label.setText(f"Value: {value}")
             else:
                 self.threshold_value_label.setText(f"Value: {actual_val:.4g}")
+        self._sync_threshold_spinbox(actual_val)
         
         if self.image_stack is None:
             self.ax_threshold_hist.clear()
@@ -9725,6 +10224,7 @@ class MicroLiveGUI(QMainWindow):
         if hasattr(self, 'threshold_value_label'):
             text = "Value: --" if getattr(self, 'use_fixed_threshold', False) else "Value: Auto"
             self.threshold_value_label.setText(text)
+        self._sync_threshold_spinbox(None)
         
         # Redraw histogram without threshold line
         self.update_threshold_histogram()
@@ -9879,6 +10379,7 @@ class MicroLiveGUI(QMainWindow):
                 thr_text = f"{threshold:.4g}"
             if hasattr(self, 'threshold_value_label'):
                 self.threshold_value_label.setText(f"Value: {thr_text}")
+            self._sync_threshold_spinbox(threshold)
 
             # Auto-run single frame detection
             self.detect_spots_in_current_frame()
@@ -10000,6 +10501,34 @@ class MicroLiveGUI(QMainWindow):
         # Store the updated values for tracking
         self.tracking_min_percentile = params['min_percentile']
         self.tracking_max_percentile = params['max_percentile']
+        self._sync_tracking_percentile_sliders()
+
+    def _sync_tracking_percentile_sliders(self):
+        """Mirror Tracking Min/Max Int spinbox values onto their paired horizontal sliders."""
+        min_sl = getattr(self, 'min_percentile_slider_tracking', None)
+        max_sl = getattr(self, 'max_percentile_slider_tracking', None)
+        min_sp = getattr(self, 'min_percentile_spinbox_tracking', None)
+        max_sp = getattr(self, 'max_percentile_spinbox_tracking', None)
+        if min_sl is not None and min_sp is not None:
+            prev = min_sl.blockSignals(True)
+            min_sl.setValue(int(np.clip(round(min_sp.value() * 10.0), min_sl.minimum(), min_sl.maximum())))
+            min_sl.blockSignals(prev)
+        if max_sl is not None and max_sp is not None:
+            prev = max_sl.blockSignals(True)
+            max_sl.setValue(int(np.clip(round(max_sp.value() * 20.0), max_sl.minimum(), max_sl.maximum())))
+            max_sl.blockSignals(prev)
+
+    def _reset_tracking_display_contrast(self):
+        """Restore default Tracking display intensity percentiles (0.1% - 99.95%)."""
+        if not hasattr(self, 'min_percentile_spinbox_tracking') or not hasattr(self, 'max_percentile_spinbox_tracking'):
+            return
+        self.min_percentile_spinbox_tracking.blockSignals(True)
+        self.max_percentile_spinbox_tracking.blockSignals(True)
+        self.min_percentile_spinbox_tracking.setValue(0.1)
+        self.max_percentile_spinbox_tracking.setValue(99.95)
+        self.min_percentile_spinbox_tracking.blockSignals(False)
+        self.max_percentile_spinbox_tracking.blockSignals(False)
+        self._on_tracking_percentile_spinbox_changed()
 
     def _on_tracking_percentile_spinbox_changed(self):
         """Sync Tracking-tab Min/Max Int spinbox edits to channel display params and redraw."""
@@ -10007,6 +10536,7 @@ class MicroLiveGUI(QMainWindow):
         max_val = self.max_percentile_spinbox_tracking.value()
         self.tracking_min_percentile = min_val
         self.tracking_max_percentile = max_val
+        self._sync_tracking_percentile_sliders()
         params = dict(self._get_channel_display_params(self.current_channel))
         params['min_percentile'] = min_val
         params['max_percentile'] = max_val
@@ -10123,31 +10653,13 @@ class MicroLiveGUI(QMainWindow):
         if self.image_stack is None:
             QMessageBox.warning(self, "No Image Loaded", "Please load an image first.")
             return
-        # Show progress dialog
-        progress = QProgressDialog("Performing spot detection ...", "Cancel", 0, 0, self)
-        progress.setWindowTitle("Spot Detection")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.show()
-        QApplication.processEvents()
-        # Determine DPI-based width for progress bar
-        screen = QGuiApplication.primaryScreen()
-        dpi = screen.logicalDotsPerInch()
-        pixels = int(2 * dpi)  # 2 inches
-        progress.setStyleSheet(f"QProgressBar {{ min-width: {pixels}px; min-height: 20px; }}")
         # Choose image source (tracking resolver honors the dropdown and records fallbacks)
         image_to_use, tracking_source_actual, tracking_source_requested = self._resolve_tracking_image_source()
         if image_to_use is None:
-            progress.close()
             QMessageBox.warning(self, "No Image Source", "No image source is available for spot detection.")
             return
-        if tracking_source_requested == "Photobleaching Corrected" and tracking_source_actual != 'photobleaching_corrected':
-            self.statusBar().showMessage(
-                f"Photobleaching-corrected image is unavailable; using {tracking_source_actual.replace('_', ' ')} image for detection.",
-                6000,
-            )
-        # Validate threshold before opening heavy tracking/progress work
+        # Validate threshold and calibration before opening progress dialog
         if not self._has_valid_selected_threshold(image_to_use):
-            progress.close()
             QMessageBox.warning(
                 self,
                 "Threshold Required",
@@ -10157,23 +10669,36 @@ class MicroLiveGUI(QMainWindow):
         try:
             list_voxels = self._get_validated_voxels()
         except ValueError as exc:
-            progress.close()
             QMessageBox.warning(self, "Calibration Required", str(exc))
             return
+        if tracking_source_requested == "Photobleaching Corrected" and tracking_source_actual != 'photobleaching_corrected':
+            self.statusBar().showMessage(
+                f"Photobleaching-corrected image is unavailable; using {tracking_source_actual.replace('_', ' ')} image for detection.",
+                6000,
+            )
         threshold_value = float(self.user_selected_threshold)
-        if self.use_maximum_projection:
-            image_to_use = np.max(image_to_use, axis=1, keepdims=True)
-        # Prepare masks and compartment flags for tracking (supports Cellpose, Imported, and Segmentation)
-        masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
-        ch_cyto, ch_nuc = self._get_active_compartment_channels()
-        if masks_complete is None and masks_nuc is None:
-            masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
-        self.tracking_channel = self.current_channel
-        self._sync_tracking_channel()
-        
+        # Show progress dialog
+        progress = QProgressDialog("Performing spot detection ...", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Spot Detection")
+        progress.setWindowModality(Qt.WindowModal)
+        screen = QGuiApplication.primaryScreen()
+        dpi = screen.logicalDotsPerInch() if screen is not None else 96.0
+        pixels = int(2 * dpi)  # 2 inches
+        progress.setStyleSheet(f"QProgressBar {{ min-width: {pixels}px; min-height: 20px; }}")
+        progress.show()
+        QApplication.processEvents()
         # Run spot detection (no linking)
         self._analysis_busy = True
         try:
+            if self.use_maximum_projection:
+                image_to_use = np.max(image_to_use, axis=1, keepdims=True)
+            # Prepare masks and compartment flags for tracking (supports Cellpose, Imported, and Segmentation)
+            masks_complete, masks_nuc, masks_cyto_no_nuc = self._get_tracking_masks()
+            ch_cyto, ch_nuc = self._get_active_compartment_channels()
+            if masks_complete is None and masks_nuc is None:
+                masks_complete = np.ones(self.image_stack.shape[2:4], dtype=int)
+            self.tracking_channel = self.current_channel
+            self._sync_tracking_channel()
             list_dataframes_trajectories, _ = mi.ParticleTracking(
                 image=image_to_use,
                 channels_spots=[self.current_channel],
@@ -10200,6 +10725,9 @@ class MicroLiveGUI(QMainWindow):
                 snr_method=self.snr_method,
                 use_fixed_threshold=self.use_fixed_threshold,
             ).run()
+        except Exception as exc:
+            QMessageBox.critical(self, "Spot Detection Error", f"An error occurred during spot detection:\n{exc}")
+            return
         finally:
             self._analysis_busy = False
             progress.close()
@@ -10314,45 +10842,51 @@ class MicroLiveGUI(QMainWindow):
             QMessageBox.information(self, "No Spots Detected", "No spots were detected in any frame.")
         # Optional random-mode run
         if getattr(self, 'random_mode_enabled', False):
-            random_tracking = mi.ParticleTracking(
-                image=image_to_use,
-                channels_spots=[self.current_channel],
-                masks=masks_complete,
-                masks_nuclei=masks_nuc,
-                masks_cytosol_no_nuclei=masks_cyto_no_nuc,
-                list_voxels=self._get_validated_voxels(),
-                memory=self.memory,
-                channels_cytosol=ch_cyto,
-                channels_nucleus=ch_nuc,
-                min_length_trajectory=self.min_length_trajectory,
-                threshold_for_spot_detection=threshold_value,
-                yx_spot_size_in_px=self.yx_spot_size_in_px,
-                z_spot_size_in_px=self.z_spot_size_in_px,
-                cluster_radius_nm=self.cluster_radius_nm,
-                maximum_spots_cluster=self.maximum_spots_cluster,
-                separate_clusters_and_spots=self.separate_clusters_and_spots,
-                maximum_range_search_pixels=self.maximum_range_search_pixels,
-                use_maximum_projection=self.use_maximum_projection,
-                use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
-                use_fixed_threshold=self.use_fixed_threshold,
-                link_particles=False,
-                generate_random_particles=True,
-                number_of_random_particles_trajectories=self.random_points_input.value(),
-                step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
-                fast_gaussian_fit=self.fast_gaussian_fit,
-                snr_method=self.snr_method,
-            )
-            rand_list, _ = random_tracking.run()
-            rand_df = rand_list[0] if rand_list else pd.DataFrame()
-            if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
-                self.multi_channel_random_data = {}
-            if not rand_df.empty:
-                rand_df = rand_df.copy()
-                rand_df['spot_type'] = self.current_channel
-                self.multi_channel_random_data[self.current_channel] = rand_df
-            else:
-                self.multi_channel_random_data.pop(self.current_channel, None)
-            self._rebuild_combined_random_dataframe()
+            self._analysis_busy = True
+            try:
+                random_tracking = mi.ParticleTracking(
+                    image=image_to_use,
+                    channels_spots=[self.current_channel],
+                    masks=masks_complete,
+                    masks_nuclei=masks_nuc,
+                    masks_cytosol_no_nuclei=masks_cyto_no_nuc,
+                    list_voxels=list_voxels,
+                    memory=self.memory,
+                    channels_cytosol=ch_cyto,
+                    channels_nucleus=ch_nuc,
+                    min_length_trajectory=self.min_length_trajectory,
+                    threshold_for_spot_detection=threshold_value,
+                    yx_spot_size_in_px=self.yx_spot_size_in_px,
+                    z_spot_size_in_px=self.z_spot_size_in_px,
+                    cluster_radius_nm=self.cluster_radius_nm,
+                    maximum_spots_cluster=self.maximum_spots_cluster,
+                    separate_clusters_and_spots=self.separate_clusters_and_spots,
+                    maximum_range_search_pixels=self.maximum_range_search_pixels,
+                    use_maximum_projection=self.use_maximum_projection,
+                    use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
+                    use_fixed_threshold=self.use_fixed_threshold,
+                    link_particles=False,
+                    generate_random_particles=True,
+                    number_of_random_particles_trajectories=self.random_points_input.value(),
+                    step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
+                    fast_gaussian_fit=self.fast_gaussian_fit,
+                    snr_method=self.snr_method,
+                )
+                rand_list, _ = random_tracking.run()
+                rand_df = rand_list[0] if rand_list else pd.DataFrame()
+                if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
+                    self.multi_channel_random_data = {}
+                if not rand_df.empty:
+                    rand_df = rand_df.copy()
+                    rand_df['spot_type'] = self.current_channel
+                    self.multi_channel_random_data[self.current_channel] = rand_df
+                else:
+                    self.multi_channel_random_data.pop(self.current_channel, None)
+                self._rebuild_combined_random_dataframe()
+            except Exception as exc:
+                QMessageBox.warning(self, "Random Control Warning", f"Random spot generation failed:\n{exc}")
+            finally:
+                self._analysis_busy = False
         # Refresh relevant UI after detection
         self.plot_tracking()
         self.populate_colocalization_channels()
@@ -10429,6 +10963,14 @@ class MicroLiveGUI(QMainWindow):
             if hasattr(self, 'max_percentile_spinbox_tracking')
             else self.tracking_max_percentile
         )
+        fixed_bounds = None
+        if not getattr(self, 'display_auto_stretch', True):
+            fixed_bounds = self._get_fixed_display_contrast_bounds(
+                image_to_use,
+                [ch],
+                z_val,
+                lambda _c: (min_p, max_p),
+            )
         normalized_image = self._normalize_2d_slice_for_display(
             display_image,
             ch,
@@ -10436,6 +10978,7 @@ class MicroLiveGUI(QMainWindow):
             max_percentile=max_p,
             roi_bounds=self.tracking_zoom_roi,
             dtype=np.float32,
+            fixed_bounds=fixed_bounds,
         )
         if self.tracking_remove_background_checkbox.isChecked() and self.active_mask is not None:
             mask = (self.active_mask > 0).astype(np.float32)
@@ -10881,14 +11424,15 @@ class MicroLiveGUI(QMainWindow):
                                                              color=color, fontsize=6, ha='center', va='center',
                                                              fontweight='bold', alpha=0.9))
         if self.tracking_time_text_checkbox.isChecked():
-            current_time = self.current_frame * (float(self.time_interval_value) if self.time_interval_value else 1)
-            time_str = self._format_time_interval(current_time, reference_interval=self.time_interval_value)
+            ref_dt = float(self.time_interval_value) if self.time_interval_value else 1.0
+            current_time = self.current_frame * ref_dt
+            time_str = self._format_time_interval(current_time, reference_interval=ref_dt)
             dyn.append(self.ax_tracking.text(0.05, 0.99, time_str,
                                              transform=self.ax_tracking.transAxes,
                                              verticalalignment='top',
                                              color='white',
                                              fontsize=12,
-                                             bbox=dict(facecolor='black', alpha=0.5, pad=2)))
+                                             bbox=dict(facecolor='black', edgecolor='none', alpha=0.5, pad=2)))
         self.ax_tracking.axis('off')
         
         # Run tight_layout only when figure geometry or image shape changes
@@ -11177,45 +11721,51 @@ class MicroLiveGUI(QMainWindow):
             self._analysis_busy = False
             progress.close()
         if hasattr(self, 'random_mode_enabled') and self.random_mode_enabled:
-            random_tracking = mi.ParticleTracking(
-                image=image_to_use,
-                channels_spots=[tracking_channel_for_run],
-                masks=masks_complete,
-                masks_nuclei=masks_nuc,
-                masks_cytosol_no_nuclei=masks_cyto_no_nuc,
-                list_voxels=list_voxels,
-                memory=self.memory,
-                channels_cytosol=ch_cyto,
-                channels_nucleus=ch_nuc,
-                min_length_trajectory=self.min_length_trajectory,
-                threshold_for_spot_detection=starting_threshold,
-                yx_spot_size_in_px=self.yx_spot_size_in_px,
-                z_spot_size_in_px=self.z_spot_size_in_px,
-                cluster_radius_nm=self.cluster_radius_nm,
-                maximum_spots_cluster=self.maximum_spots_cluster,
-                separate_clusters_and_spots=self.separate_clusters_and_spots,
-                maximum_range_search_pixels=self.maximum_range_search_pixels,
-                use_maximum_projection=self.use_maximum_projection,
-                use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
-                use_fixed_threshold=self.use_fixed_threshold,
-                link_particles=True,
-                generate_random_particles=True,
-                number_of_random_particles_trajectories=self.random_points_input.value(),
-                step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
-                fast_gaussian_fit=self.fast_gaussian_fit,
-                snr_method=self.snr_method,
-            )
-            random_df_list, _ = random_tracking.run()
-            rand_df = random_df_list[0] if random_df_list else pd.DataFrame()
-            if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
-                self.multi_channel_random_data = {}
-            if not rand_df.empty:
-                rand_df = rand_df.copy()
-                rand_df['spot_type'] = tracking_channel_for_run
-                self.multi_channel_random_data[tracking_channel_for_run] = rand_df
-            else:
-                self.multi_channel_random_data.pop(tracking_channel_for_run, None)
-            self._rebuild_combined_random_dataframe()
+            self._analysis_busy = True
+            try:
+                random_tracking = mi.ParticleTracking(
+                    image=image_to_use,
+                    channels_spots=[tracking_channel_for_run],
+                    masks=masks_complete,
+                    masks_nuclei=masks_nuc,
+                    masks_cytosol_no_nuclei=masks_cyto_no_nuc,
+                    list_voxels=list_voxels,
+                    memory=self.memory,
+                    channels_cytosol=ch_cyto,
+                    channels_nucleus=ch_nuc,
+                    min_length_trajectory=self.min_length_trajectory,
+                    threshold_for_spot_detection=starting_threshold,
+                    yx_spot_size_in_px=self.yx_spot_size_in_px,
+                    z_spot_size_in_px=self.z_spot_size_in_px,
+                    cluster_radius_nm=self.cluster_radius_nm,
+                    maximum_spots_cluster=self.maximum_spots_cluster,
+                    separate_clusters_and_spots=self.separate_clusters_and_spots,
+                    maximum_range_search_pixels=self.maximum_range_search_pixels,
+                    use_maximum_projection=self.use_maximum_projection,
+                    use_fixed_size_for_intensity_calculation=self.use_fixed_size_for_intensity_calculation,
+                    use_fixed_threshold=self.use_fixed_threshold,
+                    link_particles=True,
+                    generate_random_particles=True,
+                    number_of_random_particles_trajectories=self.random_points_input.value(),
+                    step_size_in_sec=float(self.time_interval_value) if self.time_interval_value is not None else 1.0,
+                    fast_gaussian_fit=self.fast_gaussian_fit,
+                    snr_method=self.snr_method,
+                )
+                random_df_list, _ = random_tracking.run()
+                rand_df = random_df_list[0] if random_df_list else pd.DataFrame()
+                if not hasattr(self, 'multi_channel_random_data') or self.multi_channel_random_data is None:
+                    self.multi_channel_random_data = {}
+                if not rand_df.empty:
+                    rand_df = rand_df.copy()
+                    rand_df['spot_type'] = tracking_channel_for_run
+                    self.multi_channel_random_data[tracking_channel_for_run] = rand_df
+                else:
+                    self.multi_channel_random_data.pop(tracking_channel_for_run, None)
+                self._rebuild_combined_random_dataframe()
+            except Exception as exc:
+                QMessageBox.warning(self, "Random Control Warning", f"Random spot generation failed:\n{exc}")
+            finally:
+                self._analysis_busy = False
 
     def on_tracking_finished_with_progress(self, list_dataframes_trajectories, progress_dialog):
         self.on_tracking_finished(list_dataframes_trajectories)
@@ -11552,6 +12102,23 @@ class MicroLiveGUI(QMainWindow):
         self.correlation_results = []
         self._update_tracked_channels_list()
 
+    def _bind_display_overlay_toggle(self, button, checkbox):
+        """Bidirectionally sync an Import overlay toggle button with its hidden QCheckBox."""
+        def _on_btn_toggled(checked):
+            if checkbox.isChecked() != checked:
+                checkbox.setChecked(checked)
+
+        def _on_cb_toggled(checked):
+            if button.isChecked() != checked:
+                prev = button.blockSignals(True)
+                button.setChecked(checked)
+                button.blockSignals(prev)
+            if self.image_stack is not None:
+                self.plot_image()
+
+        button.toggled.connect(_on_btn_toggled)
+        checkbox.toggled.connect(_on_cb_toggled)
+
     def _bind_tracking_overlay_toggle(self, bar, checkbox, tooltip=None):
         """Create a compact checkable toolbar pill bound bidirectionally to a QCheckBox."""
         btn = QToolButton(bar)
@@ -11559,6 +12126,7 @@ class MicroLiveGUI(QMainWindow):
         btn.setText(checkbox.text())
         btn.setCheckable(True)
         btn.setChecked(checkbox.isChecked())
+        btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         btn.setCursor(Qt.PointingHandCursor)
         if tooltip is not None:
             checkbox.setToolTip(tooltip)
@@ -11634,7 +12202,7 @@ class MicroLiveGUI(QMainWindow):
             • Matplotlib FigureCanvas for live tracking display (black background).  
             • Intensity percentile controls (min 0–50%, max 90–100%) with spinboxes that update the display.  
             • Channel selection buttons (dynamically generated).  
-            • Time slider with play/pause button for frame navigation.  
+            • Time slider with play/pause button and synced Auto-Stretch toggle (`self.auto_stretch_tracking_button`).  
             • Export buttons for tracking DataFrame, static image, and video.  
             • Compact overlay toolbar (#compactCanvasToolbar) with checkable pills for
               Spots (shortcut: S), Trajectories, Masks, All Channels, Remove Background,
@@ -11663,12 +12231,13 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_min_percentile = self.display_min_percentile
         self.tracking_max_percentile = self.display_max_percentile
         tracking_main_layout = QHBoxLayout(self.tracking_tab)
-        # Left side: image display, time slider, play button, export buttons, etc.
+        # Left side: image display, contrast bar, playback/channels, export, overlay bar
         tracking_left_layout = QVBoxLayout()
-        tracking_main_layout.addLayout(tracking_left_layout, 3)
-        # Right side: scroll area for tracking parameters
+        tracking_left_layout.setSpacing(6)
+        tracking_main_layout.addLayout(tracking_left_layout, 7)
+        # Right side: compact scroll area for tracking parameters
         tracking_right_layout = QVBoxLayout()
-        tracking_main_layout.addLayout(tracking_right_layout, 2)
+        tracking_main_layout.addLayout(tracking_right_layout, 4)
         # Left side: Tracking Figure and Canvas
         self.figure_tracking = Figure(figsize=(8, 8))
         self.ax_tracking = self.figure_tracking.add_subplot(111)
@@ -11714,95 +12283,8 @@ class MicroLiveGUI(QMainWindow):
         z_slider_layout_tracking.addWidget(self.z_label_tracking)
         
         canvas_slider_layout_tracking.addWidget(z_slider_container_tracking)
-        tracking_left_layout.addLayout(canvas_slider_layout_tracking)
-        # Intensity percentile controls (spinboxes) for Tracking tab
-        spin_layout = QHBoxLayout()
-        # Min percentile spinbox (0–50%)
-        self.min_percentile_spinbox_tracking = QDoubleSpinBox(self)
-        self.min_percentile_spinbox_tracking.setRange(0.0, 90.0)
-        self.min_percentile_spinbox_tracking.setSingleStep(0.1)
-        self.min_percentile_spinbox_tracking.setSuffix("%")
-        self.min_percentile_spinbox_tracking.setValue(self.tracking_min_percentile)
-        self.min_percentile_spinbox_tracking.valueChanged.connect(
-            lambda _v: self._on_tracking_percentile_spinbox_changed()
-        )
-        spin_layout.addWidget(QLabel("Min Int", self))
-        spin_layout.addWidget(self.min_percentile_spinbox_tracking)
-        # Max percentile spinbox (90–100%)
-        self.max_percentile_spinbox_tracking = QDoubleSpinBox(self)
-        self.max_percentile_spinbox_tracking.setRange(90.0, 100.0)
-        self.max_percentile_spinbox_tracking.setSingleStep(0.05)
-        self.max_percentile_spinbox_tracking.setSuffix("%")
-        self.max_percentile_spinbox_tracking.setValue(self.tracking_max_percentile)
-        self.max_percentile_spinbox_tracking.valueChanged.connect(
-            lambda _v: self._on_tracking_percentile_spinbox_changed()
-        )
-        spin_layout.addWidget(QLabel("Max Int", self))
-        spin_layout.addWidget(self.max_percentile_spinbox_tracking)
+        tracking_left_layout.addLayout(canvas_slider_layout_tracking, 1)
 
-        # Compact 2D/3D mode switch. Off means 2D maximum projection (the
-        # default); on means full 3D volume processing. Keep it beside the
-        # intensity controls so it does not consume parameter-panel space.
-        spin_layout.addStretch(1)
-        mode_label = QLabel("Mode", self)
-        mode_label.setObjectName("trackingModeLabel")
-        self.tracking_mode_toggle = QCheckBox(
-            "2D" if self.use_maximum_projection else "3D", self
-        )
-        self.tracking_mode_toggle.setObjectName("trackingModeToggle")
-        self.tracking_mode_toggle.setMinimumSize(84, 26)
-        self.tracking_mode_toggle.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.tracking_mode_toggle.setChecked(not self.use_maximum_projection)
-        self.tracking_mode_toggle.setToolTip(
-            "Off: 2D maximum projection\nOn: 3D volume processing"
-        )
-        self.tracking_mode_toggle.setAccessibleName(
-            "Tracking mode toggle: off is 2D projection and on is 3D volume"
-        )
-        self.tracking_mode_toggle.stateChanged.connect(
-            self._on_tracking_mode_toggle_changed
-        )
-        spin_layout.addWidget(mode_label)
-        spin_layout.addWidget(self.tracking_mode_toggle)
-        tracking_left_layout.addLayout(spin_layout)
-
-        # Channel buttons horizontally
-        self.channel_buttons_tracking = []
-        self.channel_buttons_layout_tracking = QHBoxLayout()
-        tracking_left_layout.addLayout(self.channel_buttons_layout_tracking)
-        # Time slider + play button
-        controls_layout = QHBoxLayout()
-        tracking_left_layout.addLayout(controls_layout)
-        self.time_slider_tracking = QSlider(self)
-        self.time_slider_tracking.setOrientation(Qt.Horizontal)
-        self.time_slider_tracking.setMinimum(0)
-        self.time_slider_tracking.setMaximum(100)
-        self.time_slider_tracking.setTickPosition(QSlider.TicksBelow)
-        self.time_slider_tracking.setTickInterval(10)
-        self.time_slider_tracking.valueChanged.connect(self.update_frame)
-        self.time_slider_tracking.sliderReleased.connect(self._on_tracking_time_slider_released)
-        controls_layout.addWidget(self.time_slider_tracking)
-        
-        self.frame_label_tracking = QLabel("0/0")
-        self.frame_label_tracking.setMinimumWidth(50)
-        controls_layout.addWidget(self.frame_label_tracking)
-        
-        self.play_button_tracking = QPushButton("Play", self)
-        self.play_button_tracking.clicked.connect(self.play_pause_tracking)
-        controls_layout.addWidget(self.play_button_tracking)
-        # Export buttons
-        export_buttons_layout = QHBoxLayout()
-        tracking_left_layout.addLayout(export_buttons_layout)
-        self.export_data_button = QPushButton("Export DataFrame", self)
-        self.export_data_button.clicked.connect(self.export_tracking_data)
-        export_buttons_layout.addWidget(self.export_data_button)
-        self.export_tracking_image_button = QPushButton("Export Image", self)
-        self.export_tracking_image_button.clicked.connect(self.export_tracking_image)
-        export_buttons_layout.addWidget(self.export_tracking_image_button)
-        # After adding export tracking data and export tracking image buttons:
-        self.export_tracking_video_button = QPushButton("Export Video", self)
-        self.export_tracking_video_button.clicked.connect(self.export_tracking_video)
-        export_buttons_layout.addWidget(self.export_tracking_video_button)
         # Backing checkboxes for primary overlay toggles (kept alive for API/test compatibility;
         # presented visually as compact checkable pills in tracking_overlay_bar).
         self.tracking_show_spots_checkbox = QCheckBox("Spots", self.tracking_tab)
@@ -11821,53 +12303,75 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_remove_background_checkbox.setChecked(False)
         self.tracking_remove_background_checkbox.hide()
 
-        # Compact Aurora overlay pill bar + Labels dropdown menu
+        # Row 1 (directly below image, above Min/Max): overlay pills + Auto-Stretch + Labels menu
         self.tracking_overlay_bar = QFrame(self.tracking_tab)
         self.tracking_overlay_bar.setObjectName("compactCanvasToolbar")
         self.tracking_overlay_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         overlay_layout = QHBoxLayout(self.tracking_overlay_bar)
-        overlay_layout.setContentsMargins(6, 3, 6, 3)
-        overlay_layout.setSpacing(4)
+        overlay_layout.setContentsMargins(6, 4, 6, 4)
+        overlay_layout.setSpacing(5)
 
         self.tracking_spots_button = self._bind_tracking_overlay_toggle(
             self.tracking_overlay_bar,
             self.tracking_show_spots_checkbox,
             "Show or hide detected and tracked spot markers (Shortcut: S)",
         )
-        overlay_layout.addWidget(self.tracking_spots_button)
+        overlay_layout.addWidget(self.tracking_spots_button, 9)
         self.tracking_trajectories_button = self._bind_tracking_overlay_toggle(
             self.tracking_overlay_bar,
             self.show_trajectories_checkbox,
             "Show or hide particle trajectories up to the current frame",
         )
-        overlay_layout.addWidget(self.tracking_trajectories_button)
+        overlay_layout.addWidget(self.tracking_trajectories_button, 14)
         self.tracking_masks_button = self._bind_tracking_overlay_toggle(
             self.tracking_overlay_bar,
             self.tracking_show_masks_checkbox,
             "Show or hide segmentation mask contours and cell IDs",
         )
-        overlay_layout.addWidget(self.tracking_masks_button)
+        overlay_layout.addWidget(self.tracking_masks_button, 9)
         self.tracking_all_channels_button = self._bind_tracking_overlay_toggle(
             self.tracking_overlay_bar,
             self.tracking_show_all_channels_checkbox,
             "Show spots from all tracked channels (uncheck to see only current channel)",
         )
-        overlay_layout.addWidget(self.tracking_all_channels_button)
+        overlay_layout.addWidget(self.tracking_all_channels_button, 14)
         self.tracking_remove_bg_button = self._bind_tracking_overlay_toggle(
             self.tracking_overlay_bar,
             self.tracking_remove_background_checkbox,
             "Mask pixels outside segmented cells to black",
         )
-        overlay_layout.addWidget(self.tracking_remove_bg_button)
+        overlay_layout.addWidget(self.tracking_remove_bg_button, 20)
 
-        overlay_layout.addStretch(1)
+        self.auto_stretch_tracking_button = QToolButton(self.tracking_overlay_bar)
+        self.auto_stretch_tracking_button.setObjectName("compactCanvasTool")
+        self.auto_stretch_tracking_button.setText("Auto-Stretch")
+        self.auto_stretch_tracking_button.setCheckable(True)
+        self.auto_stretch_tracking_button.setChecked(True)
+        self.auto_stretch_tracking_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.auto_stretch_tracking_button.setCursor(Qt.PointingHandCursor)
+        self.auto_stretch_tracking_button.setToolTip(
+            "Display contrast mode (visual only; does not modify tracking thresholds or data):\n"
+            "• ON: Auto-stretch each frame independently using Min/Max Int.\n"
+            "• OFF: Lock movie-wide fixed contrast per channel across all frames (no flicker)."
+        )
+        self.auto_stretch_tracking_button.toggled.connect(self._on_auto_stretch_toggled)
+        overlay_layout.addWidget(self.auto_stretch_tracking_button, 15)
+
+        overlay_divider = QFrame(self.tracking_overlay_bar)
+        overlay_divider.setProperty("auroraDivider", True)
+        overlay_divider.setFrameShape(QFrame.NoFrame)
+        overlay_divider.setFixedSize(1, 18)
+        overlay_layout.addWidget(overlay_divider)
 
         self.tracking_labels_button = QToolButton(self.tracking_overlay_bar)
         self.tracking_labels_button.setObjectName("compactCanvasTool")
+        self.tracking_labels_button.setProperty("popupButton", True)
         self.tracking_labels_button.setText("Labels")
         self.tracking_labels_button.setCheckable(True)
         self.tracking_labels_button.setChecked(False)
         self.tracking_labels_button.setPopupMode(QToolButton.InstantPopup)
+        self.tracking_labels_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.tracking_labels_button.setMinimumWidth(_aurora_metric(88, 96))
         self.tracking_labels_button.setCursor(Qt.PointingHandCursor)
         self.tracking_labels_button.setToolTip(
             "Show or hide spot annotations (Cluster Size, Intensity, Particle ID) and Time Stamp"
@@ -11875,19 +12379,35 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_labels_button.toggled.connect(lambda _c: self._sync_tracking_labels_button())
 
         self.tracking_labels_menu = QMenu(self.tracking_labels_button)
+        self.tracking_labels_menu.setObjectName("trackingLabelsMenu")
         labels_panel = QWidget(self.tracking_labels_menu)
+        labels_panel.setObjectName("transparentContainer")
         labels_layout = QVBoxLayout(labels_panel)
-        labels_layout.setContentsMargins(10, 8, 14, 8)
+        labels_layout.setContentsMargins(10, 8, 12, 8)
         labels_layout.setSpacing(6)
+
+        labels_header = QLabel("Spot & Frame Labels", labels_panel)
+        labels_header.setProperty("fieldLabel", True)
+        labels_layout.addWidget(labels_header)
+
+        labels_divider = QFrame(labels_panel)
+        labels_divider.setProperty("auroraDivider", True)
+        labels_divider.setFrameShape(QFrame.NoFrame)
+        labels_divider.setFixedHeight(1)
+        labels_layout.addWidget(labels_divider)
 
         self.show_cluster_size_checkbox = QCheckBox("Cluster Size", labels_panel)
         self.show_cluster_size_checkbox.setChecked(False)
+        self.show_cluster_size_checkbox.setToolTip("Annotate each spot with its estimated cluster size")
         self.show_intensity_checkbox = QCheckBox("Intensity", labels_panel)
         self.show_intensity_checkbox.setChecked(False)
+        self.show_intensity_checkbox.setToolTip("Annotate each spot with its measured fluorescence intensity")
         self.show_particle_id_checkbox = QCheckBox("Particle ID", labels_panel)
         self.show_particle_id_checkbox.setChecked(False)
+        self.show_particle_id_checkbox.setToolTip("Annotate each tracked spot with its particle identifier")
         self.tracking_time_text_checkbox = QCheckBox("Time Stamp", labels_panel)
         self.tracking_time_text_checkbox.setChecked(False)
+        self.tracking_time_text_checkbox.setToolTip("Show the elapsed timestamp overlay on the frame")
 
         for label_cb in (
             self.show_cluster_size_checkbox,
@@ -11903,53 +12423,200 @@ class MicroLiveGUI(QMainWindow):
         labels_action.setDefaultWidget(labels_panel)
         self.tracking_labels_menu.addAction(labels_action)
         self.tracking_labels_button.setMenu(self.tracking_labels_menu)
-        overlay_layout.addWidget(self.tracking_labels_button)
+        overlay_layout.addWidget(self.tracking_labels_button, 14)
 
         tracking_left_layout.addWidget(self.tracking_overlay_bar)
 
         self.tracking_spots_shortcut = QShortcut(QKeySequence("S"), self.tracking_tab)
         self.tracking_spots_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.tracking_spots_shortcut.activated.connect(self._toggle_tracking_spots_shortcut)
-        # RIGHT PANEL: Scroll Area for Parameters
+
+        # Row 2: Unified Display Intensity Card: smooth Min/Max sliders + spinboxes + Reset + 2D/3D Mode
+        self.tracking_intensity_bar = QFrame(self.tracking_tab)
+        self.tracking_intensity_bar.setProperty("auroraControlCard", True)
+        self.tracking_intensity_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        spin_layout = QHBoxLayout(self.tracking_intensity_bar)
+        spin_layout.setContentsMargins(8, 4, 8, 4)
+        spin_layout.setSpacing(6)
+
+        def _trk_lbl(text):
+            lbl = QLabel(text, self.tracking_intensity_bar)
+            lbl.setProperty("fieldLabel", True)
+            return lbl
+
+        def _trk_div():
+            d = QFrame(self.tracking_intensity_bar)
+            d.setProperty("auroraDivider", True)
+            d.setFrameShape(QFrame.NoFrame)
+            d.setFixedSize(1, 18)
+            return d
+
+        spin_layout.addWidget(_trk_lbl("Min:"))
+        self.min_percentile_slider_tracking = QSlider(Qt.Horizontal, self.tracking_intensity_bar)
+        self.min_percentile_slider_tracking.setRange(0, 900)  # 0.0% .. 90.0% (0.1% step)
+        self.min_percentile_slider_tracking.setMinimumWidth(68)
+        self.min_percentile_slider_tracking.setToolTip("Drag to adjust minimum display intensity percentile (0.0%–90.0%)")
+        self.min_percentile_slider_tracking.valueChanged.connect(
+            lambda v: self.min_percentile_spinbox_tracking.setValue(v / 10.0)
+        )
+        spin_layout.addWidget(self.min_percentile_slider_tracking, 1)
+
+        self.min_percentile_spinbox_tracking = QDoubleSpinBox(self)
+        self.min_percentile_spinbox_tracking.setRange(0.0, 90.0)
+        self.min_percentile_spinbox_tracking.setSingleStep(0.1)
+        self.min_percentile_spinbox_tracking.setSuffix("%")
+        self.min_percentile_spinbox_tracking.setMinimumWidth(74)
+        self.min_percentile_spinbox_tracking.setMaximumWidth(84)
+        self.min_percentile_spinbox_tracking.setValue(self.tracking_min_percentile)
+        self.min_percentile_spinbox_tracking.valueChanged.connect(
+            lambda _v: self._on_tracking_percentile_spinbox_changed()
+        )
+        spin_layout.addWidget(self.min_percentile_spinbox_tracking)
+
+        spin_layout.addWidget(_trk_div())
+
+        spin_layout.addWidget(_trk_lbl("Max:"))
+        self.max_percentile_slider_tracking = QSlider(Qt.Horizontal, self.tracking_intensity_bar)
+        self.max_percentile_slider_tracking.setRange(1800, 2000)  # 90.00% .. 100.00% (0.05% step)
+        self.max_percentile_slider_tracking.setMinimumWidth(68)
+        self.max_percentile_slider_tracking.setToolTip("Drag to adjust maximum display intensity percentile (90.00%–100.00%)")
+        self.max_percentile_slider_tracking.valueChanged.connect(
+            lambda v: self.max_percentile_spinbox_tracking.setValue(v / 20.0)
+        )
+        spin_layout.addWidget(self.max_percentile_slider_tracking, 1)
+
+        self.max_percentile_spinbox_tracking = QDoubleSpinBox(self)
+        self.max_percentile_spinbox_tracking.setRange(90.0, 100.0)
+        self.max_percentile_spinbox_tracking.setSingleStep(0.05)
+        self.max_percentile_spinbox_tracking.setSuffix("%")
+        self.max_percentile_spinbox_tracking.setMinimumWidth(86)
+        self.max_percentile_spinbox_tracking.setMaximumWidth(96)
+        self.max_percentile_spinbox_tracking.setValue(self.tracking_max_percentile)
+        self.max_percentile_spinbox_tracking.valueChanged.connect(
+            lambda _v: self._on_tracking_percentile_spinbox_changed()
+        )
+        spin_layout.addWidget(self.max_percentile_spinbox_tracking)
+        self._sync_tracking_percentile_sliders()
+
+        self.tracking_reset_contrast_btn = QPushButton("Reset", self.tracking_intensity_bar)
+        self.tracking_reset_contrast_btn.setProperty("compactStepBtn", True)
+        self.tracking_reset_contrast_btn.setMinimumWidth(48)
+        self.tracking_reset_contrast_btn.setToolTip("Reset display intensity range to defaults (0.1% – 99.95%)")
+        self.tracking_reset_contrast_btn.clicked.connect(self._reset_tracking_display_contrast)
+        spin_layout.addWidget(self.tracking_reset_contrast_btn)
+
+        spin_layout.addWidget(_trk_div())
+
+        # Compact 2D/3D mode switch beside the intensity controls
+        mode_label = QLabel("Mode", self)
+        mode_label.setObjectName("trackingModeLabel")
+        self.tracking_mode_toggle = QCheckBox(
+            "2D" if self.use_maximum_projection else "3D", self
+        )
+        self.tracking_mode_toggle.setObjectName("trackingModeToggle")
+        self.tracking_mode_toggle.setMinimumSize(68, 24)
+        self.tracking_mode_toggle.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.tracking_mode_toggle.setChecked(not self.use_maximum_projection)
+        self.tracking_mode_toggle.setToolTip(
+            "Off: 2D maximum projection\nOn: 3D volume processing"
+        )
+        self.tracking_mode_toggle.setAccessibleName(
+            "Tracking mode toggle: off is 2D projection and on is 3D volume"
+        )
+        self.tracking_mode_toggle.stateChanged.connect(
+            self._on_tracking_mode_toggle_changed
+        )
+        spin_layout.addWidget(mode_label)
+        spin_layout.addWidget(self.tracking_mode_toggle)
+        tracking_left_layout.addWidget(self.tracking_intensity_bar)
+
+        # Single merged row: Channel buttons + Time slider + Frame label + Play + Auto-Stretch
+        controls_layout = QHBoxLayout()
+        controls_layout.setSpacing(6)
+        self.channel_buttons_tracking = []
+        self.channel_buttons_layout_tracking = QHBoxLayout()
+        self.channel_buttons_layout_tracking.setContentsMargins(0, 0, 0, 0)
+        self.channel_buttons_layout_tracking.setSpacing(4)
+        controls_layout.addLayout(self.channel_buttons_layout_tracking)
+
+        self.time_slider_tracking = QSlider(self)
+        self.time_slider_tracking.setOrientation(Qt.Horizontal)
+        self.time_slider_tracking.setMinimum(0)
+        self.time_slider_tracking.setMaximum(100)
+        self.time_slider_tracking.setTickPosition(QSlider.TicksBelow)
+        self.time_slider_tracking.setTickInterval(10)
+        self.time_slider_tracking.valueChanged.connect(self.update_frame)
+        self.time_slider_tracking.sliderReleased.connect(self._on_tracking_time_slider_released)
+        controls_layout.addWidget(self.time_slider_tracking, 1)
+        
+        self.frame_label_tracking = QLabel("0/0")
+        self.frame_label_tracking.setMinimumWidth(44)
+        self.frame_label_tracking.setAlignment(Qt.AlignCenter)
+        controls_layout.addWidget(self.frame_label_tracking)
+        
+        self.play_button_tracking = QPushButton("Play", self)
+        self.play_button_tracking.setMinimumWidth(72)
+        self.play_button_tracking.clicked.connect(self.play_pause_tracking)
+        controls_layout.addWidget(self.play_button_tracking)
+        tracking_left_layout.addLayout(controls_layout)
+
+        # Row 4 (bottom bar): Export buttons
+        export_buttons_layout = QHBoxLayout()
+        tracking_left_layout.addLayout(export_buttons_layout)
+        self.export_data_button = QPushButton("Export DataFrame", self)
+        self.export_data_button.clicked.connect(self.export_tracking_data)
+        export_buttons_layout.addWidget(self.export_data_button)
+        self.export_tracking_image_button = QPushButton("Export Image", self)
+        self.export_tracking_image_button.clicked.connect(self.export_tracking_image)
+        export_buttons_layout.addWidget(self.export_tracking_image_button)
+        self.export_tracking_video_button = QPushButton("Export Video", self)
+        self.export_tracking_video_button.clicked.connect(self.export_tracking_video)
+        export_buttons_layout.addWidget(self.export_tracking_video_button)
+        # RIGHT PANEL: Frameless compact scroll area for Tracking parameters
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tracking_right_scroll = scroll
         right_container = QWidget()
+        self.tracking_right_container = right_container
         scroll.setWidget(right_container)
         tracking_right_main_layout = QVBoxLayout(right_container)
+        tracking_right_main_layout.setContentsMargins(2, 2, 2, 2)
+        tracking_right_main_layout.setSpacing(6)
         tracking_right_layout.addWidget(scroll)
-        # Group 1: Source & Threshold. The panel itself provides the context;
-        # omit the large group title to preserve vertical space for controls.
+
+        # Card 1: Image Source (untitled, single horizontal row)
         source_threshold_group = QGroupBox()
         source_threshold_group.setObjectName("trackingSourceGroup")
-        source_threshold_layout = QVBoxLayout(source_threshold_group)
-        source_threshold_layout.setContentsMargins(8, 5, 8, 6)
-        source_threshold_layout.setSpacing(4)
-        tracking_right_main_layout.addWidget(source_threshold_group)
-        # Image Source
-        source_threshold_layout.addWidget(QLabel("Image Source:"))
+        source_threshold_layout = QHBoxLayout(source_threshold_group)
+        source_threshold_layout.setContentsMargins(8, 5, 8, 5)
+        source_threshold_layout.setSpacing(8)
+        src_lbl = QLabel("Source:")
+        src_lbl.setProperty("fieldLabel", True)
+        source_threshold_layout.addWidget(src_lbl)
         self.image_source_combo = QComboBox()
         self.image_source_combo.addItems(["Original Image", "Photobleaching Corrected"])
-        # Set text to orangered and bold for selected item
         self.image_source_combo.setStyleSheet("color: orangered")
         self.image_source_combo.setCurrentIndex(0)
         self.image_source_combo.currentIndexChanged.connect(self.on_image_source_changed)
-        source_threshold_layout.addWidget(self.image_source_combo)
-        # Threshold histogram without a redundant nested title.
+        source_threshold_layout.addWidget(self.image_source_combo, 1)
+        tracking_right_main_layout.addWidget(source_threshold_group)
+
+        # Card 2: Spot Detection Threshold (histogram + Fixed/Auto + − / slider / + / exact box)
         threshold_group = QGroupBox()
         threshold_group.setObjectName("trackingThresholdGroup")
         threshold_layout = QVBoxLayout(threshold_group)
-        threshold_layout.setSpacing(4)
-        threshold_layout.setContentsMargins(6, 4, 6, 4)
-        source_threshold_layout.addWidget(threshold_group)
+        threshold_layout.setSpacing(5)
+        threshold_layout.setContentsMargins(8, 6, 8, 6)
+        tracking_right_main_layout.addWidget(threshold_group)
         
-        # Histogram - reduced height for compact UI
         self.figure_threshold_hist = Figure(figsize=(6, 0.8))
         self.ax_threshold_hist = self.figure_threshold_hist.add_subplot(111)
         self.canvas_threshold_hist = FigureCanvas(self.figure_threshold_hist)
         self.canvas_threshold_hist.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.canvas_threshold_hist.setMaximumHeight(160)
-        self.canvas_threshold_hist.setMinimumHeight(116)
-        # Initialize threshold histogram as blank dark panel
+        self.canvas_threshold_hist.setMaximumHeight(128)
+        self.canvas_threshold_hist.setMinimumHeight(112)
         self.figure_threshold_hist.clear()
         self.figure_threshold_hist.patch.set_facecolor('#15161b')
         self.ax_threshold_hist = self.figure_threshold_hist.add_subplot(111)
@@ -11958,28 +12625,19 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_threshold_hist.draw()
         threshold_layout.addWidget(self.canvas_threshold_hist)
         
-        # Instructional label with threshold value
+        # Mode buttons & live readout row
         slider_instruction_container = QWidget()
         slider_instruction_container.setObjectName("transparentContainer")
         slider_instruction_layout = QHBoxLayout(slider_instruction_container)
-        slider_instruction_layout.setContentsMargins(0, 4, 0, 2)
+        slider_instruction_layout.setContentsMargins(0, 0, 0, 0)
         slider_instruction_layout.setSpacing(6)
         
-        instruction_label = QLabel("◀ Drag to set threshold ▶")
-        instruction_label.setStyleSheet("color: #888888; font-size: 10px;")
-        instruction_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        instruction_label.setMinimumWidth(0)
-        # Use the same stretch-based sizing pattern as the main workspace tab bar:
-        # the hint can yield space while the action buttons remain readable.
-        slider_instruction_layout.addWidget(instruction_label, 2)
-        
-        # Fixed-threshold toggle button (light gray, before Auto)
         self.fixed_threshold_btn = QPushButton("Fixed")
         self.fixed_threshold_btn.setCheckable(True)
         self.fixed_threshold_btn.setChecked(self.use_fixed_threshold)
         self.fixed_threshold_btn.setMinimumSize(72, 30)
         self.fixed_threshold_btn.setMaximumHeight(30)
-        self.fixed_threshold_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.fixed_threshold_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.fixed_threshold_btn.setToolTip(
             "Use threshold from first frame for all frames.\n"
             "Recommended for experiments where signal decreases\n"
@@ -12007,13 +12665,12 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         self.fixed_threshold_btn.toggled.connect(self.update_use_fixed_threshold)
-        slider_instruction_layout.addWidget(self.fixed_threshold_btn, 1)
+        slider_instruction_layout.addWidget(self.fixed_threshold_btn)
 
-        # Auto-threshold button (compact, matching slider color)
         self.auto_threshold_btn = QPushButton("Auto")
         self.auto_threshold_btn.setMinimumSize(72, 30)
         self.auto_threshold_btn.setMaximumHeight(30)
-        self.auto_threshold_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.auto_threshold_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.auto_threshold_btn.setToolTip(
             "Auto-detect optimal threshold\n"
             "(averages across beginning, middle, and end frames)"
@@ -12036,23 +12693,34 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         self.auto_threshold_btn.clicked.connect(self.on_auto_threshold_clicked)
-        slider_instruction_layout.addWidget(self.auto_threshold_btn, 1)
+        slider_instruction_layout.addWidget(self.auto_threshold_btn)
+        slider_instruction_layout.addStretch(1)
         
         self.threshold_value_label = QLabel("Value: --")
         self.threshold_value_label.setMinimumWidth(76)
-        self.threshold_value_label.setAlignment(Qt.AlignCenter)
+        self.threshold_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.threshold_value_label.setStyleSheet("color: #00d4aa; font-size: 11px; font-weight: bold;")
-        slider_instruction_layout.addWidget(self.threshold_value_label, 1)
-        
+        slider_instruction_layout.addWidget(self.threshold_value_label)
         threshold_layout.addWidget(slider_instruction_container)
         
-        # Threshold Slider with styled handle
+        # Fine threshold row: [−] [────── slider ──────] [+] [exact value spinbox]
+        threshold_control_row = QHBoxLayout()
+        threshold_control_row.setContentsMargins(0, 0, 0, 0)
+        threshold_control_row.setSpacing(4)
+
+        self.threshold_step_down_btn = QPushButton("−")
+        self.threshold_step_down_btn.setProperty("compactStepBtn", True)
+        self.threshold_step_down_btn.setFixedWidth(28)
+        self.threshold_step_down_btn.setToolTip("Decrease threshold by 1 step")
+        self.threshold_step_down_btn.clicked.connect(lambda: self._step_threshold(-1))
+        threshold_control_row.addWidget(self.threshold_step_down_btn)
+
         self.threshold_slider = QSlider(Qt.Horizontal)
         self.threshold_slider.setObjectName("trackingThresholdSlider")
         self.threshold_slider.setMinimum(0)
         self.threshold_slider.setMaximum(10000)
         self.threshold_slider.setValue(0)
-        self.threshold_slider.setTickPosition(QSlider.NoTicks)  # Remove ticks for cleaner look
+        self.threshold_slider.setTickPosition(QSlider.NoTicks)
         self.threshold_slider.setStyleSheet("""
             QSlider::groove:horizontal {
                 border: 1px solid #444;
@@ -12090,120 +12758,132 @@ class MicroLiveGUI(QMainWindow):
                 self.update_threshold_value(self.threshold_slider.value()),
             )
         )
-        threshold_layout.addWidget(self.threshold_slider)
-        # Compact action group; the three buttons describe their own actions.
+        threshold_control_row.addWidget(self.threshold_slider, 1)
+
+        self.threshold_step_up_btn = QPushButton("+")
+        self.threshold_step_up_btn.setProperty("compactStepBtn", True)
+        self.threshold_step_up_btn.setFixedWidth(28)
+        self.threshold_step_up_btn.setToolTip("Increase threshold by 1 step")
+        self.threshold_step_up_btn.clicked.connect(lambda: self._step_threshold(1))
+        threshold_control_row.addWidget(self.threshold_step_up_btn)
+
+        self.threshold_value_spinbox = QDoubleSpinBox()
+        self.threshold_value_spinbox.setKeyboardTracking(False)
+        self.threshold_value_spinbox.setDecimals(0)
+        self.threshold_value_spinbox.setRange(-1.0, 10000.0)
+        self.threshold_value_spinbox.setValue(-1.0)
+        self.threshold_value_spinbox.setSpecialValueText("--")
+        self.threshold_value_spinbox.setMinimumWidth(76)
+        self.threshold_value_spinbox.setMaximumWidth(88)
+        self.threshold_value_spinbox.setToolTip("Type an exact spot detection threshold or use arrows")
+        self.threshold_value_spinbox.valueChanged.connect(self._on_threshold_spinbox_changed)
+        threshold_control_row.addWidget(self.threshold_value_spinbox)
+        threshold_layout.addLayout(threshold_control_row)
+
+        # Card 3: Action Strip (untitled)
         spot_det_track_group = QGroupBox()
         spot_det_track_group.setObjectName("trackingActionGroup")
         spot_det_track_layout = QHBoxLayout(spot_det_track_group)
-        spot_det_track_layout.setContentsMargins(8, 5, 8, 5)
+        spot_det_track_layout.setContentsMargins(6, 5, 6, 5)
         spot_det_track_layout.setSpacing(6)
-        # Button for detecting spots in current frame, renamed "Frame"
         self.detect_spots_button = QPushButton("Single Frame", self)
         self.detect_spots_button.clicked.connect(self.detect_spots_in_current_frame)
         spot_det_track_layout.addWidget(self.detect_spots_button)
-        # Button for detecting spots in all frames, renamed "All Frames"
         self.detect_all_spots_button = QPushButton("Detection", self)
         self.detect_all_spots_button.clicked.connect(self.detect_spots_all_frames)
         spot_det_track_layout.addWidget(self.detect_all_spots_button)
-        # Button for performing particle tracking, renamed "Tracking"
         self.tracking_button = QPushButton("Tracking", self)
         self.tracking_button.clicked.connect(self.perform_particle_tracking)
         spot_det_track_layout.addWidget(self.tracking_button)
-        source_threshold_layout.addWidget(spot_det_track_group)
+        tracking_right_main_layout.addWidget(spot_det_track_group)
         
-        # Group 2: Detection & Linking Parameters (combined). The form follows
-        # directly after the action row, so a title is unnecessary here.
+        # Card 4: Detection & Linking Parameters (untitled compact 2-column grid)
         params_group = QGroupBox()
         params_group.setObjectName("trackingParametersGroup")
-        params_layout = QFormLayout(params_group)
-        params_layout.setContentsMargins(8, 5, 8, 6)
+        params_layout = QGridLayout(params_group)
+        params_layout.setContentsMargins(8, 6, 8, 6)
+        params_layout.setHorizontalSpacing(8)
         params_layout.setVerticalSpacing(5)
         tracking_right_main_layout.addWidget(params_group)
-        
-        # Min length
+
+        def _param_lbl(text):
+            lbl = QLabel(text)
+            lbl.setProperty("fieldLabel", True)
+            return lbl
+
         self.min_length_input = QSpinBox()
         self.min_length_input.setMinimum(1)
         self.min_length_input.setMaximum(1000)
         self.min_length_input.setValue(self.min_length_trajectory)
         self.min_length_input.valueChanged.connect(self.update_min_length_trajectory)
-        params_layout.addRow("Min Length Trajectory:", self.min_length_input)
-        
-        # YX Spot Size
-        self.spot_size_input = QSpinBox()
-        self.spot_size_input.setMinimum(3)
-        self.spot_size_input.setValue(self.yx_spot_size_in_px)
-        self.spot_size_input.valueChanged.connect(self.update_yx_spot_size)
-        params_layout.addRow("YX Spot Size (px):", self.spot_size_input)
-        
-        # Z Spot Size
-        self.spot_size_z_input = QSpinBox()
-        self.spot_size_z_input.setMinimum(1)
-        self.spot_size_z_input.setValue(self.z_spot_size_in_px)
-        self.spot_size_z_input.valueChanged.connect(self.update_z_spot_size)
-        params_layout.addRow("Z Spot Size:", self.spot_size_z_input)
-        
-        # Cluster radius
-        self.cluster_radius_input = QSpinBox()
-        self.cluster_radius_input.setMinimum(100)
-        self.cluster_radius_input.setMaximum(6000)
-        self.cluster_radius_input.setValue(self.cluster_radius_nm)
-        self.cluster_radius_input.valueChanged.connect(self.update_cluster_radius)
-        params_layout.addRow("Cluster radius (nm):", self.cluster_radius_input)
-        
-        # Max cluster size
-        self.max_spots_cluster_input = QSpinBox()
-        self.max_spots_cluster_input.setMinimum(0)
-        self.max_spots_cluster_input.setMaximum(1000)
-        self.max_spots_cluster_input.setValue(self.maximum_spots_cluster if self.maximum_spots_cluster is not None else 0)
-        self.max_spots_cluster_input.valueChanged.connect(self.update_max_spots_cluster)
-        params_layout.addRow("Max Cluster Size (0=None):", self.max_spots_cluster_input)
-        
-        # Max range search
-        self.max_range_search_input = QSpinBox()
-        self.max_range_search_input.setMinimum(1)
-        self.max_range_search_input.setValue(self.maximum_range_search_pixels)
-        self.max_range_search_input.valueChanged.connect(self.update_max_range_search_pixels)
-        params_layout.addRow("Max Range Search (px):", self.max_range_search_input)
-        
-        # Memory
+
         self.memory_input = QSpinBox()
         self.memory_input.setMinimum(0)
         self.memory_input.setMaximum(5)
         self.memory_input.setValue(self.memory)
         self.memory_input.valueChanged.connect(self.update_memory)
-        params_layout.addRow("Memory:", self.memory_input)
+
+        self.spot_size_input = QSpinBox()
+        self.spot_size_input.setMinimum(3)
+        self.spot_size_input.setValue(self.yx_spot_size_in_px)
+        self.spot_size_input.valueChanged.connect(self.update_yx_spot_size)
+
+        self.spot_size_z_input = QSpinBox()
+        self.spot_size_z_input.setMinimum(1)
+        self.spot_size_z_input.setValue(self.z_spot_size_in_px)
+        self.spot_size_z_input.valueChanged.connect(self.update_z_spot_size)
+
+        self.max_range_search_input = QSpinBox()
+        self.max_range_search_input.setMinimum(1)
+        self.max_range_search_input.setValue(self.maximum_range_search_pixels)
+        self.max_range_search_input.valueChanged.connect(self.update_max_range_search_pixels)
+
+        self.cluster_radius_input = QSpinBox()
+        self.cluster_radius_input.setMinimum(100)
+        self.cluster_radius_input.setMaximum(6000)
+        self.cluster_radius_input.setValue(self.cluster_radius_nm)
+        self.cluster_radius_input.valueChanged.connect(self.update_cluster_radius)
+
+        self.max_spots_cluster_input = QSpinBox()
+        self.max_spots_cluster_input.setMinimum(0)
+        self.max_spots_cluster_input.setMaximum(1000)
+        self.max_spots_cluster_input.setValue(self.maximum_spots_cluster if self.maximum_spots_cluster is not None else 0)
+        self.max_spots_cluster_input.valueChanged.connect(self.update_max_spots_cluster)
+
+        params_layout.addWidget(_param_lbl("Min Length:"), 0, 0)
+        params_layout.addWidget(self.min_length_input, 0, 1)
+        params_layout.addWidget(_param_lbl("Memory:"), 0, 2)
+        params_layout.addWidget(self.memory_input, 0, 3)
+
+        params_layout.addWidget(_param_lbl("YX Spot (px):"), 1, 0)
+        params_layout.addWidget(self.spot_size_input, 1, 1)
+        params_layout.addWidget(_param_lbl("Z Spot (px):"), 1, 2)
+        params_layout.addWidget(self.spot_size_z_input, 1, 3)
+
+        params_layout.addWidget(_param_lbl("Search (px):"), 2, 0)
+        params_layout.addWidget(self.max_range_search_input, 2, 1)
+        params_layout.addWidget(_param_lbl("Cluster (nm):"), 2, 2)
+        params_layout.addWidget(self.cluster_radius_input, 2, 3)
+
+        params_layout.addWidget(_param_lbl("Max Cluster (0=None):"), 3, 0, 1, 2)
+        params_layout.addWidget(self.max_spots_cluster_input, 3, 2, 1, 2)
+        params_layout.setColumnStretch(1, 1)
+        params_layout.setColumnStretch(3, 1)
         
-        # Group 3: Multi-Channel Tracking Results (moved up for better workflow)
+        # Card 5: Multi-Channel Tracking Results
         multi_channel_group = QGroupBox("Tracked Channels")
         multi_channel_layout = QVBoxLayout(multi_channel_group)
         multi_channel_layout.setSpacing(4)
         multi_channel_layout.setContentsMargins(6, 6, 6, 6)
         tracking_right_main_layout.addWidget(multi_channel_group)
         
-        # List widget to show tracked channels
         self.tracked_channels_list = QListWidget()
         self.tracked_channels_list.setObjectName("trackedChannelsList")
-        self.tracked_channels_list.setMaximumHeight(100)
-        self.tracked_channels_list.setStyleSheet("""
-            QListWidget {
-                background-color: #1a1a1a;
-                color: #00d4aa;
-                border: 1px solid #444;
-                border-radius: 4px;
-                font-size: 11px;
-            }
-            QListWidget::item {
-                padding: 2px 4px;
-            }
-            QListWidget::item:selected {
-                background-color: #333;
-            }
-        """)
+        self.tracked_channels_list.setMaximumHeight(72)
         multi_channel_layout.addWidget(self.tracked_channels_list)
         
-        # Buttons for clearing tracking data
         clear_buttons_layout = QHBoxLayout()
-        
+        clear_buttons_layout.setSpacing(6)
         self.clear_channel_button = QPushButton("Clear Channel")
         self.clear_channel_button.setStyleSheet("font-size: 10px;")
         self.clear_channel_button.setToolTip("Remove tracking data for the selected channel")
@@ -12215,24 +12895,26 @@ class MicroLiveGUI(QMainWindow):
         self.clear_all_tracking_button.setToolTip("Remove all tracking data from all channels")
         self.clear_all_tracking_button.clicked.connect(self.clear_all_tracking)
         clear_buttons_layout.addWidget(self.clear_all_tracking_button)
-        
         multi_channel_layout.addLayout(clear_buttons_layout)
         
-        # Group 5: Intensity and SNR Calculation Mode
-        intensity_calc_group = QGroupBox("Intensity and SNR Calculation Mode")
-        intensity_calc_layout = QHBoxLayout(intensity_calc_group)
-        tracking_right_main_layout.addWidget(intensity_calc_group)
+        # Card 6: Combined Options & Random Control Spots (compact 2x2 grid)
+        options_group = QGroupBox("Options && Controls")
+        options_layout = QGridLayout(options_group)
+        options_layout.setContentsMargins(8, 6, 8, 6)
+        options_layout.setHorizontalSpacing(8)
+        options_layout.setVerticalSpacing(4)
+        tracking_right_main_layout.addWidget(options_group)
         
         self.fixed_size_intensity_checkbox = QCheckBox("Use Fixed Size")
         self.fixed_size_intensity_checkbox.setChecked(self.use_fixed_size_for_intensity_calculation)
         self.fixed_size_intensity_checkbox.stateChanged.connect(self.update_use_fixed_size_intensity)
-        intensity_calc_layout.addWidget(self.fixed_size_intensity_checkbox)
+        options_layout.addWidget(self.fixed_size_intensity_checkbox, 0, 0)
         
         self.fast_gaussian_fit_checkbox = QCheckBox("Fast Gaussian Fit")
         self.fast_gaussian_fit_checkbox.setChecked(self.fast_gaussian_fit)
         self.fast_gaussian_fit_checkbox.setToolTip("Use moment-based PSF estimation (faster but less accurate)")
         self.fast_gaussian_fit_checkbox.stateChanged.connect(self.update_fast_gaussian_fit)
-        intensity_calc_layout.addWidget(self.fast_gaussian_fit_checkbox)
+        options_layout.addWidget(self.fast_gaussian_fit_checkbox, 0, 1)
 
         self.snr_peak_checkbox = QCheckBox("SNR Peak")
         self.snr_peak_checkbox.setChecked(self.snr_method == 'peak')
@@ -12241,27 +12923,24 @@ class MicroLiveGUI(QMainWindow):
             "Uncheck to use mean disk intensity (disk-doughnut SNR)."
         )
         self.snr_peak_checkbox.stateChanged.connect(self.update_snr_method)
-        intensity_calc_layout.addWidget(self.snr_peak_checkbox)
+        options_layout.addWidget(self.snr_peak_checkbox, 1, 0)
         
-        # Group 6: Control - Random Point Generation
-        random_points_group = QGroupBox("Control Spots: Random Locations")
-        random_points_layout = QFormLayout(random_points_group)
-        tracking_right_main_layout.addWidget(random_points_group)
-        # Create spin box for random points
         self.random_points_input = QSpinBox()
         self.random_points_input.setMinimum(1)
         self.random_points_input.setMaximum(100)
         self.random_points_input.setValue(20)
-        # Create checkbox to enable random spot generation
-        generate_random_points_checkbox = QCheckBox("Generate Random Spots")
+        self.random_points_input.setMinimumWidth(68)
+        self.random_points_input.setMaximumWidth(80)
+        generate_random_points_checkbox = QCheckBox("Random Spots")
         generate_random_points_checkbox.setChecked(True)
+        generate_random_points_checkbox.setToolTip("Generate random control spots inside cell masks")
         generate_random_points_checkbox.stateChanged.connect(self.generate_random_spots)
-        # Create horizontal layout for checkbox and spin box
         hbox = QHBoxLayout()
+        hbox.setContentsMargins(0, 0, 0, 0)
+        hbox.setSpacing(4)
         hbox.addWidget(generate_random_points_checkbox)
-        hbox.addWidget(self.random_points_input)        
-        # Add horizontal layout as a row in form layout (label empty since group title is descriptive)
-        random_points_layout.addRow("", hbox)
+        hbox.addWidget(self.random_points_input)
+        options_layout.addLayout(hbox, 1, 1)
 
         tracking_right_main_layout.addStretch()
 
@@ -12273,7 +12952,10 @@ class MicroLiveGUI(QMainWindow):
         the application default.
         """
         self.df_tracking = pd.DataFrame()
+        self.df_random_spots = pd.DataFrame()
         self.detected_spots_frame = None
+        self.threshold_spot_detection = None
+        self.manual_current_image_name = None
         
         # Clear multi-channel tracking data
         self.multi_channel_tracking_data = {}
@@ -12284,6 +12966,8 @@ class MicroLiveGUI(QMainWindow):
         self.tracking_parameters_per_channel = {}
         self.primary_tracking_channel = None
         self.tracking_channel = None
+        if restore_fixed_threshold_default:
+            self.channels_spots = [0]
         self._last_tracking_run_source_info = None
         self._last_tracking_run_channel = None
         self.has_tracked = False
@@ -12322,6 +13006,21 @@ class MicroLiveGUI(QMainWindow):
             prev_masks = self.tracking_show_masks_checkbox.blockSignals(True)
             self.tracking_show_masks_checkbox.setChecked(True)  # Keep masks visible by default
             self.tracking_show_masks_checkbox.blockSignals(prev_masks)
+        if restore_fixed_threshold_default:
+            for cb_attr in (
+                'show_trajectories_checkbox',
+                'tracking_show_all_channels_checkbox',
+                'tracking_remove_background_checkbox',
+                'show_cluster_size_checkbox',
+                'show_intensity_checkbox',
+                'show_particle_id_checkbox',
+                'tracking_time_text_checkbox',
+            ):
+                cb = getattr(self, cb_attr, None)
+                if cb is not None:
+                    prev_cb = cb.blockSignals(True)
+                    cb.setChecked(False)
+                    cb.blockSignals(prev_cb)
         self._sync_tracking_overlay_toolbar()
         # Reset threshold slider and histogram
         if hasattr(self, 'threshold_slider'):
@@ -12337,9 +13036,10 @@ class MicroLiveGUI(QMainWindow):
             self.ax_threshold_hist.set_facecolor('black')
             self.ax_threshold_hist.axis('off')
             self.canvas_threshold_hist.draw_idle()
-        # Reset threshold value label
+        # Reset threshold value label and exact spinbox
         if hasattr(self, 'threshold_value_label'):
             self.threshold_value_label.setText("Value: --")
+        self._sync_threshold_spinbox(None)
         # Reset fast Gaussian fitting to the GUI default (off).
         if hasattr(self, 'fast_gaussian_fit_checkbox'):
             self.fast_gaussian_fit = False
@@ -12373,7 +13073,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Left panel: Plot and controls
         msd_left_layout = QVBoxLayout()
-        msd_main_layout.addLayout(msd_left_layout, 3)
+        msd_main_layout.addLayout(msd_left_layout, 7)
         
         # MSD Plot Canvas
         self.figure_msd = Figure(figsize=(8, 6))
@@ -12382,9 +13082,7 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_msd = FigureCanvas(self.figure_msd)
         self.canvas_msd.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_msd.setMinimumSize(0, 0)
-        msd_left_layout.addWidget(self.canvas_msd)
-        self.toolbar_msd = NavigationToolbar(self.canvas_msd, self.msd_tab)
-        msd_left_layout.addWidget(self.toolbar_msd)
+        msd_left_layout.addWidget(self.canvas_msd, 1)
         
         # Style the axes for dark theme
         self.ax_msd.set_facecolor('black')
@@ -12396,14 +13094,17 @@ class MicroLiveGUI(QMainWindow):
         self.ax_msd.title.set_color('white')
         self.ax_msd.grid(True, which='both', color='gray', linestyle='--', linewidth=0.1)
         
-        # Log-log scale checkbox
+        # Compact single row: Log-Log Scale + Fit display
+        fit_display_layout = QHBoxLayout()
+        fit_display_layout.setSpacing(10)
         self.msd_loglog_checkbox = QCheckBox("Log-Log Scale")
         self.msd_loglog_checkbox.setChecked(False)
         self.msd_loglog_checkbox.stateChanged.connect(self.plot_msd)
-        msd_left_layout.addWidget(self.msd_loglog_checkbox)
-
-        fit_display_layout = QHBoxLayout()
-        fit_display_layout.addWidget(QLabel("Fit display:"))
+        fit_display_layout.addWidget(self.msd_loglog_checkbox)
+        fit_display_layout.addSpacing(8)
+        fit_lbl = QLabel("Fit display:")
+        fit_lbl.setProperty("fieldLabel", True)
+        fit_display_layout.addWidget(fit_lbl)
         self.msd_fit_display_combo = QComboBox()
         self.msd_fit_display_combo.addItem("Both overall fits", "both")
         self.msd_fit_display_combo.addItem("Normal fit with per-cell fits", "normal")
@@ -12435,7 +13136,7 @@ class MicroLiveGUI(QMainWindow):
         msd_right_layout = QVBoxLayout(msd_right_widget)
         msd_right_layout.setContentsMargins(4, 4, 4, 4)
         msd_right_scroll.setWidget(msd_right_widget)
-        msd_main_layout.addWidget(msd_right_scroll, 2)
+        msd_main_layout.addWidget(msd_right_scroll, 4)
         
         # Tracking Channel group (first/prominent)
         tracking_group = QGroupBox("Tracking Channel")
@@ -13362,13 +14063,13 @@ class MicroLiveGUI(QMainWindow):
                 all_times.update(em.index.tolist())
             all_times = sorted(all_times)
             
-            # Build DataFrame
-            df_msd = pd.DataFrame({'time_lag_s': all_times})
+            # Build DataFrame in a single pass to avoid column fragmentation
+            msd_cols = {'time_lag_s': all_times}
             for (cid, pid), em in sorted(msd_dict.items()):
                 col_name = f'msd_traj_{pid}_cell_{cid}'
-                df_msd[col_name] = df_msd['time_lag_s'].map(lambda t, em=em: em.get(t, np.nan) if t in em.index else np.nan)
-            
-            self.msd_per_trajectory = df_msd
+                msd_cols[col_name] = em.reindex(all_times).to_numpy(dtype=float)
+
+            self.msd_per_trajectory = pd.DataFrame(msd_cols)
 
     @staticmethod
     def _msd_fit_summary_row(result, scope, microns_per_pixel, step_size_in_sec,
@@ -13917,7 +14618,7 @@ class MicroLiveGUI(QMainWindow):
         This method builds a two‐panel layout for exploring and exporting histograms of spot‐based metrics.
         Left Panel (Data Visualization & Export):
             - Create a Matplotlib figure and axes for plotting intensity histograms.
-            - Embed the figure in a Qt FigureCanvas with a NavigationToolbar.
+            - Embed the figure in a Qt FigureCanvas.
             - Add an “Export Intensity Image” button to trigger self.export_intensity_image(),
               allowing users to save the current histogram plot.
         Right Panel (Controls):
@@ -13938,23 +14639,15 @@ class MicroLiveGUI(QMainWindow):
         """
 
         intensity_layout = QHBoxLayout(self.distribution_tab)
-        # Left side: Matplotlib Figure (and bottom export layout)
+        # Left side: full-height Matplotlib Figure (no toolbar row)
         left_layout = QVBoxLayout()
         self.figure_distribution = Figure()
         self.ax_intensity = self.figure_distribution.add_subplot(111)
         self.canvas_distribution = FigureCanvas(self.figure_distribution)
         self.canvas_distribution.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_distribution.setMinimumSize(0, 0)
-        self.toolbar_intensity = NavigationToolbar(self.canvas_distribution, self)
-        left_layout.addWidget(self.canvas_distribution)
-        bottom_export_layout = QHBoxLayout()
-        bottom_export_layout.addWidget(self.toolbar_intensity)
-        # Create "Export Intensity Image" button
-        self.export_intensity_button = QPushButton("Export Distribution Image", self)
-        self.export_intensity_button.clicked.connect(self.export_intensity_image)
-        bottom_export_layout.addWidget(self.export_intensity_button)
-        left_layout.addLayout(bottom_export_layout)
-        intensity_layout.addLayout(left_layout, 3)
+        left_layout.addWidget(self.canvas_distribution, 1)
+        intensity_layout.addLayout(left_layout, 7)
         # Right side: Controls
         right_layout = QVBoxLayout()
         
@@ -14017,8 +14710,12 @@ class MicroLiveGUI(QMainWindow):
         """)
         self.plot_intensity_button.clicked.connect(self.plot_intensity_histogram)
         right_layout.addWidget(self.plot_intensity_button)
+        # Export button right below Plot in the right panel
+        self.export_intensity_button = QPushButton("Export Distribution Image", self)
+        self.export_intensity_button.clicked.connect(self.export_intensity_image)
+        right_layout.addWidget(self.export_intensity_button)
         right_layout.addStretch()
-        intensity_layout.addLayout(right_layout, 2)
+        intensity_layout.addLayout(right_layout, 3)
 
     def reset_distribution_tab(self):
         self.figure_distribution.clear()
@@ -14033,6 +14730,11 @@ class MicroLiveGUI(QMainWindow):
             transform=self.ax_intensity.transAxes
         )
         self.canvas_distribution.draw()
+        if hasattr(self, 'distribution_tracking_channel_combo'):
+            prev_dist = self.distribution_tracking_channel_combo.blockSignals(True)
+            self.distribution_tracking_channel_combo.clear()
+            self.distribution_tracking_channel_combo.addItem("No tracked channels", -1)
+            self.distribution_tracking_channel_combo.blockSignals(prev_dist)
 
     def _set_distribution_data_channel(self, channel):
         """Set the Distribution data channel when a valid channel is available."""
@@ -14112,19 +14814,42 @@ class MicroLiveGUI(QMainWindow):
         """
         time_course_layout = QVBoxLayout(self.time_course_tab)
 
-        # Top controls split into two compact rows so minimum width stays <= 1260px
+        # Unified top control card (two compact left rows + vertical divider + Plot/Export)
+        tc_bar = QFrame(self.time_course_tab)
+        tc_bar.setProperty("auroraControlCard", True)
+        tc_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        tc_bar_layout = QHBoxLayout(tc_bar)
+        tc_bar_layout.setContentsMargins(12, 8, 12, 8)
+        tc_bar_layout.setSpacing(12)
+
         controls_rows = QVBoxLayout()
-        controls_rows.setSpacing(4)
+        controls_rows.setContentsMargins(0, 0, 0, 0)
+        controls_rows.setSpacing(6)
         controls_row1 = QHBoxLayout()
-        controls_row1.setSpacing(6)
+        controls_row1.setContentsMargins(0, 0, 0, 0)
+        controls_row1.setSpacing(8)
         controls_row2 = QHBoxLayout()
-        controls_row2.setSpacing(8)
+        controls_row2.setContentsMargins(0, 0, 0, 0)
+        controls_row2.setSpacing(10)
         controls_rows.addLayout(controls_row1)
         controls_rows.addLayout(controls_row2)
-        time_course_layout.addLayout(controls_rows)
+        tc_bar_layout.addLayout(controls_rows, 1)
+
+        tc_divider = QFrame()
+        tc_divider.setProperty("auroraDivider", True)
+        tc_divider.setFrameShape(QFrame.NoFrame)
+        tc_divider.setFixedWidth(1)
+        tc_bar_layout.addWidget(tc_divider)
+
+        tc_actions_layout = QHBoxLayout()
+        tc_actions_layout.setContentsMargins(0, 0, 0, 0)
+        tc_actions_layout.setSpacing(8)
+        tc_bar_layout.addLayout(tc_actions_layout, 0)
+        time_course_layout.addWidget(tc_bar, 0)
 
         # Tracking channel filter (first/prominent - single channel only)
         tracking_ch_label = QLabel("Tracking Ch:")
+        tracking_ch_label.setProperty("fieldLabel", True)
         self.time_course_tracking_channel_combo = QComboBox()
         self.time_course_tracking_channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
@@ -14134,12 +14859,14 @@ class MicroLiveGUI(QMainWindow):
 
         # Channel selection (data channel)
         channel_label = QLabel("Data Channel:")
+        channel_label.setProperty("fieldLabel", True)
         self.time_course_channel_combo = QComboBox()
         controls_row1.addWidget(channel_label)
         controls_row1.addWidget(self.time_course_channel_combo)
 
         # Data type selection
         data_type_label = QLabel("Data:")
+        data_type_label.setProperty("fieldLabel", True)
         self.data_type_combo = QComboBox()
         self.data_type_combo.addItems([
             "particles", "spot_int", "spot_size", "psf_amplitude",
@@ -14150,6 +14877,7 @@ class MicroLiveGUI(QMainWindow):
 
         # Percentile controls
         min_percentile_label = QLabel("Min %:")
+        min_percentile_label.setProperty("fieldLabel", True)
         self.min_percentile_spinbox = QDoubleSpinBox()
         self.min_percentile_spinbox.setRange(0.0, 50.0)
         self.min_percentile_spinbox.setValue(5.0)
@@ -14159,6 +14887,7 @@ class MicroLiveGUI(QMainWindow):
         controls_row1.addWidget(self.min_percentile_spinbox)
 
         max_percentile_label = QLabel("Max %:")
+        max_percentile_label.setProperty("fieldLabel", True)
         self.max_percentile_spinbox = QDoubleSpinBox()
         self.max_percentile_spinbox.setRange(50.0, 100.0)
         self.max_percentile_spinbox.setValue(95.0)
@@ -14169,7 +14898,7 @@ class MicroLiveGUI(QMainWindow):
 
         controls_row1.addStretch(1)
 
-        # Plot button
+        # Plot & Export buttons in right column of the unified card
         self.plot_time_course_button = QPushButton("Plot", self)
         self.plot_time_course_button.setMinimumWidth(84)
         self.plot_time_course_button.setStyleSheet("""
@@ -14189,10 +14918,14 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         self.plot_time_course_button.clicked.connect(self.plot_intensity_time_course)
-        controls_row1.addWidget(self.plot_time_course_button)
+        tc_actions_layout.addWidget(self.plot_time_course_button)
+        self.export_time_course_button = QPushButton("Export Image", self)
+        self.export_time_course_button.clicked.connect(self.export_time_course_image)
+        tc_actions_layout.addWidget(self.export_time_course_button)
 
         # Row 2: display options and moving average
         ma_label = QLabel("Moving Avg:")
+        ma_label.setProperty("fieldLabel", True)
         self.moving_average_spinbox = QSpinBox()
         self.moving_average_spinbox.setRange(1, 50)
         self.moving_average_spinbox.setValue(1)
@@ -14222,24 +14955,14 @@ class MicroLiveGUI(QMainWindow):
         # Initialize checkbox enabled state
         self.on_data_type_changed(self.data_type_combo.currentText())
 
-        # Main figure for time courses
+        # Main figure for time courses (full remaining height, no toolbar row)
         self.figure_time_course = Figure(figsize=(8, 10))
         self.ax_time_course = self.figure_time_course.add_subplot(111)
         self.figure_time_course.patch.set_facecolor('black')
         self.canvas_time_course = FigureCanvas(self.figure_time_course)
         self.canvas_time_course.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_time_course.setMinimumSize(0, 0)
-        time_course_layout.addWidget(self.canvas_time_course)
-
-        # Navigation toolbar + export button at bottom
-        bottom_layout = QHBoxLayout()
-        self.toolbar_time_course = NavigationToolbar(self.canvas_time_course, self)
-        bottom_layout.addWidget(self.toolbar_time_course)
-        bottom_layout.addStretch()
-        self.export_time_course_button = QPushButton("Export Image", self)
-        self.export_time_course_button.clicked.connect(self.export_time_course_image)
-        bottom_layout.addWidget(self.export_time_course_button)
-        time_course_layout.addLayout(bottom_layout)
+        time_course_layout.addWidget(self.canvas_time_course, 1)
 
         # Style the axes for dark theme
         self.ax_time_course.set_facecolor('black')
@@ -14274,6 +14997,11 @@ class MicroLiveGUI(QMainWindow):
         )
         self.figure_time_course.tight_layout()
         self.canvas_time_course.draw()
+        if hasattr(self, 'time_course_tracking_channel_combo'):
+            prev_tc = self.time_course_tracking_channel_combo.blockSignals(True)
+            self.time_course_tracking_channel_combo.clear()
+            self.time_course_tracking_channel_combo.addItem("No tracked channels", -1)
+            self.time_course_tracking_channel_combo.blockSignals(prev_tc)
 
     def plot_intensity_time_course(self):
         """Plot per-cell intensity time courses in the Time Course tab."""
@@ -14293,10 +15021,16 @@ class MicroLiveGUI(QMainWindow):
 
         self.ax_time_course.clear()
         ti_attr = getattr(self, 'time_interval_value', None)
+        sel_idx = getattr(self, 'selected_image_index', None)
         if ti_attr is not None and np.isfinite(float(ti_attr)) and float(ti_attr) > 0:
             time_interval = float(ti_attr)
-        elif self.list_time_intervals and len(self.list_time_intervals) > self.selected_image_index and self.list_time_intervals[self.selected_image_index]:
-            time_interval = float(self.list_time_intervals[self.selected_image_index])
+        elif (
+            self.list_time_intervals
+            and sel_idx is not None
+            and 0 <= sel_idx < len(self.list_time_intervals)
+            and self.list_time_intervals[sel_idx]
+        ):
+            time_interval = float(self.list_time_intervals[sel_idx])
         else:
             time_interval = 1.0
         total_frames = self.image_stack.shape[0]
@@ -14605,7 +15339,11 @@ class MicroLiveGUI(QMainWindow):
              ylabel = "Number of Particles"
         self.ax_time_course.set_ylabel(ylabel, color='white')
         
-        self.ax_time_course.set_xlim([time_points[0], time_points[-1]])
+        if len(time_points) == 1 or time_points[0] == time_points[-1]:
+            t0 = float(time_points[0]) if len(time_points) else 0.0
+            self.ax_time_course.set_xlim([t0 - 0.5, t0 + 0.5])
+        else:
+            self.ax_time_course.set_xlim([time_points[0], time_points[-1]])
         self.ax_time_course.legend(loc='upper right', fontsize=10, bbox_to_anchor=(1, 1),
                                    facecolor='black', edgecolor='#555555',
                                    labelcolor='white', framealpha=0.8)
@@ -15014,44 +15752,57 @@ class MicroLiveGUI(QMainWindow):
         # LEFT SIDE: Plot area with sliders
         # =====================================================================
         left_layout = QVBoxLayout()
-        correlation_layout.addLayout(left_layout, stretch=4)
-        
-        # Top controls (correlation type, channels, fit type)
-        controls_layout = QHBoxLayout()
-        left_layout.addLayout(controls_layout)
-        
-        # Correlation Type
-        correlation_type_group = QGroupBox("Correlation Type")
-        correlation_type_layout = QHBoxLayout()
-        correlation_type_group.setLayout(correlation_type_layout)
+        correlation_layout.addLayout(left_layout, stretch=7)
+
+        # Unified top control bar replacing 3 fragmented group boxes
+        self.corr_top_control_bar = QFrame(self.correlation_tab)
+        self.corr_top_control_bar.setProperty("auroraControlCard", True)
+        self.corr_top_control_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        controls_layout = QHBoxLayout(self.corr_top_control_bar)
+        controls_layout.setContentsMargins(10, 6, 10, 6)
+        controls_layout.setSpacing(10)
+
+        def _corr_lbl(text):
+            lbl = QLabel(text)
+            lbl.setProperty("fieldLabel", True)
+            return lbl
+
+        def _corr_div():
+            d = QFrame()
+            d.setProperty("auroraDivider", True)
+            d.setFrameShape(QFrame.NoFrame)
+            d.setFixedSize(1, 18)
+            return d
+
+        controls_layout.addWidget(_corr_lbl("Type:"))
         self.auto_corr_radio = QRadioButton("Auto")
         self.cross_corr_radio = QRadioButton("Cross")
         self.auto_corr_radio.setChecked(True)
-        correlation_type_layout.addWidget(self.auto_corr_radio)
-        correlation_type_layout.addWidget(self.cross_corr_radio)
-        controls_layout.addWidget(correlation_type_group)
-        
-        # Channel selection
-        channel_selection_group = QGroupBox("Select Channels")
+        controls_layout.addWidget(self.auto_corr_radio)
+        controls_layout.addWidget(self.cross_corr_radio)
+
+        controls_layout.addWidget(_corr_div())
+
+        controls_layout.addWidget(_corr_lbl("Channels:"))
         self.channel_selection_layout = QHBoxLayout()
-        channel_selection_group.setLayout(self.channel_selection_layout)
+        self.channel_selection_layout.setContentsMargins(0, 0, 0, 0)
+        self.channel_selection_layout.setSpacing(6)
         self.channel_checkboxes = []
-        controls_layout.addWidget(channel_selection_group)
-        
-        # Fit Type Selection
-        correlation_fit_group = QGroupBox("Fit Type")
-        correlation_fit_layout = QHBoxLayout()
-        correlation_fit_group.setLayout(correlation_fit_layout)
+        controls_layout.addLayout(self.channel_selection_layout)
+
+        controls_layout.addWidget(_corr_div())
+
+        controls_layout.addWidget(_corr_lbl("Fit:"))
         self.linear_radio = QRadioButton("Linear")
         self.exponential_radio = QRadioButton("Exponential")
         self.linear_radio.setChecked(True)
-        correlation_fit_layout.addWidget(self.linear_radio)
-        correlation_fit_layout.addWidget(self.exponential_radio)
+        controls_layout.addWidget(self.linear_radio)
+        controls_layout.addWidget(self.exponential_radio)
         self.linear_radio.toggled.connect(self.update_fit_type)
         self.exponential_radio.toggled.connect(self.update_fit_type)
-        controls_layout.addWidget(correlation_fit_group)
-        
-        controls_layout.addStretch()
+
+        controls_layout.addStretch(1)
+        left_layout.addWidget(self.corr_top_control_bar, 0)
         
         # ---------------------------------------------------------------------
         # Plot area with decorrelation slider on the right
@@ -15154,22 +15905,11 @@ class MicroLiveGUI(QMainWindow):
         y_slider_layout.addStretch()
         left_layout.addWidget(y_slider_container)
         
-        # ---------------------------------------------------------------------
-        # Navigation Toolbar + Export button
-        # ---------------------------------------------------------------------
-        correlation_toolbar_layout = QHBoxLayout()
-        self.toolbar_correlation = NavigationToolbar(self.canvas_correlation, self)
-        correlation_toolbar_layout.addWidget(self.toolbar_correlation)
-        export_correlation_image_button = QPushButton("Export Correlation Image", self)
-        export_correlation_image_button.clicked.connect(self.export_correlation_image)
-        correlation_toolbar_layout.addWidget(export_correlation_image_button)
-        left_layout.addLayout(correlation_toolbar_layout)
-        
         # =====================================================================
         # RIGHT SIDE: Settings panel
         # =====================================================================
         right_layout = QVBoxLayout()
-        correlation_layout.addLayout(right_layout, stretch=1)
+        correlation_layout.addLayout(right_layout, stretch=2)
         
         # Tracking Channel group
         tracking_group = QGroupBox("Tracking Channel")
@@ -15363,6 +16103,10 @@ class MicroLiveGUI(QMainWindow):
             }
         """)
         right_layout.addWidget(self.compute_correlations_button)
+
+        self.export_correlation_image_button = QPushButton("Export Correlation Image", self)
+        self.export_correlation_image_button.clicked.connect(self.export_correlation_image)
+        right_layout.addWidget(self.export_correlation_image_button)
         
         right_layout.addStretch()
 
@@ -15623,7 +16367,7 @@ class MicroLiveGUI(QMainWindow):
         
         # Create timer if it doesn't exist
         if not hasattr(self, '_correlation_recompute_timer') or self._correlation_recompute_timer is None:
-            self._correlation_recompute_timer = QTimer()
+            self._correlation_recompute_timer = QTimer(self)
             self._correlation_recompute_timer.setSingleShot(True)
             self._correlation_recompute_timer.timeout.connect(self._do_correlation_recompute)
         
@@ -15658,6 +16402,11 @@ class MicroLiveGUI(QMainWindow):
         # Clear results
         self.correlation_results = []
         self.current_total_plots = None
+        if hasattr(self, 'correlation_tracking_channel_combo'):
+            prev_corr = self.correlation_tracking_channel_combo.blockSignals(True)
+            self.correlation_tracking_channel_combo.clear()
+            self.correlation_tracking_channel_combo.addItem("No tracked channels", -1)
+            self.correlation_tracking_channel_combo.blockSignals(prev_corr)
         
         # Reset channel checkboxes (block signals to prevent spurious recomputes)
         for checkbox in self.channel_checkboxes:
@@ -15988,12 +16737,11 @@ class MicroLiveGUI(QMainWindow):
 
     def update_colocalization_method(self):
         """Enable the ML threshold input if ML is selected; otherwise, enable the SNR threshold input."""
-        if self.method_ml_radio.isChecked():
-            self.ml_threshold_input.setEnabled(True)
-            self.snr_threshold_input.setEnabled(False)
-        else:
-            self.ml_threshold_input.setEnabled(False)
-            self.snr_threshold_input.setEnabled(True)
+        is_ml = self.method_ml_radio.isChecked()
+        self.ml_threshold_input.setEnabled(is_ml)
+        self.snr_threshold_input.setEnabled(not is_ml)
+        if hasattr(self, 'coloc_threshold_stack'):
+            self.coloc_threshold_stack.setCurrentIndex(0 if is_ml else 1)
 
     def populate_colocalization_channels(self):
         """Populate the colocalization channel combo boxes.
@@ -16744,6 +17492,8 @@ class MicroLiveGUI(QMainWindow):
     def reset_colocalization_tab(self):
         """Reset all colocalization sub-tabs: Visual, Distance, and Manual."""
         # === Reset Visual (ML/Intensity) sub-tab ===
+        if hasattr(self, 'on_colocalization_leave'):
+            self.on_colocalization_leave(None)
         if hasattr(self, 'figure_colocalization'):
             self.figure_colocalization.clear()
             self.figure_colocalization.patch.set_facecolor('black')
@@ -16851,23 +17601,7 @@ class MicroLiveGUI(QMainWindow):
             self.dist_coloc_zoom_label.setText("🔍 Full View")
             self.dist_coloc_zoom_label.setStyleSheet("color: #888888; font-size: 10px;")
         
-        # === Reset Verify Visual sub-tab ===
-        if hasattr(self, 'verify_visual_scroll_area'):
-            self.verify_visual_scroll_area.setWidget(QWidget())
-        if hasattr(self, 'verify_visual_checkboxes'):
-            self.verify_visual_checkboxes = []
-        if hasattr(self, 'verify_visual_stats_label'):
-            self.verify_visual_stats_label.setText("Run Visual colocalization first, then click Populate")
-        
-        # === Reset Verify Distance sub-tab ===
-        if hasattr(self, 'verify_distance_scroll_area'):
-            self.verify_distance_scroll_area.setWidget(QWidget())
-        if hasattr(self, 'verify_distance_checkboxes'):
-            self.verify_distance_checkboxes = []
-        if hasattr(self, 'verify_distance_stats_label'):
-            self.verify_distance_stats_label.setText("Run Distance colocalization first, then click Populate")
-        
-        # === Reset Manual Verify sub-tab ===
+        # === Reset Manual Verify sub-tabs (clears sorted arrays, IDs, and distance caches) ===
         self.reset_manual_colocalization()
         
         # Reset sub-tab position to Visual (first tab)
@@ -17052,11 +17786,6 @@ class MicroLiveGUI(QMainWindow):
         self.cid_leave_coloc = self.canvas_colocalization.mpl_connect('figure_leave_event', self.on_colocalization_leave)
 
     def on_colocalization_hover(self, event):
-        tb = getattr(self, 'toolbar_colocalization', None)
-        if tb is not None and getattr(tb, 'mode', ''):
-            if getattr(self, 'ax_inset', None) is not None or getattr(self, 'rect_zoom', None) is not None:
-                self.on_colocalization_leave(event)
-            return
         # If no axes or no xdata/ydata, do nothing
         if event.inaxes is None or event.xdata is None or event.ydata is None:
             return
@@ -17169,106 +17898,160 @@ class MicroLiveGUI(QMainWindow):
     def setup_coloc_visual_subtab(self):
         """Setup Visual (ML/Intensity) colocalization sub-tab."""
         layout = QVBoxLayout(self.coloc_visual_widget)
-        top_controls_layout = QVBoxLayout()
+
+        def _make_field_label(text):
+            lbl = QLabel(text)
+            lbl.setProperty("colocFieldLabel", True)
+            return lbl
+
+        def _make_divider(height=18):
+            div = QFrame()
+            div.setObjectName("colocVisualDivider")
+            div.setFrameShape(QFrame.NoFrame)
+            if height is not None:
+                div.setFixedSize(1, height)
+            else:
+                div.setFixedWidth(1)
+            return div
+
+        # Unified two-row Aurora control bar replacing the 8 fragmented group boxes
+        self.coloc_visual_control_bar = QFrame(self.coloc_visual_widget)
+        self.coloc_visual_control_bar.setObjectName("colocVisualControlBar")
+        self.coloc_visual_control_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bar_layout = QHBoxLayout(self.coloc_visual_control_bar)
+        bar_layout.setContentsMargins(12, 8, 12, 8)
+        bar_layout.setSpacing(12)
+
+        left_rows_layout = QVBoxLayout()
+        left_rows_layout.setContentsMargins(0, 0, 0, 0)
+        left_rows_layout.setSpacing(8)
+
+        # Row 1: Data & Channels
         top_row_layout = QHBoxLayout()
-        top_row_layout.setSpacing(6)
-        second_row_layout = QHBoxLayout()
-        second_row_layout.setSpacing(6)
-        
-        # Tracking channel selector (single channel only)
-        trackingChannelGroup = QGroupBox("Tracking Channel")
-        trackingChLayout = QHBoxLayout(trackingChannelGroup)
+        top_row_layout.setContentsMargins(0, 0, 0, 0)
+        top_row_layout.setSpacing(10)
+
+        top_row_layout.addWidget(_make_field_label("Tracking:"))
         self.colocalization_tracking_channel_combo = QComboBox()
-        self.colocalization_tracking_channel_combo.setMinimumWidth(185)
+        self.colocalization_tracking_channel_combo.setMinimumWidth(155)
+        self.colocalization_tracking_channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         # Will be populated on tab switch with tracked channels
-        trackingChLayout.addWidget(self.colocalization_tracking_channel_combo)
-        top_row_layout.addWidget(trackingChannelGroup)
-        
-        # Cell selector for multi-cell analysis
-        cellGroup = QGroupBox("Cell Selection")
-        cellLayout = QHBoxLayout(cellGroup)
+        top_row_layout.addWidget(self.colocalization_tracking_channel_combo)
+
+        top_row_layout.addWidget(_make_field_label("Cell:"))
         self.coloc_cell_combo = QComboBox()
+        self.coloc_cell_combo.setMinimumWidth(145)
+        self.coloc_cell_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.coloc_cell_combo.addItem("All Cells (pooled)", -1)
         self.coloc_cell_combo.addItem("All Cells (per-cell avg)", -2)
-        cellLayout.addWidget(self.coloc_cell_combo)
-        top_row_layout.addWidget(cellGroup)
-        
-        channelGroup = QGroupBox("Select Channels")
-        chLayout = QHBoxLayout(channelGroup)
+        top_row_layout.addWidget(self.coloc_cell_combo)
+
+        top_row_layout.addWidget(_make_field_label("Reference:"))
         self.channel_combo_box_1 = QComboBox()
-        self.channel_combo_box_1.setMinimumWidth(76)  # Ensure channel names are visible
+        self.channel_combo_box_1.setMinimumWidth(88)
+        self.channel_combo_box_1.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        top_row_layout.addWidget(self.channel_combo_box_1)
+
+        top_row_layout.addWidget(_make_field_label("Colocalize:"))
         self.channel_combo_box_2 = QComboBox()
-        self.channel_combo_box_2.setMinimumWidth(76)  # Ensure channel names are visible
-        chLayout.addWidget(QLabel("Reference:"))
-        chLayout.addWidget(self.channel_combo_box_1)
-        chLayout.addWidget(QLabel("Colocalize:"))
-        chLayout.addWidget(self.channel_combo_box_2)
-        top_row_layout.addWidget(channelGroup, 2)
-        
+        self.channel_combo_box_2.setMinimumWidth(88)
+        self.channel_combo_box_2.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        top_row_layout.addWidget(self.channel_combo_box_2)
+        top_row_layout.addStretch(1)
+
         # Connect tracking channel change to auto-set Reference channel
         self.colocalization_tracking_channel_combo.currentIndexChanged.connect(
             self.on_colocalization_tracking_channel_changed
         )
-        methodGroup = QGroupBox("Colocalization Method")
-        methodLayout = QHBoxLayout(methodGroup)
+
+        # Row 2: Method, active threshold, and Crop Columns
+        second_row_layout = QHBoxLayout()
+        second_row_layout.setContentsMargins(0, 0, 0, 0)
+        second_row_layout.setSpacing(10)
+
+        second_row_layout.addWidget(_make_field_label("Method:"))
         self.method_ml_radio = QRadioButton("ML")
         self.method_intensity_radio = QRadioButton("Intensity")
         self.method_ml_radio.setChecked(True)
-        methodLayout.addWidget(self.method_ml_radio)
-        methodLayout.addWidget(self.method_intensity_radio)
-        top_row_layout.addWidget(methodGroup)
-        threshOptionsLayout = QHBoxLayout()
-        mlGroup = QGroupBox("ML Options")
-        mlLayout = QHBoxLayout(mlGroup)
-        mlLayout.addWidget(QLabel("ML Threshold:"))
+        second_row_layout.addWidget(self.method_ml_radio)
+        second_row_layout.addWidget(self.method_intensity_radio)
+
+        second_row_layout.addWidget(_make_divider(18))
+
+        self.coloc_threshold_stack = QStackedWidget()
+        self.coloc_threshold_stack.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+
+        ml_page = QWidget()
+        ml_layout = QHBoxLayout(ml_page)
+        ml_layout.setContentsMargins(0, 0, 0, 0)
+        ml_layout.setSpacing(6)
+        ml_layout.addWidget(_make_field_label("ML Threshold:"))
         self.ml_threshold_input = QDoubleSpinBox()
         self.ml_threshold_input.setDecimals(2)
         self.ml_threshold_input.setRange(0.05, 0.99)
         self.ml_threshold_input.setSingleStep(0.05)
         self.ml_threshold_input.setValue(0.50)
+        self.ml_threshold_input.setMinimumWidth(84)
+        self.ml_threshold_input.setMaximumWidth(100)
         self.ml_threshold_input.setToolTip(
             "Calibrated ML spot probability threshold (0.05–0.99, default 0.50). "
             "Lower = more permissive; higher = stricter."
         )
-        mlLayout.addWidget(self.ml_threshold_input)
-        threshOptionsLayout.addWidget(mlGroup)
-        intensityGroup = QGroupBox("Intensity Options")
-        intensityLayout = QHBoxLayout(intensityGroup)
-        intensityLayout.addWidget(QLabel("Threshold:"))
+        ml_layout.addWidget(self.ml_threshold_input)
+        self.coloc_threshold_stack.addWidget(ml_page)
+
+        intensity_page = QWidget()
+        intensity_layout = QHBoxLayout(intensity_page)
+        intensity_layout.setContentsMargins(0, 0, 0, 0)
+        intensity_layout.setSpacing(6)
+        intensity_layout.addWidget(_make_field_label("SNR Threshold:"))
         self.snr_threshold_input = QDoubleSpinBox()
         self.snr_threshold_input.setDecimals(2)
         self.snr_threshold_input.setRange(0.0, 10.0)
         self.snr_threshold_input.setSingleStep(0.1)
         self.snr_threshold_input.setValue(3.0)
-        intensityLayout.addWidget(self.snr_threshold_input)
-        threshOptionsLayout.addWidget(intensityGroup)
-        second_row_layout.addLayout(threshOptionsLayout, 2)
-        columnsGroup = QGroupBox("Crop Columns")
-        columnsLayout = QHBoxLayout(columnsGroup)
-        columnsLayout.addWidget(QLabel("Columns:"))
+        self.snr_threshold_input.setMinimumWidth(84)
+        self.snr_threshold_input.setMaximumWidth(100)
+        intensity_layout.addWidget(self.snr_threshold_input)
+        self.coloc_threshold_stack.addWidget(intensity_page)
+
+        second_row_layout.addWidget(self.coloc_threshold_stack)
+
+        second_row_layout.addWidget(_make_divider(18))
+
+        second_row_layout.addWidget(_make_field_label("Crop Columns:"))
         self.columns_spinbox = QSpinBox()
         self.columns_spinbox.setRange(4, 200)
         self.columns_spinbox.setValue(20)  # Auto-adjusted on first run, then user-controlled
+        self.columns_spinbox.setMinimumWidth(72)
+        self.columns_spinbox.setMaximumWidth(90)
         self.columns_spinbox.setToolTip("Adjust number of columns in crop display. Auto-set on first run.")
         self.columns_spinbox.valueChanged.connect(self._on_coloc_columns_changed)
-        columnsLayout.addWidget(self.columns_spinbox)
-        second_row_layout.addWidget(columnsGroup)
-        actionsGroup = QGroupBox("Actions")
-        actionsGroup.setMinimumWidth(120)
-        actionsLayout = QHBoxLayout(actionsGroup)
+        second_row_layout.addWidget(self.columns_spinbox)
+        second_row_layout.addStretch(1)
+
+        left_rows_layout.addLayout(top_row_layout)
+        left_rows_layout.addLayout(second_row_layout)
+        bar_layout.addLayout(left_rows_layout, 1)
+
+        bar_layout.addWidget(_make_divider(None))
+
+        run_col_layout = QVBoxLayout()
+        run_col_layout.setContentsMargins(0, 0, 0, 0)
+        run_col_layout.addStretch(1)
         self.compute_colocalization_button = QPushButton("Run")
+        self.compute_colocalization_button.setProperty("colocRunButton", True)
         self._apply_colocalization_run_button_style()
-        self.compute_colocalization_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.compute_colocalization_button.setMinimumWidth(104)
+        self.compute_colocalization_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.compute_colocalization_button.clicked.connect(self.compute_colocalization)
-        actionsLayout.addWidget(self.compute_colocalization_button, 1)
+        run_col_layout.addWidget(self.compute_colocalization_button)
+        run_col_layout.addStretch(1)
+        bar_layout.addLayout(run_col_layout, 0)
+
         self.export_colocalization_data_button = QPushButton("Export Data")
         self.export_colocalization_data_button.clicked.connect(lambda: self.extract_colocalization_data(True))
-        second_row_layout.addStretch()
-        second_row_layout.addWidget(actionsGroup)
-        top_row_layout.addStretch()
-        top_controls_layout.addLayout(top_row_layout)
-        top_controls_layout.addLayout(second_row_layout)
-        layout.addLayout(top_controls_layout, 1)
+        layout.addWidget(self.coloc_visual_control_bar, 0)
         self.colocalization_percentage_label = QLabel("")
         self.colocalization_percentage_label.setAlignment(Qt.AlignCenter)
         self.colocalization_percentage_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #00cc66;")
@@ -17299,10 +18082,8 @@ class MicroLiveGUI(QMainWindow):
         self.canvas_colocalization = FigureCanvas(self.figure_colocalization)
         self.canvas_colocalization.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_colocalization.setMinimumSize(0, 0)
-        layout.addWidget(self.canvas_colocalization, 8)
+        layout.addWidget(self.canvas_colocalization, 1)
         bottom = QHBoxLayout()
-        self.toolbar_colocalization = NavigationToolbar(self.canvas_colocalization, self)
-        bottom.addWidget(self.toolbar_colocalization)
         bottom.addStretch()
         bottom.addWidget(self.export_colocalization_data_button)
         self.export_colocalization_image_button = QPushButton("Export Image")
@@ -17332,74 +18113,84 @@ class MicroLiveGUI(QMainWindow):
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(5)
         
-        # Controls row (compact)
-        controls = QHBoxLayout()
-        controls.setSpacing(6)
-        
+        # Unified top control card (matching Visual sub-tab)
+        self.coloc_distance_control_bar = QFrame(self.coloc_distance_widget)
+        self.coloc_distance_control_bar.setProperty("auroraControlCard", True)
+        self.coloc_distance_control_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        controls = QHBoxLayout(self.coloc_distance_control_bar)
+        controls.setContentsMargins(12, 8, 12, 8)
+        controls.setSpacing(10)
+
+        def _dist_lbl(text):
+            lbl = QLabel(text)
+            lbl.setProperty("fieldLabel", True)
+            return lbl
+
+        def _dist_div():
+            d = QFrame()
+            d.setProperty("auroraDivider", True)
+            d.setFrameShape(QFrame.NoFrame)
+            d.setFixedSize(1, 20)
+            return d
+
         # Channel selectors (tracked channels only)
-        ch_group = QGroupBox("Channels")
-        ch_layout = QHBoxLayout(ch_group)
-        ch_layout.setContentsMargins(5, 5, 5, 5)
-        ch_layout.addWidget(QLabel("Ref:"))
+        controls.addWidget(_dist_lbl("Ref:"))
         self.dist_channel_0_combo = QComboBox()
-        self.dist_channel_0_combo.setMinimumWidth(100)
-        ch_layout.addWidget(self.dist_channel_0_combo)
-        ch_layout.addWidget(QLabel("Coloc:"))
+        self.dist_channel_0_combo.setMinimumWidth(90)
+        self.dist_channel_0_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        controls.addWidget(self.dist_channel_0_combo)
+        controls.addWidget(_dist_lbl("Coloc:"))
         self.dist_channel_1_combo = QComboBox()
-        self.dist_channel_1_combo.setMinimumWidth(100)
-        ch_layout.addWidget(self.dist_channel_1_combo)
-        controls.addWidget(ch_group)
-        
+        self.dist_channel_1_combo.setMinimumWidth(90)
+        self.dist_channel_1_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        controls.addWidget(self.dist_channel_1_combo)
+
+        controls.addWidget(_dist_div())
+
         # Cell selector
-        cell_group = QGroupBox("Cell")
-        cell_layout = QHBoxLayout(cell_group)
-        cell_layout.setContentsMargins(5, 5, 5, 5)
+        controls.addWidget(_dist_lbl("Cell:"))
         self.dist_cell_combo = QComboBox()
+        self.dist_cell_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.dist_cell_combo.addItem("All Cells (pooled)", -1)
         self.dist_cell_combo.addItem("All Cells (per-cell avg)", -2)
         # Connect to re-run analysis when cell selection changes (only if results exist)
         self.dist_cell_combo.currentIndexChanged.connect(self._on_dist_cell_changed)
-        cell_layout.addWidget(self.dist_cell_combo)
-        controls.addWidget(cell_group)
-        
+        controls.addWidget(self.dist_cell_combo)
+
+        controls.addWidget(_dist_div())
+
         # Distance threshold
-        thresh_group = QGroupBox("Threshold")
-        thresh_layout = QHBoxLayout(thresh_group)
-        thresh_layout.setContentsMargins(5, 5, 5, 5)
+        controls.addWidget(_dist_lbl("Threshold:"))
         self.dist_threshold_spinbox = QDoubleSpinBox()
         self.dist_threshold_spinbox.setRange(0.5, 20.0)
         self.dist_threshold_spinbox.setValue(2.0)
         self.dist_threshold_spinbox.setSingleStep(0.5)
         self.dist_threshold_spinbox.setToolTip("Maximum distance in pixels for spots to be considered colocalized")
         self.dist_threshold_spinbox.valueChanged.connect(self.update_distance_nm_label)
-        thresh_layout.addWidget(self.dist_threshold_spinbox)
-        thresh_layout.addWidget(QLabel("px"))
+        controls.addWidget(self.dist_threshold_spinbox)
+        controls.addWidget(_dist_lbl("px"))
         self.dist_nm_label = QLabel("= 0.0 nm")
-        thresh_layout.addWidget(self.dist_nm_label)
-        controls.addWidget(thresh_group)
-        
+        controls.addWidget(self.dist_nm_label)
         # 3D checkbox
         self.dist_use_3d_checkbox = QCheckBox("Use 3D")
         self.dist_use_3d_checkbox.setToolTip("Include Z-axis in distance calculation")
         controls.addWidget(self.dist_use_3d_checkbox)
-        
+
+        controls.addStretch(1)
+        controls.addWidget(_dist_div())
+
         # Actions (Verify is in separate subtab)
-        actions_group = QGroupBox("Actions")
-        actions_layout = QHBoxLayout(actions_group)
-        actions_layout.setContentsMargins(5, 5, 5, 5)
         self.dist_run_button = QPushButton("Run")
         self.dist_run_button.clicked.connect(self.run_distance_colocalization)
-        actions_layout.addWidget(self.dist_run_button)
+        controls.addWidget(self.dist_run_button)
         self.dist_export_data_button = QPushButton("Export Data")
         self.dist_export_data_button.clicked.connect(self.export_distance_colocalization_data)
-        actions_layout.addWidget(self.dist_export_data_button)
+        controls.addWidget(self.dist_export_data_button)
         self.dist_export_image_button = QPushButton("Export Image")
         self.dist_export_image_button.clicked.connect(self.export_distance_colocalization_image)
-        actions_layout.addWidget(self.dist_export_image_button)
-        controls.addWidget(actions_group)
-        
-        controls.addStretch()
-        layout.addLayout(controls)
+        controls.addWidget(self.dist_export_image_button)
+
+        layout.addWidget(self.coloc_distance_control_bar, 0)
         
         # Results summary (compact)
         self.dist_results_label = QLabel("")
@@ -17432,6 +18223,12 @@ class MicroLiveGUI(QMainWindow):
         # Initialize axes for RectangleSelector
         self.ax_dist_coloc = self.figure_dist_coloc.add_subplot(111)
         self.ax_dist_coloc.set_facecolor('black')
+        self.ax_dist_coloc.axis('off')
+        self.ax_dist_coloc.text(
+            0.5, 0.5, 'Press "Run" to calculate distance colocalization.',
+            horizontalalignment='center', verticalalignment='center',
+            fontsize=12, color='white', transform=self.ax_dist_coloc.transAxes
+        )
         
         # Initialize zoom ROI state
         self.dist_coloc_zoom_roi = None
@@ -17510,8 +18307,8 @@ class MicroLiveGUI(QMainWindow):
         bottom_controls.addWidget(self.dist_frame_slider, 1)  # Stretch
         
         # Frame label
-        self.dist_frame_label = QLabel("0/0")
-        self.dist_frame_label.setMinimumWidth(50)
+        self.dist_frame_label = QLabel("Frame: 0/0")
+        self.dist_frame_label.setMinimumWidth(75)
         bottom_controls.addWidget(self.dist_frame_label)
         
         layout.addLayout(bottom_controls)
@@ -17576,8 +18373,8 @@ class MicroLiveGUI(QMainWindow):
         
         # Scroll area for spot listings
         self.verify_visual_scroll_area = QScrollArea()
-        self.verify_visual_scroll_area.setMinimumWidth(260)
-        self.verify_visual_scroll_area.setMaximumWidth(480)
+        self.verify_visual_scroll_area.setMinimumWidth(290)
+        self.verify_visual_scroll_area.setMaximumWidth(360)
         self.verify_visual_scroll_area.setWidgetResizable(True)
         self.verify_visual_scroll_area.setContentsMargins(0, 0, 0, 0)
         placeholder = QWidget()
@@ -17631,8 +18428,8 @@ class MicroLiveGUI(QMainWindow):
         
         # Scroll area for spot listings
         self.verify_distance_scroll_area = QScrollArea()
-        self.verify_distance_scroll_area.setMinimumWidth(260)
-        self.verify_distance_scroll_area.setMaximumWidth(480)
+        self.verify_distance_scroll_area.setMinimumWidth(290)
+        self.verify_distance_scroll_area.setMaximumWidth(360)
         self.verify_distance_scroll_area.setWidgetResizable(True)
         self.verify_distance_scroll_area.setContentsMargins(0, 0, 0, 0)
         placeholder = QWidget()
@@ -17761,8 +18558,8 @@ class MicroLiveGUI(QMainWindow):
                 self.dist_channel_0_combo.setCurrentIndex(0)
                 self.dist_channel_1_combo.setCurrentIndex(1)
         else:
-            self.dist_channel_0_combo.addItem("No tracked channels", -1)
-            self.dist_channel_1_combo.addItem("No tracked channels", -1)
+            self.dist_channel_0_combo.addItem("None", -1)
+            self.dist_channel_1_combo.addItem("None", -1)
         
         # Also populate cell selector
         self._populate_dist_cell_selector()
@@ -18592,8 +19389,8 @@ class MicroLiveGUI(QMainWindow):
                              edgecolor='none', labelcolor='white', fontsize=8))
 
         # Update frame label
-        total_frames = getattr(self, 'total_frames', 1)
-        self.dist_frame_label.setText(f"{frame_idx}/{total_frames - 1}")
+        max_frame = max(0, (img_src.shape[0] - 1) if img_src.ndim >= 3 else 0)
+        self.dist_frame_label.setText(f"Frame: {frame_idx}/{max_frame}")
 
         self.canvas_dist_coloc.draw_idle()
 
@@ -19138,14 +19935,15 @@ class MicroLiveGUI(QMainWindow):
         container = QWidget()
         container_layout = QVBoxLayout(container)
         container_layout.setSpacing(4)
-        container_layout.setContentsMargins(6, 4, 14, 4)
+        container_layout.setContentsMargins(8, 6, 12, 6)
         
         checkboxes = []
         
         for i in range(num_spots):
             spot_layout = QHBoxLayout()
-            spot_layout.setSpacing(8)
+            spot_layout.setSpacing(6)
             spot_layout.setContentsMargins(0, 0, 0, 0)
+            spot_layout.addStretch(1)
             
             crop_block = mean_crop[i*crop_size:(i+1)*crop_size, :, :]
             
@@ -19168,8 +19966,10 @@ class MicroLiveGUI(QMainWindow):
                     pix = pix.scaled(w*scale_factor, h*scale_factor, Qt.IgnoreAspectRatio, Qt.FastTransformation)
                     lbl = QLabel()
                     lbl.setPixmap(pix)
+                    lbl.setFixedSize(pix.size())
                     spot_layout.addWidget(lbl)
             
+            spot_layout.addSpacing(12)
             # Checkbox
             chk = QCheckBox(f"Spot {i+1}")
             # Safely get the flag value (handle numpy arrays, lists, etc.)
@@ -19187,6 +19987,7 @@ class MicroLiveGUI(QMainWindow):
                 chk.toggled.connect(self._update_verify_distance_stats)
             
             spot_layout.addWidget(chk)
+            spot_layout.addStretch(1)
             checkboxes.append(chk)
             container_layout.addLayout(spot_layout)
             
@@ -19197,6 +19998,10 @@ class MicroLiveGUI(QMainWindow):
                 sep.setFrameShadow(QFrame.Sunken)
                 container_layout.addWidget(sep)
         
+        if checkboxes:
+            uniform_chk_w = max(92, max(c.sizeHint().width() for c in checkboxes))
+            for c in checkboxes:
+                c.setFixedWidth(uniform_chk_w)
         scroll_area.setWidget(container)
         setattr(self, checkboxes_list_attr, checkboxes)
 
@@ -19991,6 +20796,13 @@ class MicroLiveGUI(QMainWindow):
             self.play_button_tracking_vis.setText("Play")
         if hasattr(self, 'tracked_particles_list'):
             self.tracked_particles_list.clear()
+        if hasattr(self, 'vis_cell_filter_combo'):
+            prev_vis = self.vis_cell_filter_combo.blockSignals(True)
+            self.vis_cell_filter_combo.clear()
+            self.vis_cell_filter_combo.addItem("All Cells", -1)
+            self.vis_cell_filter_combo.blockSignals(prev_vis)
+        if hasattr(self, 'trajectory_stats_label'):
+            self.trajectory_stats_label.setText("Select a trajectory")
         self.has_tracked = False
         self.tracking_vis_merged = False
         self.tracking_vis_channels = []
@@ -20035,23 +20847,26 @@ class MicroLiveGUI(QMainWindow):
         """Create and configure the 'Tracking Visualization' tab layout."""
         tracking_vis_layout = QHBoxLayout(self.tracking_visualization_tab)
         left_layout = QVBoxLayout()
-        tracking_vis_layout.addLayout(left_layout, 3)
+        left_layout.setSpacing(6)
+        tracking_vis_layout.addLayout(left_layout, 7)
         
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.NoFrame)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         right_controls_widget = QWidget()
-        right_controls_widget.setMinimumWidth(340)
+        right_controls_widget.setMinimumWidth(305)
         right_layout = QVBoxLayout(right_controls_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setContentsMargins(4, 2, 4, 2)
+        right_layout.setSpacing(8)
         right_scroll.setWidget(right_controls_widget)
-        tracking_vis_layout.addWidget(right_scroll, 2)
-        # Left side: Video display and controls
+        tracking_vis_layout.addWidget(right_scroll, 3)
+        # Left side: Video display and 3 compact control rows
         self.figure_tracking_vis = Figure(figsize=(8, 8))
         self.ax_tracking_vis = self.figure_tracking_vis.add_subplot(111)
         self.figure_tracking_vis.patch.set_facecolor('black')
         self.canvas_tracking_vis = FigureCanvas(self.figure_tracking_vis)
-        left_layout.addWidget(self.canvas_tracking_vis)
+        left_layout.addWidget(self.canvas_tracking_vis, 1)
         self.canvas_tracking_vis.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas_tracking_vis.setMinimumSize(0, 0)
         
@@ -20060,28 +20875,45 @@ class MicroLiveGUI(QMainWindow):
         
         # Connect double-click to reset zoom
         self.canvas_tracking_vis.mpl_connect('button_press_event', self._on_tracking_vis_canvas_click)
-        
-        # Percentile spinboxes for intensity scaling
+
+        # Row 1: compact Merge toggle + expanding Ch i buttons
+        self.channel_buttons_tracking_vis = []
+        self.channel_buttons_layout_tracking_vis = QHBoxLayout()
+        self.channel_buttons_layout_tracking_vis.setSpacing(4)
+        self.merge_tracking_vis_button = QPushButton("Merge Channels", self)
+        self.merge_tracking_vis_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.merge_tracking_vis_button.clicked.connect(self.merge_tracking_visualization)
+        self.channel_buttons_layout_tracking_vis.addWidget(self.merge_tracking_vis_button, 0)
+        left_layout.addLayout(self.channel_buttons_layout_tracking_vis)
+
+        # Row 2: contrast percentiles, merge brightness, and zoom indicator
         spin_layout = QHBoxLayout()
+        spin_layout.setSpacing(6)
+        min_int_lbl = QLabel("Min Int", self)
+        min_int_lbl.setProperty("fieldLabel", True)
         self.min_percentile_spinbox_tracking_vis = QDoubleSpinBox(self)
         self.min_percentile_spinbox_tracking_vis.setRange(0.0, 95.0)
         self.min_percentile_spinbox_tracking_vis.setSingleStep(0.1)
         self.min_percentile_spinbox_tracking_vis.setSuffix("%")
         self.min_percentile_spinbox_tracking_vis.setValue(1.0)
         self.min_percentile_spinbox_tracking_vis.valueChanged.connect(lambda v: self.display_tracking_visualization())
-        spin_layout.addWidget(QLabel("Min Int", self))
+        spin_layout.addWidget(min_int_lbl)
         spin_layout.addWidget(self.min_percentile_spinbox_tracking_vis)
+        max_int_lbl = QLabel("Max Int", self)
+        max_int_lbl.setProperty("fieldLabel", True)
         self.max_percentile_spinbox_tracking_vis = QDoubleSpinBox(self)
         self.max_percentile_spinbox_tracking_vis.setRange(90.0, 100.0)
         self.max_percentile_spinbox_tracking_vis.setSingleStep(0.05)
         self.max_percentile_spinbox_tracking_vis.setSuffix("%")
         self.max_percentile_spinbox_tracking_vis.setValue(99.9)
         self.max_percentile_spinbox_tracking_vis.valueChanged.connect(lambda v: self.display_tracking_visualization())
-        spin_layout.addWidget(QLabel("Max Int", self))
+        spin_layout.addWidget(max_int_lbl)
         spin_layout.addWidget(self.max_percentile_spinbox_tracking_vis)
         
         # Merge brightness slider (reduces saturation for multi-channel merge)
-        spin_layout.addWidget(QLabel("Merge Brightness", self))
+        merge_br_lbl = QLabel("Merge Brightness", self)
+        merge_br_lbl.setProperty("fieldLabel", True)
+        spin_layout.addWidget(merge_br_lbl)
         self.merge_brightness_slider = QSlider(Qt.Horizontal)
         self.merge_brightness_slider.setRange(10, 100)
         self.merge_brightness_slider.setValue(50)  # Default 50% to prevent oversaturation
@@ -20089,102 +20921,105 @@ class MicroLiveGUI(QMainWindow):
         self.merge_brightness_slider.valueChanged.connect(lambda v: self.display_tracking_visualization())
         spin_layout.addWidget(self.merge_brightness_slider)
         self.merge_brightness_label = QLabel("50%")
-        self.merge_brightness_label.setMinimumWidth(35)
+        self.merge_brightness_label.setMinimumWidth(32)
         spin_layout.addWidget(self.merge_brightness_label)
-        
+        spin_layout.addStretch(1)
+        # Zoom status label
+        self.tracking_vis_zoom_label = QLabel("🔍 Full View")
+        self.tracking_vis_zoom_label.setStyleSheet("color: #888888; font-size: 10px;")
+        spin_layout.addWidget(self.tracking_vis_zoom_label)
         left_layout.addLayout(spin_layout)
-        # Channel selection buttons + Merge toggle
-        self.channel_buttons_tracking_vis = []
-        self.channel_buttons_layout_tracking_vis = QHBoxLayout()
-        left_layout.addLayout(self.channel_buttons_layout_tracking_vis)
-        self.merge_tracking_vis_button = QPushButton("Merge Channels", self)
-        self.merge_tracking_vis_button.clicked.connect(self.merge_tracking_visualization)
-        self.channel_buttons_layout_tracking_vis.addWidget(self.merge_tracking_vis_button)
-        # Time slider and Play button
-        controls_layout = QHBoxLayout()
-        left_layout.addLayout(controls_layout)
+
+        # Row 3: 70% playback slider/Play + 30% Export Image/Export Video
+        bottom_vis_layout = QHBoxLayout()
+        bottom_vis_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_vis_layout.setSpacing(8)
+
+        self.vis_playback_container = QWidget(self.tracking_visualization_tab)
+        self.vis_playback_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        controls_layout = QHBoxLayout(self.vis_playback_container)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(6)
         self.time_slider_tracking_vis = QSlider(Qt.Horizontal)
         self.time_slider_tracking_vis.setMinimum(0)
         self.time_slider_tracking_vis.setMaximum(100)
         self.time_slider_tracking_vis.setTickPosition(QSlider.TicksBelow)
         self.time_slider_tracking_vis.setTickInterval(10)
         self.time_slider_tracking_vis.valueChanged.connect(self.update_frame)
-        controls_layout.addWidget(self.time_slider_tracking_vis)
+        controls_layout.addWidget(self.time_slider_tracking_vis, 1)
         
         self.frame_label_tracking_vis = QLabel("0/0")
-        self.frame_label_tracking_vis.setMinimumWidth(50)
+        self.frame_label_tracking_vis.setMinimumWidth(42)
+        self.frame_label_tracking_vis.setAlignment(Qt.AlignCenter)
         controls_layout.addWidget(self.frame_label_tracking_vis)
         
         self.play_button_tracking_vis = QPushButton("Play", self)
+        self.play_button_tracking_vis.setMinimumWidth(56)
         self.play_button_tracking_vis.clicked.connect(self.play_pause_tracking_vis)
         controls_layout.addWidget(self.play_button_tracking_vis)
-        
-        # Zoom status label
-        self.tracking_vis_zoom_label = QLabel("🔍 Full View")
-        self.tracking_vis_zoom_label.setStyleSheet("color: #888888; font-size: 10px;")
-        controls_layout.addWidget(self.tracking_vis_zoom_label)
-        # Export buttons (Image & Video)
-        export_buttons_layout = QHBoxLayout()
-        left_layout.addLayout(export_buttons_layout)
+
+        self.vis_export_container = QWidget(self.tracking_visualization_tab)
+        self.vis_export_container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        export_buttons_layout = QHBoxLayout(self.vis_export_container)
+        export_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        export_buttons_layout.setSpacing(4)
         self.export_tracking_vis_image_button = QPushButton("Export Image", self)
+        self.export_tracking_vis_image_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.export_tracking_vis_image_button.clicked.connect(self.export_tracking_visualization_image)
-        export_buttons_layout.addWidget(self.export_tracking_vis_image_button)
+        export_buttons_layout.addWidget(self.export_tracking_vis_image_button, 1)
         self.export_tracking_vis_video_button = QPushButton("Export Video", self)
+        self.export_tracking_vis_video_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.export_tracking_vis_video_button.clicked.connect(self.export_tracking_visualization_video)
-        export_buttons_layout.addWidget(self.export_tracking_vis_video_button)
-        # Right side: Enhanced controls panel
-        right_layout.addWidget(QLabel("<b>Trajectory Display</b>"))
-        
-        # Show trajectories checkbox
+        export_buttons_layout.addWidget(self.export_tracking_vis_video_button, 1)
+
+        bottom_vis_layout.addWidget(self.vis_playback_container, 7)
+        bottom_vis_layout.addWidget(self.vis_export_container, 3)
+        left_layout.addLayout(bottom_vis_layout)
+
+        # Right side: 4 clean Aurora QGroupBox cards
+        traj_group = QGroupBox("Trajectory Display")
+        traj_layout = QVBoxLayout(traj_group)
+        traj_layout.setSpacing(6)
         self.checkbox_show_trajectories = QCheckBox("Show Trajectories")
         self.checkbox_show_trajectories.setChecked(True)
         self.checkbox_show_trajectories.stateChanged.connect(self.display_tracking_visualization)
-        right_layout.addWidget(self.checkbox_show_trajectories)
-        
-        # Trajectory tail length
-        tail_layout = QHBoxLayout()
-        tail_layout.addWidget(QLabel("Tail Length:"))
+        traj_layout.addWidget(self.checkbox_show_trajectories)
+        traj_form = QFormLayout()
+        traj_form.setSpacing(6)
         self.trajectory_tail_spinbox = QSpinBox()
         self.trajectory_tail_spinbox.setRange(1, 100)
         self.trajectory_tail_spinbox.setValue(10)
         self.trajectory_tail_spinbox.setToolTip("Number of frames to show in trajectory tail (0 = full)")
         self.trajectory_tail_spinbox.valueChanged.connect(self.display_tracking_visualization)
-        tail_layout.addWidget(self.trajectory_tail_spinbox)
-        right_layout.addLayout(tail_layout)
-        
-        # Color-by dropdown
-        color_layout = QHBoxLayout()
-        color_layout.addWidget(QLabel("Color By:"))
+        traj_form.addRow(QLabel("Tail Length:"), self.trajectory_tail_spinbox)
         self.trajectory_color_combo = QComboBox()
         self.trajectory_color_combo.addItem("Particle ID", "particle")
         self.trajectory_color_combo.addItem("Cell ID", "cell_id")
         self.trajectory_color_combo.addItem("Channel", "spot_type")
         self.trajectory_color_combo.currentIndexChanged.connect(self.display_tracking_visualization)
-        color_layout.addWidget(self.trajectory_color_combo)
-        right_layout.addLayout(color_layout)
-        
-        # Separator
-        right_layout.addWidget(QLabel(""))
-        right_layout.addWidget(QLabel("<b>Particle Selection</b>"))
-        
-        # Filter by cell_id
+        traj_form.addRow(QLabel("Color By:"), self.trajectory_color_combo)
+        traj_layout.addLayout(traj_form)
+        right_layout.addWidget(traj_group)
+
+        part_group = QGroupBox("Particle Selection")
+        part_layout = QVBoxLayout(part_group)
+        part_layout.setSpacing(6)
         cell_filter_layout = QHBoxLayout()
         cell_filter_layout.addWidget(QLabel("Filter Cell:"))
         self.vis_cell_filter_combo = QComboBox()
         self.vis_cell_filter_combo.addItem("All Cells", -1)
         self.vis_cell_filter_combo.currentIndexChanged.connect(self._update_particle_list_filtered)
-        cell_filter_layout.addWidget(self.vis_cell_filter_combo)
-        right_layout.addLayout(cell_filter_layout)
+        cell_filter_layout.addWidget(self.vis_cell_filter_combo, 1)
+        part_layout.addLayout(cell_filter_layout)
         
-        # Tracked particles list (multi-select)
         self.tracked_particles_list = QListWidget()
         self.tracked_particles_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.tracked_particles_list.setFixedHeight(200)
+        self.tracked_particles_list.setMinimumHeight(140)
+        self.tracked_particles_list.setMaximumHeight(200)
         self.tracked_particles_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tracked_particles_list.itemSelectionChanged.connect(self.display_tracking_visualization)
-        right_layout.addWidget(self.tracked_particles_list)
+        part_layout.addWidget(self.tracked_particles_list)
         
-        # Select All / Clear buttons
         select_buttons_layout = QHBoxLayout()
         self.select_all_particles_btn = QPushButton("Select All")
         self.select_all_particles_btn.clicked.connect(self._select_all_particles)
@@ -20192,29 +21027,29 @@ class MicroLiveGUI(QMainWindow):
         self.clear_particles_btn = QPushButton("Clear")
         self.clear_particles_btn.clicked.connect(self._clear_particle_selection)
         select_buttons_layout.addWidget(self.clear_particles_btn)
-        right_layout.addLayout(select_buttons_layout)
-        
-        # Separator
-        right_layout.addWidget(QLabel(""))
-        right_layout.addWidget(QLabel("<b>Display Options</b>"))
-        
-        # Existing checkboxes
+        part_layout.addLayout(select_buttons_layout)
+        right_layout.addWidget(part_group)
+
+        disp_group = QGroupBox("Display && Playback")
+        disp_layout = QVBoxLayout(disp_group)
+        disp_layout.setSpacing(6)
+        opts_grid = QGridLayout()
+        opts_grid.setHorizontalSpacing(8)
+        opts_grid.setVerticalSpacing(4)
         self.checkbox_remove_bg = QCheckBox("Remove Background")    
         self.checkbox_remove_bg.setChecked(False)
-        right_layout.addWidget(self.checkbox_remove_bg)
-        
         self.checkbox_scalebar = QCheckBox("Show Scalebar")     
         self.checkbox_scalebar.setChecked(False)    
-        right_layout.addWidget(self.checkbox_scalebar)
-        
         self.checkbox_show_timestamp = QCheckBox("Show Time Stamp")
         self.checkbox_show_timestamp.setChecked(False) 
-        right_layout.addWidget(self.checkbox_show_timestamp)
-
         self.checkbox_show_3d_profile = QCheckBox("Show 3D Profile")
         self.checkbox_show_3d_profile.setChecked(True)
         self.checkbox_show_3d_profile.setToolTip("Disable 3D intensity surfaces for faster playback and scrubbing.")
-        right_layout.addWidget(self.checkbox_show_3d_profile)
+        opts_grid.addWidget(self.checkbox_remove_bg, 0, 0)
+        opts_grid.addWidget(self.checkbox_scalebar, 0, 1)
+        opts_grid.addWidget(self.checkbox_show_timestamp, 1, 0)
+        opts_grid.addWidget(self.checkbox_show_3d_profile, 1, 1)
+        disp_layout.addLayout(opts_grid)
         
         # Connect checkboxes to update visualization    
         self.checkbox_remove_bg.stateChanged.connect(self.display_tracking_visualization)
@@ -20222,11 +21057,6 @@ class MicroLiveGUI(QMainWindow):
         self.checkbox_show_timestamp.stateChanged.connect(self.display_tracking_visualization)
         self.checkbox_show_3d_profile.stateChanged.connect(self.display_tracking_visualization)
         
-        # Separator
-        right_layout.addWidget(QLabel(""))
-        right_layout.addWidget(QLabel("<b>Playback</b>"))
-        
-        # Playback speed control
         speed_layout = QHBoxLayout()
         speed_layout.addWidget(QLabel("Speed:"))
         self.playback_speed_combo = QComboBox()
@@ -20236,28 +21066,18 @@ class MicroLiveGUI(QMainWindow):
         self.playback_speed_combo.addItem("4x", 4.0)
         self.playback_speed_combo.setCurrentIndex(1)  # Default 1x
         self.playback_speed_combo.currentIndexChanged.connect(self._update_playback_speed)
-        speed_layout.addWidget(self.playback_speed_combo)
-        right_layout.addLayout(speed_layout)
-        
-        # Separator
-        right_layout.addWidget(QLabel(""))
-        right_layout.addWidget(QLabel("<b>Trajectory Stats</b>"))
-        
-        # Trajectory statistics label (updated when selection changes)
+        speed_layout.addWidget(self.playback_speed_combo, 1)
+        disp_layout.addLayout(speed_layout)
+        right_layout.addWidget(disp_group)
+
+        stats_group = QGroupBox("Trajectory Stats")
+        stats_layout = QVBoxLayout(stats_group)
+        stats_layout.setContentsMargins(6, 6, 6, 6)
         self.trajectory_stats_label = QLabel("Select a trajectory")
         self.trajectory_stats_label.setObjectName("trajectoryStatsLabel")
         self.trajectory_stats_label.setWordWrap(True)
-        self.trajectory_stats_label.setStyleSheet("""
-            QLabel {
-                background-color: #2a2a2a;
-                color: #e0e0e0;
-                padding: 5px;
-                border-radius: 3px;
-                font-family: monospace;
-                font-size: 10px;
-            }
-        """)
-        right_layout.addWidget(self.trajectory_stats_label)
+        stats_layout.addWidget(self.trajectory_stats_label)
+        right_layout.addWidget(stats_group)
         
         right_layout.addStretch()
 
@@ -22046,6 +22866,10 @@ class MicroLiveGUI(QMainWindow):
         for dict_attr in ('multi_channel_tracking_data', 'multi_channel_random_data'):
             if hasattr(self, dict_attr):
                 setattr(self, dict_attr, {})
+        try:
+            mi._shutdown_tracking_pool()
+        except Exception:
+            pass
         _release_gpu_memory()
         super().closeEvent(event)
 
@@ -22058,107 +22882,6 @@ class MicroLiveGUI(QMainWindow):
 def get_aurora_app_icon_path():
     """Return Aurora's native Dock/window icon, with a safe fallback."""
     return _get_aurora_app_icon_path()
-
-
-
-
-class CompactCanvasToolbar(QFrame):
-    """Modern controls for a Matplotlib toolbar, with infrequent actions in a menu."""
-
-    def __init__(self, native_toolbar, parent=None):
-        super().__init__(parent)
-        self.native_toolbar = native_toolbar
-        self.setObjectName("compactCanvasToolbar")
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 3, 4, 3)
-        layout.setSpacing(2)
-
-        visible_actions = []
-        self.tool_buttons = []
-        for action_name, label, tooltip in (
-            ("Home", "Reset", "Reset the plot view"),
-            ("Pan", "Pan", "Pan the plot"),
-            ("Zoom", "Zoom", "Zoom to a selected region"),
-            ("Save", "Save", "Save the current figure"),
-        ):
-            action = self._find_action(action_name)
-            if action is None:
-                continue
-            visible_actions.append(action)
-            button = QToolButton(self)
-            button.setObjectName("compactCanvasTool")
-            button.setText(label)
-            button._source_icon = QIcon(action.icon())
-            button.setIcon(action.icon())
-            button.setToolTip(tooltip)
-            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            button.setAutoRaise(True)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setCheckable(action.isCheckable())
-            button.setChecked(action.isChecked())
-            button.clicked.connect(action.trigger)
-            if action.isCheckable():
-                action.toggled.connect(button.setChecked)
-            self.tool_buttons.append(button)
-            layout.addWidget(button)
-
-        overflow_actions = [
-            action for action in native_toolbar.actions()
-            if not action.isSeparator() and action not in visible_actions and action.text().strip()
-        ]
-        if overflow_actions:
-            more_button = QToolButton(self)
-            more_button.setObjectName("compactCanvasMore")
-            more_button.setText("…")
-            more_button.setToolTip("More plot tools")
-            more_button.setPopupMode(QToolButton.InstantPopup)
-            more_button.setCursor(Qt.PointingHandCursor)
-            menu = QMenu(more_button)
-            for action in overflow_actions:
-                menu.addAction(action)
-            more_button.setMenu(menu)
-            layout.addWidget(more_button)
-
-        # Preserve Matplotlib's live cursor-coordinate readout, which is stored
-        # as a label rather than a toolbar action.
-        coordinate_label = getattr(native_toolbar, "locLabel", None)
-        if coordinate_label is not None:
-            coordinate_label.setParent(self)
-            coordinate_label.setObjectName("compactCanvasCoordinates")
-            coordinate_label.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
-            coordinate_label.setMinimumWidth(92)
-            coordinate_label.show()
-            layout.addWidget(coordinate_label, 1)
-            self.coordinate_label = coordinate_label
-
-    def apply_icon_color(self, color: QColor):
-        """Tint toolbar icons to remain legible in both Dark and Light themes."""
-        for button in self.tool_buttons:
-            source_icon = getattr(button, "_source_icon", None)
-            if source_icon is None or source_icon.isNull():
-                continue
-            pixmap = source_icon.pixmap(32, 32)
-            if pixmap.isNull():
-                continue
-            tinted = QPixmap(pixmap.size())
-            tinted.fill(Qt.transparent)
-            painter = QPainter(tinted)
-            painter.drawPixmap(0, 0, pixmap)
-            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-            painter.fillRect(tinted.rect(), color)
-            painter.end()
-            tinted.setDevicePixelRatio(pixmap.devicePixelRatio())
-            button.setIcon(QIcon(tinted))
-
-    def _find_action(self, action_name):
-        """Return a native toolbar action by its stable Matplotlib text label."""
-        target = action_name.lower()
-        for action in self.native_toolbar.actions():
-            text = action.text().replace("&", "").strip().lower()
-            if text == target:
-                return action
-        return None
 
 
 class AuroraGUI(MicroLiveGUI):
@@ -22237,17 +22960,14 @@ class AuroraGUI(MicroLiveGUI):
 
         footer = QFrame(self.display_tab)
         footer.setObjectName("importCanvasFooter")
-        footer.setFixedHeight(_aurora_metric(72, 74))
+        footer.setFixedHeight(_aurora_metric(34, 36))
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(0, 0, 0, 0)
-        footer_layout.setSpacing(2)
+        footer_layout.setSpacing(0)
 
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(6)
-        checkbox_row = QHBoxLayout()
-        checkbox_row.setContentsMargins(0, 0, 0, 0)
-        checkbox_row.setSpacing(8)
 
         self.frame_range_group.setParent(footer)
         self.frame_range_group.setVisible(False)
@@ -22260,17 +22980,12 @@ class AuroraGUI(MicroLiveGUI):
             action_row.addWidget(button)
 
         export_layout = self.import_export_card.layout()
-        export_header = export_layout.itemAt(0).layout()
-        export_layout.takeAt(0)
+        export_header_item = export_layout.takeAt(0)
+        export_header = export_header_item.layout() if export_header_item is not None else None
+        if export_header is not None:
+            export_header.deleteLater()
         export_layout.setContentsMargins(0, 0, 0, 0)
         export_layout.setSpacing(0)
-
-        for checkbox in (
-            self.display_time_text_checkbox,
-            self.display_remove_background_checkbox,
-        ):
-            export_header.removeWidget(checkbox)
-            checkbox.setParent(footer)
 
         for button in (
             self.export_displayed_image_button,
@@ -22283,11 +22998,7 @@ class AuroraGUI(MicroLiveGUI):
         self.import_export_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         action_row.addWidget(self.import_export_card, 3)
 
-        checkbox_row.addStretch(1)
-        checkbox_row.addWidget(self.display_time_text_checkbox)
-        checkbox_row.addWidget(self.display_remove_background_checkbox)
         footer_layout.addLayout(action_row)
-        footer_layout.addLayout(checkbox_row)
         left_layout.addWidget(footer)
         self.import_canvas_footer = footer
 
@@ -22490,53 +23201,6 @@ class AuroraGUI(MicroLiveGUI):
         super()._clear_all_tracking_data()
         self._sync_msd_fit_points_slider(reset_value=True)
 
-    def open_image(self):
-        """Open files and focus the first newly added image in the library.
-
-        The legacy loader always reselected tree row zero after adding files.
-        That meant a second import was added but not displayed. Keep the original
-        reader and callbacks, then select the first item added by this invocation.
-        """
-        existing_paths = set()
-        for index in range(self.image_tree.topLevelItemCount()):
-            info = self.image_tree.topLevelItem(index).data(0, Qt.UserRole) or {}
-            if info.get("file"):
-                existing_paths.add(Path(info["file"]).expanduser())
-
-        super().open_image()
-
-        new_items = []
-        for index in range(self.image_tree.topLevelItemCount()):
-            item = self.image_tree.topLevelItem(index)
-            info = item.data(0, Qt.UserRole) or {}
-            if info.get("file") and Path(info["file"]).expanduser() not in existing_paths:
-                new_items.append(item)
-        if not new_items:
-            return
-
-        target = new_items[0]
-        if target.childCount() > 0:
-            target = target.child(0)
-
-        info = target.data(0, Qt.UserRole) or {}
-        target_path = str(info.get("file", ""))
-        target_index = info.get("index")
-        already_loaded = bool(
-            target_path
-            and self.image_stack is not None
-            and _same_local_path(getattr(self, "data_folder_path", None), target_path)
-            and (target_index is None or getattr(self, "selected_image_index", None) == target_index)
-        )
-        if already_loaded:
-            signals_were_blocked = self.image_tree.blockSignals(True)
-            self.image_tree.setCurrentItem(target)
-            self.image_tree.blockSignals(signals_were_blocked)
-        else:
-            self.image_tree.setCurrentItem(target)
-
-        if target_path and not already_loaded:
-            self.on_tree_item_clicked(target, 0)
-
     def _add_workspace_header(self, icon_path):
         """Create one compact header that contains branding, navigation, and theme."""
         central_layout = self.centralWidget().layout()
@@ -22721,10 +23385,6 @@ class AuroraGUI(MicroLiveGUI):
                     frame.setStyleSheet("")
             if hasattr(self, "_refresh_semantic_label_colors"):
                 self._refresh_semantic_label_colors()
-            icon_color = QColor("#c8ccd6" if useDarkTheme else "#4a4f5c")
-            for toolbar in getattr(self, "compact_canvas_toolbars", {}).values():
-                if hasattr(toolbar, "apply_icon_color"):
-                    toolbar.apply_icon_color(icon_color)
         finally:
             self.setUpdatesEnabled(True)
 
@@ -22792,6 +23452,8 @@ class AuroraV4GUI(AuroraGUI):
             tabs.setDocumentMode(True)
             tab_bar = tabs.tabBar()
             tab_bar.setProperty("designRole", "analysisSubtabs")
+            if tabs is getattr(self, "segmentation_method_tabs", None):
+                tab_bar.setObjectName("segMethodTabBar")
             tab_bar.setDrawBase(False)
             tab_bar.setExpanding(False)
             tab_bar.setMinimumHeight(38)
@@ -22801,7 +23463,14 @@ class AuroraV4GUI(AuroraGUI):
         """Reduce regular action-button height while retaining comfortable targets."""
         compact_minimum = 29 if sys.platform == "win32" else 28
         compact_maximum = 32 if sys.platform == "win32" else 30
+        preserve_large = {
+            getattr(self, "seg_max_proj_button", None),
+            getattr(self, "seg_show_mask_button", None),
+            getattr(self, "compute_colocalization_button", None),
+        }
         for button in self.findChildren(QPushButton):
+            if button in preserve_large:
+                continue
             minimum_height = button.minimumHeight()
             maximum_height = button.maximumHeight()
             if 30 <= minimum_height <= 44:
@@ -22858,6 +23527,9 @@ class AuroraV4GUI(AuroraGUI):
                 padding: 8px 12px 7px;
                 font-weight: 700;
             }}
+            QTabBar#segMethodTabBar::tab {{
+                min-width: 0px;
+            }}
             QTabBar[designRole="analysisSubtabs"]::tab:hover:!selected {{
                 color: {text};
                 border-color: {accent};
@@ -22872,6 +23544,55 @@ class AuroraV4GUI(AuroraGUI):
                 min-height: {button_minimum}px;
                 padding: {button_padding}px 10px;
             }}
+            QPushButton[segLargeToggle="true"] {{
+                min-height: 22px;
+                padding: 7px 14px;
+                font-size: 13px;
+            }}
+            QFrame#colocVisualControlBar, QFrame[auroraControlCard="true"] {{
+                background-color: {surface};
+                border: 1px solid {border};
+                border-radius: 7px;
+            }}
+            QFrame#colocVisualDivider, QFrame[auroraDivider="true"] {{
+                background-color: {border};
+            }}
+            QLabel[colocFieldLabel="true"], QLabel[fieldLabel="true"] {{
+                color: {muted};
+                font-weight: 600;
+                font-size: 11px;
+            }}
+            QLabel#trajectoryStatsLabel {{
+                background-color: {surface};
+                color: {text};
+                padding: 4px;
+                border-radius: 4px;
+                font-family: monospace;
+                font-size: 10px;
+            }}
+            QPushButton[compactStepBtn="true"] {{
+                padding: 2px 4px;
+            }}
+            QListWidget#trackedChannelsList {{
+                background-color: {surface};
+                color: {accent};
+                border: 1px solid {border};
+                border-radius: 4px;
+                font-size: 11px;
+            }}
+            QListWidget#trackedChannelsList::item {{
+                padding: 2px 4px;
+            }}
+            QListWidget#trackedChannelsList::item:selected {{
+                background-color: {accent_soft};
+                color: {text};
+            }}
+            QPushButton[colocRunButton="true"] {{
+                min-height: 24px;
+                padding: 8px 18px;
+                font-size: 13px;
+                font-weight: 700;
+            }}
         """
 
 
@@ -22882,7 +23603,6 @@ class GUI(AuroraV4GUI):
         super().__init__(icon_path)
         self.setWindowTitle("MicroLive")
         self._apply_gui_header_icon()
-        self._replace_navigation_toolbars()
         self._redesign_export_workspace()
         self.applyTheme(self.themeToggle.isChecked())
 
@@ -23062,56 +23782,6 @@ class GUI(AuroraV4GUI):
 
         self._update_export_selection_summary()
 
-    def _replace_widget_in_layout(self, layout, old_widget, new_widget):
-        """Recursively replace one widget while retaining the surrounding layout."""
-        for index in range(layout.count()):
-            item = layout.itemAt(index)
-            if item.widget() is old_widget:
-                layout.replaceWidget(old_widget, new_widget)
-                return True
-            child_layout = item.layout()
-            if child_layout is not None and self._replace_widget_in_layout(
-                child_layout, old_widget, new_widget
-            ):
-                return True
-            widget = item.widget()
-            if widget is not None:
-                widget_layout = widget.layout()
-                if widget_layout is not None and self._replace_widget_in_layout(
-                    widget_layout, old_widget, new_widget
-                ):
-                    return True
-                if isinstance(widget, QTabWidget):
-                    for tab_index in range(widget.count()):
-                        tab_page_layout = widget.widget(tab_index).layout()
-                        if tab_page_layout is not None and self._replace_widget_in_layout(
-                            tab_page_layout, old_widget, new_widget
-                        ):
-                            return True
-        return False
-
-    def _replace_navigation_toolbars(self):
-        """Replace legacy Matplotlib icon strips with compact shared toolbars."""
-        toolbar_names = (
-            "toolbar_segmentation",
-            "toolbar_photobleaching",
-            "toolbar_intensity",
-            "toolbar_time_course",
-            "toolbar_correlation",
-            "toolbar_colocalization",
-            "toolbar_msd",
-        )
-        root_layout = self.centralWidget().layout()
-        self.compact_canvas_toolbars = {}
-        for name in toolbar_names:
-            native_toolbar = getattr(self, name, None)
-            if native_toolbar is None:
-                continue
-            compact_toolbar = CompactCanvasToolbar(native_toolbar, self)
-            if self._replace_widget_in_layout(root_layout, native_toolbar, compact_toolbar):
-                native_toolbar.hide()
-                self.compact_canvas_toolbars[name] = compact_toolbar
-
     def _update_export_selection_summary(self):
         """Display the current number of selected export outputs."""
         selected = sum(checkbox.isChecked() for checkbox in self.export_items_map.values())
@@ -23173,6 +23843,9 @@ def main():
     sys.excepthook = _handle_uncaught_exception
     window = GUI(icon_path=icon_path)
     window.show()
+    auto_close_ms = int(os.environ.get("MICROLIVE_TEST_AUTO_CLOSE_MS", "0") or "0")
+    if auto_close_ms > 0:
+        QTimer.singleShot(auto_close_ms, app.quit)
     sys.exit(app.exec_())
 
 

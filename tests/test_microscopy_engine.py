@@ -929,19 +929,12 @@ def test_intensity_decouples_fit_padding_from_photometry_aperture():
     assert np.isfinite(sigma[0, 0]) and 1.2 < sigma[0, 0] < 1.6
 
 
-def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
-    """random_seed makes random controls reproducible, and number_cores>1 uses threads (no loky workers)."""
+def test_particle_tracking_random_seed_reproducibility_and_multiprocess_parallel():
+    """random_seed makes random controls reproducible, and number_cores>1 matches 1-core across workers."""
     rng = np.random.default_rng(123)
     img = rng.normal(500.0, 10.0, size=(3, 1, 32, 32, 1)).astype(np.float32)
     mask = np.zeros((32, 32), dtype=np.int32)
     mask[4:28, 4:28] = 1
-
-    worker_pids = set()
-    orig_dp_init = mi.DataProcessing.__init__
-
-    def _spy_dp_init(self, *args, **kwargs):
-        worker_pids.add(os.getpid())
-        return orig_dp_init(self, *args, **kwargs)
 
     def _run_rand(seed, cores=1):
         dfs, _ = mi.ParticleTracking(
@@ -960,31 +953,16 @@ def test_particle_tracking_random_seed_reproducibility_and_threaded_parallel():
         ).run()
         return dfs[0]
 
-    def _non_tracker_children():
-        try:
-            kids = psutil.Process().children(recursive=True)
-        except (psutil.AccessDenied, PermissionError):
-            return None
-        out = set()
-        for c in kids:
-            try:
-                cmd = " ".join(c.cmdline())
-                if "resource_tracker" not in cmd:
-                    out.add(c.pid)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        return out
-
-    before_children = _non_tracker_children()
-    with patch.object(mi.DataProcessing, "__init__", _spy_dp_init):
-        df1 = _run_rand(seed=42, cores=2)
-    after_children = _non_tracker_children()
+    df1 = _run_rand(seed=42, cores=2)
     df2 = _run_rand(seed=42, cores=1)
+    df3 = _run_rand(seed=42, cores=2)
 
-    assert worker_pids == {os.getpid()}
-    if before_children is not None and after_children is not None:
-        assert len(after_children - before_children) == 0
     pd.testing.assert_frame_equal(df1, df2)
+    pd.testing.assert_frame_equal(df3, df2)
+    if (os.cpu_count() or 1) >= 2:
+        pids = mi._run_tracking_parallel(mi._tracking_probe_pid, [0.05] * 8, 2)
+        assert os.getpid() not in set(pids)
+        assert len(set(pids)) >= 2
 
 
 def test_read_lif_get_laser_info_accepts_preparsed_xml_root():
@@ -2255,3 +2233,173 @@ def test_whole_repo_audit_engine_and_docs_sync():
         sec = m.group(0)
         missing = [p for p in params if p not in sec]
         assert not missing, f"docs/api_reference.md missing params for {cls_name}: {missing}"
+
+
+def test_microscopy_lazy_torch_and_cellpose_import():
+    """Importing microlive.microscopy must defer torch/cellpose while keeping lazy attrs & mocks working."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import microlive.microscopy as mi; "
+        "assert 'torch' not in sys.modules, 'torch eagerly imported'; "
+        "assert 'cellpose' not in sys.modules, 'cellpose eagerly imported'; "
+        "assert hasattr(mi.models, 'CellposeModel'); "
+        "assert hasattr(mi.denoise, 'CellposeDenoiseModel'); "
+        "assert 'torch' in sys.modules and 'cellpose' in sys.modules"
+    )
+    subprocess.check_call([sys.executable, "-c", code])
+
+
+def test_particle_tracking_multiprocess_parity_and_pids():
+    """ParticleTracking runs across multiple worker PIDs with exact parity vs 1-core (loky + spawn)."""
+    from unittest.mock import patch
+
+    rng = np.random.default_rng(123)
+    T, Z, Y, X, C = 12, 1, 96, 96, 1
+    img = rng.normal(100.0, 8.0, size=(T, Z, Y, X, C)).clip(0, 65535).astype(np.float32)
+    yy, xx = np.mgrid[0:Y, 0:X]
+    for t in range(T):
+        for cy, cx in ((30.0 + 0.1 * t, 30.0), (65.0, 65.0 - 0.1 * t)):
+            img[t, 0, :, :, 0] += 900.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 1.4 ** 2))
+    mask = np.zeros((Y, X), dtype=np.int32)
+    mask[10:86, 10:86] = 1
+
+    common = dict(
+        image=img,
+        channels_spots=[0],
+        list_voxels=[500, 160],
+        channels_cytosol=[0],
+        channels_nucleus=None,
+        masks=mask,
+        min_length_trajectory=4,
+        threshold_for_spot_detection=None,
+        yx_spot_size_in_px=5,
+        z_spot_size_in_px=2,
+        use_fixed_threshold=True,
+        fast_gaussian_fit=False,
+    )
+
+    df_seq = mi.ParticleTracking(number_cores=1, **common).run()[0][0].sort_values(
+        ["frame", "y", "x"]
+    ).reset_index(drop=True)
+    assert not df_seq.empty
+
+    # 1. Default loky multi-process path
+    df_loky = mi.ParticleTracking(number_cores=4, **common).run()[0][0].sort_values(
+        ["frame", "y", "x"]
+    ).reset_index(drop=True)
+    assert list(df_loky.columns) == list(df_seq.columns)
+    assert len(df_loky) == len(df_seq)
+    for col in ("frame", "x", "y", "spot_int_ch_0", "psf_amplitude_ch_0", "snr_ch_0", "particle"):
+        np.testing.assert_allclose(
+            df_loky[col].to_numpy(dtype=float),
+            df_seq[col].to_numpy(dtype=float),
+            rtol=1e-6,
+            atol=1e-6,
+            equal_nan=True,
+        )
+
+    # 2. Frozen-bundle ProcessPoolExecutor(spawn) path
+    with patch("microlive.microscopy.is_frozen_bundle", return_value=True):
+        df_spawn = mi.ParticleTracking(number_cores=4, **common).run()[0][0].sort_values(
+            ["frame", "y", "x"]
+        ).reset_index(drop=True)
+    assert list(df_spawn.columns) == list(df_seq.columns)
+    assert len(df_spawn) == len(df_seq)
+    for col in ("frame", "x", "y", "spot_int_ch_0", "psf_amplitude_ch_0", "snr_ch_0", "particle"):
+        np.testing.assert_allclose(
+            df_spawn[col].to_numpy(dtype=float),
+            df_seq[col].to_numpy(dtype=float),
+            rtol=1e-6,
+            atol=1e-6,
+            equal_nan=True,
+        )
+
+    # 3. Random controls parity (loky & spawn)
+    rand_kw = dict(common, generate_random_particles=True, number_of_random_particles_trajectories=8, random_seed=7)
+    r_seq = mi.ParticleTracking(number_cores=1, **rand_kw).run()[0][0].sort_values(["frame", "particle"]).reset_index(drop=True)
+    r_loky = mi.ParticleTracking(number_cores=4, **rand_kw).run()[0][0].sort_values(["frame", "particle"]).reset_index(drop=True)
+    with patch("microlive.microscopy.is_frozen_bundle", return_value=True):
+        r_spawn = mi.ParticleTracking(number_cores=4, **rand_kw).run()[0][0].sort_values(["frame", "particle"]).reset_index(drop=True)
+    assert len(r_seq) == len(r_loky) == len(r_spawn) and len(r_seq) > 0
+    np.testing.assert_allclose(r_loky["spot_int_ch_0"].to_numpy(dtype=float), r_seq["spot_int_ch_0"].to_numpy(dtype=float), equal_nan=True)
+    np.testing.assert_allclose(r_spawn["spot_int_ch_0"].to_numpy(dtype=float), r_seq["spot_int_ch_0"].to_numpy(dtype=float), equal_nan=True)
+
+    # 4. Confirm both backends actually dispatch across >= 2 distinct worker PIDs
+    import os
+    if (os.cpu_count() or 1) >= 2:
+        pids_loky = mi._run_tracking_parallel(mi._tracking_probe_pid, [0.05] * 12, 4)
+        assert os.getpid() not in set(pids_loky)
+        assert len(set(pids_loky)) >= 2
+        pids_spawn = mi._run_tracking_parallel(mi._tracking_probe_pid, [0.05] * 12, 4, force_spawn_pool=True)
+        assert os.getpid() not in set(pids_spawn)
+        assert len(set(pids_spawn)) >= 2
+
+
+def test_microscopy_lazy_heavy_imports_and_spawn_pool_reuse():
+    """Heavy non-tracking modules must load lazily and spawn pool must be reused."""
+    import subprocess
+    import sys
+
+    check_code = (
+        "import sys, microlive.microscopy as mi\n"
+        "mods = ('seaborn', 'bioio', 'bigfish.plot', 'readlif', 'aicspylibczi', 'pystackreg')\n"
+        "eager = [m for m in mods if m in sys.modules]\n"
+        "assert not eager, f'Eagerly loaded: {eager}'\n"
+        "for attr in ('sns', 'plot', 'BioImage', 'LifFile', 'aicspylibczi', 'StackReg'):\n"
+        "    assert getattr(mi, attr) is not None, f'Lazy attr {attr} failed'\n"
+        "print('LAZY_IMPORTS_OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "LAZY_IMPORTS_OK" in proc.stdout
+
+    # Verify spawn pool is reused across varying task counts (4 then 8) and shuts down cleanly
+    mi._shutdown_tracking_pool()
+    try:
+        mi._run_tracking_parallel(mi._tracking_probe_pid, [0.0] * 4, 4, force_spawn_pool=True)
+        pool_after_4 = mi._TRACKING_SPAWN_POOL
+        assert pool_after_4 is not None
+        mi._run_tracking_parallel(mi._tracking_probe_pid, [0.0] * 8, 4, force_spawn_pool=True)
+        assert mi._TRACKING_SPAWN_POOL is pool_after_4
+    finally:
+        mi._shutdown_tracking_pool()
+    assert mi._TRACKING_SPAWN_POOL is None
+
+
+def test_particle_tracking_preprojects_z_before_parallel_max_proj():
+    """ParticleTracking with use_maximum_projection=True matches pre-projected input."""
+    rng = np.random.default_rng(7)
+    t, z, h, w = 6, 4, 48, 48
+    vol = rng.normal(100.0, 5.0, size=(t, z, h, w, 1))
+    yy, xx = np.mgrid[0:h, 0:w]
+    for f in range(t):
+        cy, cx = 24.0, 20.0 + f * 0.5
+        vol[f, 2, :, :, 0] += 800.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * 1.4 ** 2))
+    vol = np.clip(vol, 0, 65535).astype(np.uint16)
+    mask = np.zeros((h, w), dtype=np.int32)
+    mask[8:40, 8:40] = 1
+    common = dict(
+        channels_spots=[0],
+        channels_cytosol=[0],
+        channels_nucleus=[None],
+        masks=mask,
+        list_voxels=[500, 130],
+        step_size_in_sec=1.0,
+        threshold_for_spot_detection=[None],
+        use_maximum_projection=True,
+        min_length_trajectory=3,
+        number_cores=1,
+    )
+    df_vol = mi.ParticleTracking(image=vol, **common).run()[0][0].sort_values(["frame", "y", "x"]).reset_index(drop=True)
+    df_proj = mi.ParticleTracking(image=np.max(vol, axis=1, keepdims=True), **common).run()[0][0].sort_values(["frame", "y", "x"]).reset_index(drop=True)
+    assert len(df_vol) == len(df_proj) > 0
+    for col in ("frame", "x", "y", "spot_int_ch_0", "particle"):
+        np.testing.assert_allclose(
+            df_vol[col].to_numpy(dtype=float),
+            df_proj[col].to_numpy(dtype=float),
+            rtol=1e-6,
+            atol=1e-6,
+            equal_nan=True,
+        )

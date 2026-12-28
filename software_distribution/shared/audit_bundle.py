@@ -241,6 +241,31 @@ def _run_bundle_self_checks(
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             errors.append(f"--verify-ui execution failed: {exc}")
 
+    # 4. Zero-arg default GUI launch (mimics Finder/Explorer double-click)
+    with tempfile.TemporaryDirectory(prefix="microlive-audit-zero-") as tmp_raw:
+        launch_cwd = "/" if sys.platform == "darwin" else tmp_raw
+        try:
+            zero_proc = subprocess.run(
+                [str(executable)],
+                cwd=launch_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_clean_env({
+                    "QT_QPA_PLATFORM": "offscreen",
+                    "MICROLIVE_TEST_AUTO_CLOSE_MS": "1500",
+                }),
+                timeout=90,
+            )
+            combined = f"{zero_proc.stdout}\n{zero_proc.stderr}"
+            if zero_proc.returncode != 0:
+                errors.append(f"Zero-arg GUI launch failed (exit {zero_proc.returncode}): {combined[-1000:]}")
+            elif "Traceback (most recent call last):" in combined or "[PYI-" in combined:
+                errors.append(f"Zero-arg GUI launch emitted crash output: {combined[-1000:]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"Zero-arg GUI launch execution failed: {exc}")
+
 
 def audit_macos_bundle(
     app_path: Path, expected_version: str, errors: list[str], *, screenshots_dir: Path | None = None

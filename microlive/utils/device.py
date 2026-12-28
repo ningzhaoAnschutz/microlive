@@ -16,11 +16,16 @@ Example:
 """
 
 import sys
-import torch
+
+
+def _torch():
+    import torch
+    return torch
 
 
 def is_mps_available():
     """Check if Apple Silicon MPS backend is built and available."""
+    torch = _torch()
     return (
         hasattr(torch.backends, 'mps')
         and torch.backends.mps.is_built()
@@ -36,6 +41,7 @@ def get_device():
                       mps if Apple Silicon GPU available,
                       cpu otherwise.
     """
+    torch = _torch()
     if torch.cuda.is_available():
         return torch.device('cuda')
     if is_mps_available():
@@ -49,6 +55,7 @@ def is_gpu_available():
     Returns:
         bool: True if CUDA or MPS GPU is available.
     """
+    torch = _torch()
     return torch.cuda.is_available() or is_mps_available()
 
 
@@ -62,6 +69,7 @@ def get_device_info():
             - name: Human-readable device name
             - memory_gb: GPU memory in GB (CUDA only)
     """
+    torch = _torch()
     device = get_device()
     info = {
         "device": str(device),
@@ -97,6 +105,7 @@ def check_gpu_status():
     Returns:
         str: Device type ('cuda', 'mps', or 'cpu')
     """
+    torch = _torch()
     _safe_print(f"PyTorch version: {torch.__version__}")
     
     info = get_device_info()

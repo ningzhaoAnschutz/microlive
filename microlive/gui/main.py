@@ -3,6 +3,7 @@
 import importlib.metadata
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import sys
 
@@ -137,6 +138,12 @@ def _run_runtime_verification(report_path: str | None = None) -> int:
 
 def main() -> int:
     """Launch MicroLive Aurora or execute built-in diagnostic commands."""
+    if "--multiprocessing-fork" in sys.argv:
+        os.environ["MPLBACKEND"] = "Agg"
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     multiprocessing.freeze_support()
     configure_safe_stdio()
 
@@ -163,7 +170,7 @@ def main() -> int:
         return main_from_cli(args[1:])
 
     configure_frozen_qt_plugins()
-    from .app import main as launch_aurora
+    from microlive.gui.app import main as launch_aurora
 
     return int(launch_aurora() or 0)
 

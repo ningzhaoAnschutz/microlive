@@ -110,7 +110,7 @@ from microlive.utils.resources import get_icon_path, get_model_path
 
 try:
     computer_user_name = getpass.getuser()
-except (KeyError, OSError):
+except (KeyError, ImportError, OSError):
     computer_user_name = "unknown"
 
 

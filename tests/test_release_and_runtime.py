@@ -233,3 +233,21 @@ def test_cli_verify_e2e_synthetic(tmp_path):
     assert payload["teardown"]["figs_after_close"] == 0
     assert len(payload["gui_quality"]["dark_screenshots"]) == 12
     assert len(payload["gui_quality"]["light_screenshots"]) == 12
+
+
+def test_cli_direct_script_launch_zero_args():
+    """Executing main.py directly with zero args must match frozen __main__ startup."""
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["MICROLIVE_TEST_AUTO_CLOSE_MS"] = "500"
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "microlive" / "gui" / "main.py")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=90,
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 0, combined[-1500:]
+    assert "ImportError" not in combined
+    assert "Traceback (most recent call last):" not in combined

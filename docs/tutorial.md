@@ -186,10 +186,9 @@ Define cellular regions for masking subsequent analyses, ensuring particles are 
    - Use channel buttons to switch between channels
    - Use time slider to select representative frame
 
-3. **Configure Maximum Projection**
-   - Check "Use Max Projection for Segmentation" if needed
-   - Useful for thick samples or when cells extend through Z
-   - Status label indicates current setting
+3. **Configure Display Toggles**
+   - Use the **Max Projection** toggle button directly below **Size Adjust** to switch between temporal+Z maximum projection (`ON` by default) and individual frames/Z-planes
+   - Use the **Show Mask** toggle button beside it to temporarily hide or show mask overlays without modifying your masks
 
 The Segmentation tab contains five sub-tabs: **Watershed**, **Cellpose**, **Manual**, **Import**, and **Edit**. Use whichever method produces the cleanest mask for your data.
 

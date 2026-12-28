@@ -10,8 +10,8 @@
 
 ## Download
 
-[![Download for macOS (Apple Silicon .dmg)](https://img.shields.io/badge/Download_for_macOS-Apple_Silicon_(.dmg)-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ningzhaoAnschutz/microlive/releases/download/v1.1.0/MicroLive-1.1.0-macOS-arm64.dmg)
-[![Download for Windows (64-bit .exe)](https://img.shields.io/badge/Download_for_Windows-64--bit_(.exe)-0078D4?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDQ5TDkuNzUgMi4xdjkuNDUxSDBtMTAuOTQ5LTkuNjAyTDI0IDB2MTEuNEgxMC45NDlNMCAxMi42aDkuNzV2OS40NTFMMCAyMC42OTlNMTAuOTQ5IDEyLjZIMjRWMjRsLTEyLjktMS44MDEiLz48L3N2Zz4=)](https://github.com/ningzhaoAnschutz/microlive/releases/download/v1.1.0/MicroLive-1.1.0-Windows-x64-Setup.exe)
+[![Download for macOS (Apple Silicon .dmg)](https://img.shields.io/badge/Download_for_macOS-Apple_Silicon_(.dmg)-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ningzhaoAnschutz/microlive/releases/download/v1.1.1/MicroLive-1.1.1-macOS-arm64.dmg)
+[![Download for Windows (64-bit .exe)](https://img.shields.io/badge/Download_for_Windows-64--bit_(.exe)-0078D4?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDQ5TDkuNzUgMi4xdjkuNDUxSDBtMTAuOTQ5LTkuNjAyTDI0IDB2MTEuNEgxMC45NDlNMCAxMi42aDkuNzV2OS40NTFMMCAyMC42OTlNMTAuOTQ5IDEyLjZIMjRWMjRsLTEyLjktMS44MDEiLz48L3N2Zz4=)](https://github.com/ningzhaoAnschutz/microlive/releases/download/v1.1.1/MicroLive-1.1.1-Windows-x64-Setup.exe)
 [![Install via PyPI](https://img.shields.io/badge/PyPI-pip_install_microlive-3775A9?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/microlive/)
 
 *No Python or Conda required for desktop installers.* **macOS** (`arm64`) is Developer ID signed, Apple notarized, and includes built-in **MPS** GPU support. **Windows** (`x64`) uses **CPU** (for NVIDIA CUDA, see [Python / Conda](#python--conda-installation) below) and is currently unsigned. Browse [All Releases & SHA-256 Checksums](https://github.com/ningzhaoAnschutz/microlive/releases/latest).
@@ -21,12 +21,12 @@
 
 ```bash
 # macOS
-shasum -a 256 -c MicroLive-1.1.0-macOS-arm64-SHA256SUMS.txt
+shasum -a 256 -c MicroLive-1.1.1-macOS-arm64-SHA256SUMS.txt
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\MicroLive-1.1.0-Windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\MicroLive-1.1.1-Windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 </details>
