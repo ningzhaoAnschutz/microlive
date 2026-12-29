@@ -640,7 +640,7 @@ def process_single_image(
         starting_threshold = [particle_detection_threshold] * len(channels_spots)
         ref_thresholds = None
 
-    # Run particle tracking (propagate errors loudly per AGENTS.md §1)
+    # Run particle tracking (propagate errors loudly)
     list_dataframes_trajectories, _ = mi.ParticleTracking(
         image=corrected_image,
         channels_spots=channels_spots,

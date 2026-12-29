@@ -14,8 +14,8 @@ This directory owns desktop packaging (`PyInstaller --onedir`), bundle auditing,
 | Tier | Paths | Where It Goes |
 | --- | --- | --- |
 | **Tier 1 — Distributed Package** | `microlive/` (excluding `security_app.py`), `microlive/data/models/spot_detection_cnn.pth` (508 KB), 5 icons under `microlive/data/icons/`, `LICENSE`, `README.md` | PyPI wheel/sdist & desktop installers (`micro_mac.command` and `micro_windows.bat` are excluded from frozen desktop bundles). |
-| **Tier 2 — Public Repo Only** | `notebooks/`, `simulations/`, `modeling/` (includes `FRAP_nuclei_model` fetched on demand by `model_downloader.py`), `docs/`, `tests/`, `installation/`, `.github/workflows/`, `software_distribution/` scripts/specs/runbooks, `CITATION.cff`, `AGENTS.md`, `pyproject.toml` | GitHub repository only (excluded from PyPI sdist/wheel and desktop installers). |
-| **Tier 3 — Private / Local-Only** | Certificates & keys (`*.p12`, `*.pfx`, `*.pem`, `*.key`, `*.p8`, `*.cer`, `*.crt`, `*.csr`, `*.notary*`), `software_distribution/local_signing.env`, `.env*`, `.pypirc`, `microlive/gui/security_app.py`, `.agent/`, `.gemini/`, `build/`, `dist/`, `*.dmg`, `*.exe`, `*-SHA256SUMS.txt`, `artifacts/`, `releases/`, `__trash/`, experimental data/CSVs/TIFs | Strictly gitignored — never committed, pushed, or bundled. |
+| **Tier 2 — Public Repo Only** | `notebooks/`, `simulations/`, `modeling/` (includes `FRAP_nuclei_model` fetched on demand by `model_downloader.py`), `docs/`, `tests/`, `installation/`, `.github/workflows/`, `software_distribution/` scripts/specs/runbooks, `CITATION.cff`, `pyproject.toml` | GitHub repository only (excluded from PyPI sdist/wheel and desktop installers). |
+| **Tier 3 — Private / Local-Only** | Certificates & keys (`*.p12`, `*.pfx`, `*.pem`, `*.key`, `*.p8`, `*.cer`, `*.crt`, `*.csr`, `*.notary*`), `software_distribution/local_signing.env`, `.env*`, `.pypirc`, `microlive/gui/security_app.py`, `AGENTS.md`, `.agent/`, `.gemini/`, `build/`, `dist/`, `*.dmg`, `*.exe`, `*-SHA256SUMS.txt`, `artifacts/`, `releases/`, `__trash/`, experimental data/CSVs/TIFs | Strictly gitignored — never committed, pushed, or bundled. |
 
 ---
 
